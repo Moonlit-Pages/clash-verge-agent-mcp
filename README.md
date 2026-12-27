@@ -1,5 +1,7 @@
 # Clash Verge Agent MCP
 
+![Clash Verge Agent MCP 信息图：手改 YAML 怕写错、让 Agent 直接改怕乱来；通过校验、预览、确认与回滚组成的安全闸，让配置改动可审阅、可回溯](docs/assets/overview.png)
+
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
 > **适用版本：0.1.0（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验和 MCP stdio 协议；尚未完成 Clash Verge 真 GUI 的跨平台端到端验证。部署前请先阅读[安全边界](#安全边界)。
