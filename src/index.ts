@@ -4,11 +4,32 @@ import { callTool, runSummary, toolNames, type ToolName } from "./intent.js";
 import { resolvePaths, Vault } from "./safety.js";
 
 export function createServer(vault = new Vault(resolvePaths())) {
-  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "0.4.0" });
+  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "0.5.0" });
   const readConfig = z.object({
     profile: z.string().optional(), controller: z.string().optional(), unix_socket: z.string().optional(), named_pipe: z.string().optional(),
   });
   const actionEnum = z.enum(["domain_direct", "domain_node", "offload_process", "lan_guard", "upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
+  const recipeEnum = z.enum(["service_egress", "tun_safe_guard"]);
+  const recipeSpecSchema = z.object({
+    services: z.array(z.string().min(1).max(64)).min(1).max(12).optional(),
+    group_name: z.string().min(1).max(80).optional(),
+    group_type: z.enum(["fallback", "url-test", "select", "load-balance"]).optional(),
+    proxies: z.array(z.string().min(1)).optional(),
+    use: z.array(z.string().min(1)).optional(),
+    filter_regex: z.string().max(240).optional(),
+    url: z.string().max(400).optional(),
+    interval: z.number().int().min(5).max(86400).optional(),
+    timeout: z.number().int().min(100).max(60000).optional(),
+    lazy: z.boolean().optional(),
+    extra_domains: z.array(z.string().min(1).max(253)).max(100).optional(),
+    preserve_google_direct: z.boolean().optional(),
+    configure_dns: z.boolean().optional(),
+    doh_fallbacks: z.array(z.string().min(1).max(400)).max(8).optional(),
+    ipv6: z.boolean().optional(),
+    processes: z.array(z.string().min(1).max(80)).max(20).optional(),
+    extra_direct_cidrs: z.array(z.string().min(3).max(64)).max(32).optional(),
+    configure_fake_ip_filter: z.boolean().optional(),
+  });
   const groupSpecSchema = z.object({
     name: z.string().min(1).max(120),
     type: z.enum(["select", "url-test", "fallback", "load-balance", "relay"]),
@@ -45,6 +66,8 @@ export function createServer(vault = new Vault(resolvePaths())) {
     profile: z.string().optional(),
     companion: z.enum(["merge", "script", "rules", "proxies", "groups"]).optional(),
     action: actionEnum.optional(),
+    recipe: recipeEnum.optional(),
+    recipe_spec: recipeSpecSchema.optional(),
     domain: z.string().optional(),
     target: z.string().optional(),
     group: z.string().optional(),
@@ -65,7 +88,7 @@ export function createServer(vault = new Vault(resolvePaths())) {
     list_profiles: { title: "List Clash profiles", description: "Read profile metadata without source URLs or passwords.", input: z.object({}), destructive: false, readOnly: true },
     read_config: { title: "Read selected configuration", description: "Read local profile sections, a linked companion, or live rendered rules and groups. Secrets are omitted; runtime view is not a copy of persistent YAML.", input: readConfig.extend({ source: z.enum(["original", "full"]).optional(), companion: z.enum(["merge", "script", "rules", "proxies", "groups"]).optional(), sections: z.array(z.string()).max(20).optional(), include_connection_overrides: z.boolean().optional() }), destructive: false, readOnly: true },
     validate_config: { title: "Validate YAML and policy", description: "Parse, check daily-use constraints, and run the configured mihomo deep-test on a candidate. Does not write or activate.", input: z.object({ profile: z.string().optional(), raw_yaml: z.string().optional() }), destructive: false, readOnly: true },
-    preview_change: { title: "Dry-run a configuration change", description: "Generate a validated, backed-up single or multi-companion bundle candidate with full Clash Verge render synthesis and a redacted diff. Confirmation is separate. Raw YAML is treated as untrusted data, never executed. Does not activate a profile.", input: preview, destructive: false, readOnly: false },
+    preview_change: { title: "Dry-run a configuration change", description: "Generate a validated, backed-up single edit, multi-companion bundle, or declarative policy recipe (service_egress / tun_safe_guard) with full Clash Verge render synthesis and a redacted diff. Confirmation is separate. Raw YAML is treated as untrusted data, never executed. Does not activate a profile.", input: preview, destructive: false, readOnly: false },
     apply_change: { title: "Confirm and save a reviewed profile", description: "Requires the exact single-use preview_id and confirm_preview from a separate preview call. Atomically writes a single profile/companion or a multi-companion bundle, never a subscription URL or live config.yaml. Adapter reload (external binary or opt-in mihomo-reload) is opt-in; unconfigured returns applied:false. DESTRUCTIVE: may change routed traffic; ask the user before calling.", input: readConfig.extend({ preview_id: z.string(), confirm_preview: z.string() }), destructive: true, readOnly: false },
     rollback_change: { title: "Restore one reviewed backup", description: "Restore the single file or multi-file bundle and optionally reload only if current files still match appliedSha. DESTRUCTIVE: requires explicit user permission and confirm plus the issued backup_id and txn.", input: readConfig.extend({ backup_id: z.string(), txn: z.string(), confirm: z.string() }), destructive: true, readOnly: false },
     set_proxy: { title: "Change one explicit selector", description: "Live selector change on a named group. May affect all traffic selecting that group, not just one domain. No established traffic is closed. DESTRUCTIVE: confirm before use.", input: readConfig.extend({ group: z.string(), target: z.string(), domain: z.string().optional(), confirm: z.string(), selector_only: z.boolean().optional() }), destructive: true, readOnly: false },
@@ -79,6 +102,7 @@ export function createServer(vault = new Vault(resolvePaths())) {
     verify_route: { title: "Verify live route via local mixed-port", description: "Read-only stateless probe through the local loopback mixed-port (HTTP/HTTPS HEAD or GET without credentials/redirects) correlated with /connections to confirm actual rule match and outbound proxy chain.", input: readConfig.extend({ url: z.string().max(500).optional(), domain: z.string().max(253).optional(), path: z.string().max(300).optional(), method: z.enum(["HEAD", "GET"]).optional(), timeout: z.number().int().min(500).max(20000).optional() }), destructive: false, readOnly: true },
     read_logs: { title: "Read redacted Clash Verge logs", description: "Read-only tail of recent log files under CLASH_VERGE_DIR/logs with full credential redaction and level/keyword filtering.", input: z.object({ file: z.string().max(120).optional(), lines: z.number().int().min(1).max(300).optional(), level: z.enum(["debug", "info", "warning", "error"]).optional(), keyword: z.string().max(120).optional() }), destructive: false, readOnly: true },
     list_backups: { title: "Audit previews, backups and file drift", description: "Read-only view of the local agent-mcp.json journal: pending previews, active rollbackable transaction, and whether target files drifted on disk since apply.", input: z.object({ limit: z.number().int().min(1).max(40).optional(), include_previews: z.boolean().optional() }), destructive: false, readOnly: true },
+    diff_runtime: { title: "Compare disk config vs live runtime", description: "Read-only drift inspector comparing the synthesized disk profile + companions against the live mihomo controller (/configs, /rules, /proxies) to detect un-reloaded disk edits, temporary runtime mode/TUN switches, and degraded automatic fallback/url-test groups.", input: readConfig, destructive: false, readOnly: true },
     update_subscription: { title: "Refresh a remote provider", description: "Refresh an already configured local provider on the live controller, not a subscription URL request from this server. DESTRUCTIVE: changes node availability and possible egress; confirm first.", input: readConfig.extend({ type: z.literal("remote"), provider: z.string(), action: z.enum(["update", "healthcheck"]).optional(), confirm: z.string() }), destructive: true, readOnly: false },
     adapter_status: { title: "Report native application adapter", description: "Report opt-in reload adapter status (none, mihomo-reload, or external app-confirm binary).", input: z.object({}), destructive: false, readOnly: true },
   };

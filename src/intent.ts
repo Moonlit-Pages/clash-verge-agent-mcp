@@ -22,9 +22,10 @@ import {
   type GeoSiteIndex,
 } from "./geodata.js";
 import { handleListBackups, handleQueryDns, handleReadLogs, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
+import { computeRuntimeDiff, expandPolicyRecipe } from "./recipes.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "list_backups" | "update_subscription" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "list_backups", "update_subscription", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "list_backups" | "diff_runtime" | "update_subscription" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "list_backups", "diff_runtime", "update_subscription", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -364,16 +365,28 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
 
       if (v.source && !["candidate", "file"].includes(v.source)) throw new Error("Unsupported source.");
 
+      // Declarative policy recipe -> expands into an atomic multi-companion bundle
+      let effectiveChanges = v.changes;
+      let effectiveLabel = v.label;
+      if (typeof v.recipe === "string") {
+        if (v.changes || v.companion || v.action || v.patch || v.raw_yaml !== undefined || v.profile_based_on) {
+          throw new Error("When recipe is provided, omit changes, companion, action, patch, raw_yaml, and profile_based_on.");
+        }
+        const expanded = await expandPolicyRecipe(out, v.recipe, v.recipe_spec);
+        effectiveChanges = expanded.changes;
+        effectiveLabel = effectiveLabel || expanded.label;
+      }
+
       // Multi-file atomic bundle preview
-      if (Array.isArray(v.changes)) {
-        if (v.companion || v.action || v.patch || v.raw_yaml !== undefined || v.profile_based_on) {
+      if (Array.isArray(effectiveChanges)) {
+        if (!v.recipe && (v.companion || v.action || v.patch || v.raw_yaml !== undefined || v.profile_based_on)) {
           throw new Error("When changes[] is provided, omit top-level companion, action, patch, raw_yaml, and profile_based_on.");
         }
         if (!["local", "remote"].includes(p.item.type)) throw new Error("Bundle preview requires a local or remote host profile.");
         const stagedOverrides = new Map<string, Record<string, any>>();
         const stagedMeta = new Map<string, { companion: "rules" | "proxies" | "groups" | "merge"; targetId: string; baseSha: string; baseText: string; guard: string[]; text: string }>();
         const order: string[] = [];
-        for (const step of v.changes) {
+        for (const step of effectiveChanges) {
           const resolved = await resolveCompanionStep(out, indexData, p, base.data, step, stagedOverrides);
           const existing = stagedMeta.get(resolved.targetId);
           if (!existing) {
@@ -390,20 +403,22 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
         });
         const rendered = await synthesizeVergeRender(out, indexData, p.id, stagedOverrides);
         if (!rendered) throw new Error("Unable to synthesize effective configuration for bundle.");
-        const b = await out.bundleSnapshot(items, rendered.yaml, v.label || "reviewed multi-companion bundle", p.id, rendered.findings, signal);
+        const b = await out.bundleSnapshot(items, rendered.yaml, effectiveLabel || "reviewed multi-companion bundle", p.id, rendered.findings, signal);
         if (!b.validation.valid) {
-          return { valid: false, bundle: true, findings: b.validation.findings, dryRun: true, applied: false };
+          return { valid: false, bundle: true, ...(v.recipe ? { recipe: v.recipe } : {}), findings: b.validation.findings, dryRun: true, applied: false };
         }
         const diffs = items.map((it) => ({ targetId: it.targetId, companion: it.companion, diff: diffPreview(it.baseText, it.text) }));
         const txn = `${Buffer.from(b.id).toString("hex").slice(-24)}${hash(`${b.id}:${b.sha}`).slice(0, 24)}`;
         await out.writeJournal((j) => {
           const x = j.backups.find((e: any) => e.id === b.id);
           x.txn = txn; x.diffs = diffs; x.previewOnly = true; x.state = "preview";
+          if (v.recipe) x.recipe = v.recipe;
         });
         return {
           preview_id: b.id,
           confirm_preview: txn,
           bundle: true,
+          ...(v.recipe ? { recipe: v.recipe } : {}),
           valid: true,
           dryRun: true,
           validateApply: v.validateApply === true,
@@ -664,6 +679,30 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   if (name === "verify_route") return await handleVerifyRoute(out, v, signal);
   if (name === "read_logs") return await handleReadLogs(out, v);
   if (name === "list_backups") return await handleListBackups(out, v);
+  if (name === "diff_runtime") {
+    const idx = await out.profileIndex();
+    const sel = pid(v.profile) || idx.current;
+    if (!sel) throw new Error("No current profile; call list_profiles.");
+    const rendered = await synthesizeVergeRender(out, idx, sel, new Map());
+    const diskData = rendered ? parseConfig(rendered.yaml).data : (await out.readProject(sel)).data;
+    const c = await client(out, v, signal);
+    const [liveConfigs, liveRulesResp, liveProxiesResp] = await Promise.all([
+      c.get("/configs"),
+      c.get("/rules"),
+      c.get("/proxies"),
+    ]);
+    const report = computeRuntimeDiff(
+      diskData,
+      object(liveConfigs),
+      Array.isArray(liveRulesResp?.rules) ? liveRulesResp.rules : [],
+      object(liveProxiesResp?.proxies),
+    );
+    return {
+      profile: sel,
+      ...report,
+      renderWarnings: rendered?.findings ?? [],
+    };
+  }
   if (name === "update_subscription") {
     confirmation(v.confirm);
     const p = await profile(v, out); if (p.item.type !== "remote" || v.type !== "remote") throw new Error("Only a remote profile can be updated.");

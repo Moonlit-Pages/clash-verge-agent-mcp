@@ -4,14 +4,14 @@
 
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
-> **适用版本：0.4.0（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面和 MCP stdio 协议；部署前请先阅读[安全边界](#安全边界)。
+> **适用版本：0.5.0（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面和 MCP stdio 协议；部署前请先阅读[安全边界](#安全边界)。
 
 ## 它能做什么
 
 - **读取与零配置接入**：查看 Clash Verge Rev 的 profile、当前选择、原始配置片段、关联增强项、备份漂移状态、脱敏日志尾部，以及实时规则、代理组、连接和控制器状态；支持**进程内只读自动发现本地 Pipe / Unix Socket / Loopback 控制器与密钥**（免手动开启 9097 TCP 端口）。
-- **只读诊断闭环**：内置 `query_dns`（内核 DNS 分流解析验证）、`test_delay`（单节点与策略组测速验活）、`verify_route`（经本地 `mixed-port` 无状态探针关联 `/connections` 实测真实命中规则与出口链）、`read_logs`（脱敏日志筛选）与 `list_backups`（备份漂移审计与过期预览自动 GC）。
+- **只读诊断闭环**：内置 `diff_runtime`（对比磁盘合成配置与实时运行时漂移及全员超时的降级自动组）、`query_dns`（内核 DNS 分流解析验证）、`test_delay`（单节点与策略组测速验活）、`verify_route`（经本地 `mixed-port` 无状态探针关联 `/connections` 实测真实命中规则与出口链）、`read_logs`（脱敏日志筛选）与 `list_backups`（备份漂移审计与过期预览自动 GC）。
 - **校验**：检查 YAML 语法与规则语义；配置同版本 `mihomo` 后，对每个候选配置执行真实 `-t` 校验。
-- **预览**：生成候选文件、备份和脱敏 diff，支持**跨 `groups` / `rules` / `merge` 多文件原子事务（Bundle）**、面向远程订阅配套层的结构化动作（`upsert_group`、`prepend_rules`、`remove_rules`、`configure_dns`）、单域名指定节点/直连、进程分流、局域网守护、受限字段 patch、完整 YAML 和基于备份的候选，内置 Clash Verge 渲染管线模拟与 UI DNS 覆写/Script 冲突预警。
+- **预览**：生成候选文件、备份和脱敏 diff，支持**声明式场景配方（`recipe: "service_egress" | "tun_safe_guard"`）**、**跨 `groups` / `rules` / `merge` 多文件原子事务（Bundle）**、面向远程订阅配套层的结构化动作（`upsert_group`、`prepend_rules`、`remove_rules`、`configure_dns`）、单域名指定节点/直连、进程分流、局域网守护、受限字段 patch、完整 YAML 和基于备份的候选，内置 Clash Verge 渲染管线模拟与 UI DNS 覆写/Script 冲突预警。
 - **确认后应用**：只写入 App 清单登记的本地 profile 及其 `rules` / `proxies` / `groups` / `merge` 配套文件；支持单文件或多文件 Bundle 原子写入、冲突检测、备份日志和受保护一键回滚。
 - **运行时控制**：切换已有显式 Selector、临时切换 `rule` / `direct` 模式、检查连接和规则（穿透 `GEOSITE` / `GEOIP` / 本地 `RULE-SET`）、关闭单条连接或按明确域名后缀受控排空旧连接池（`drain_domains`）、刷新已存在的本地 provider。
 - **开关意图**：备份并写入 `verge.yaml` 中的系统代理 / TUN 开关；**不会**代替 App 或操作系统实际创建 TUN、安装系统代理或提权。
@@ -19,7 +19,7 @@
 
 ## 安全边界
 
-| 层面 | 0.4.0 的行为 |
+| 层面 | 0.5.0 的行为 |
 |---|---|
 | 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile 和限定配套项（`rules` / `proxies` / `groups` / `merge`）；不改订阅 URL、不直接写 App 生成的运行时 `config.yaml`。 |
 | 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
@@ -76,7 +76,7 @@ corepack pnpm test
 
 未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
 
-**发布前验证结果（2026-12-28）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）上运行，14/14 通过。覆盖真实 `-t` 接受/拒绝、MCP `initialize` / `tools/list` / `tools/call`（全部 20 个工具）、`geosite.dat` + `geoip.dat` 双地理库解析与 IPv4/IPv6 反查、本地 YAML/text `rule-providers`（`RULE-SET`）穿透推演、`proxy-providers` 节点缓存识别与 `use` + `filter` 建组、按明确域名后缀受控排空旧连接池（`drain_domains`）、Windows Named Pipe 传输与零配置自动发现、`query_dns` / `test_delay` / `verify_route` / `read_logs` / `list_backups` 诊断审计、`mihomo-reload` 平滑热重载、跨层原子 Bundle 事务、僵尸锁回收及全量脱敏。它不是 Clash Verge GUI、真实 OS 路由或用户网络出口的端到端测试。
+**发布前验证结果（2026-12-28）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）上运行，15/15 通过。覆盖真实 `-t` 接受/拒绝、MCP `initialize` / `tools/list` / `tools/call`（全部 21 个工具）、声明式策略配方（`service_egress` 跨服务建组+规则+防污染 DNS 联动、`tun_safe_guard` 全私网/CGNAT/Link-Local+进程守护）、`diff_runtime` 磁盘/运行时漂移与降级自动组巡检、`geosite.dat` + `geoip.dat` 双库解析、本地 `RULE-SET` 穿透、`proxy-providers` 原生 `use+filter` 建组、按明确域名后缀受控排空连接池、Windows Named Pipe 零配置发现、`mihomo-reload` 平滑热生效与全量脱敏。它不是 Clash Verge GUI、真实 OS 路由或用户网络出口的端到端测试。
 
 ## 接入 MCP 客户端
 
@@ -112,7 +112,7 @@ corepack pnpm test
 | `CLASH_VERGE_UNIX_SOCKET` | 可选，Unix socket 的绝对路径；用于支持该控制方式的系统。 |
 | `CLASH_VERGE_ADAPTER_MODE` / `CLASH_VERGE_ADAPTER_BIN` | 可选重载模式：默认 `none`（仅写盘）；设为 `mihomo-reload` 启用内置控制器平滑热重载；设为 `app-confirm` 调用 `CLASH_VERGE_ADAPTER_BIN` 外部适配器。 |
 
-Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入，并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 20 个工具，且只读调用 `get_status` / `list_profiles` 能成功。
+Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入，并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 21 个工具，且只读调用 `get_status` / `list_profiles` 能成功。
 
 ## 推荐工作流
 
@@ -131,7 +131,7 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 
 ## 工具一览
 
-共 20 个工具。完整参数、返回字段、错误码与边界见[工具契约](docs/TOOLS.md)。
+共 21 个工具。完整参数、返回字段、错误码与边界见[工具契约](docs/TOOLS.md)。
 
 | 工具 | 作用 | 性质 |
 |---|---|---|
@@ -153,6 +153,7 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 | `verify_route` | 经本地 `mixed-port` 发起无状态探针并关联 `/connections` 验证真实命中链路 | 只读 |
 | `read_logs` | 读取 `logs/` 最新日志尾部（支持级别/关键词过滤，全量脱敏） | 只读、脱敏 |
 | `list_backups` | 审计待确认预览、可回滚备份及磁盘文件漂移状态（自动清理过期预览） | 只读 |
+| `diff_runtime` | 对比磁盘合成配置与实时运行时规则/组/模式差异，检测待重载编辑与降级自动组 | 只读 |
 | `update_subscription` | 更新或健康检查已存在的本地 provider | 会改变节点可用性、需确认 |
 | `adapter_status` | 报告重载适配器模式（`none` / `mihomo-reload` / `app-confirm`） | 只读 |
 

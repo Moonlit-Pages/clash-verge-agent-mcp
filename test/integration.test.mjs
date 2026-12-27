@@ -691,3 +691,94 @@ test("v0.4.0: geoip.dat lookup, local YAML/text rule-providers evaluation, proxy
     assert.equal(m.state.connections[0].id,"conn-keep-1");
   } finally {delete process.env.CLASH_VERGE_SECRET;await m.close();await rm(f.root,{recursive:true,force:true});}
 });
+test("v0.5.0: declarative policy recipes (service_egress & tun_safe_guard) and diff_runtime drift & degraded group inspection",async()=>{
+  const m=await mock(),f=await fixture("127.0.0.1:"+m.port); process.env.CLASH_VERGE_SECRET="mock-local-secret";
+  try {
+    const mainWithProviderDns=config(`dns:\n  enable: true\n  nameserver:\n    - 223.5.5.5\n  nameserver-policy:\n    resolver-host.provider.test: https://dns.provider.test/dns-query/fake-token\n`);
+    const mergeTemplate="# Profile Enhancement Merge Template for Clash Verge\n\n";
+    const groupsCompanion="prepend: []\nappend: []\ndelete: []\n";
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),mainWithProviderDns);
+    await writeFile(path.join(f.root,"profiles","M-merge.yaml"),mergeTemplate);
+    await writeFile(path.join(f.root,"profiles","M-groups.yaml"),groupsCompanion);
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: RecipeSub\n    file: L-main.yaml\n    option:\n      rules: M-rules\n      groups: M-groups\n      merge: M-merge\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-groups\n    type: groups\n    file: M-groups.yaml\n  - uid: M-merge\n    type: merge\n    file: M-merge.yaml\n`);
+
+    // Seed geosite.dat in both root and agent-mcp-core so mihomo -t loads GEOSITE,openai / google / meta / linkedin
+    const geoBuf=makeGeoSiteFixture({
+      OPENAI:[[2,"openai.com"],[2,"chatgpt.com"]],
+      GOOGLE:[[2,"google.com"],[2,"youtube.com"]],
+      META:[[2,"facebook.com"],[2,"instagram.com"]],
+      LINKEDIN:[[2,"linkedin.com"],[2,"licdn.com"]],
+    });
+    await mkdir(path.join(f.root,"agent-mcp-core"),{recursive:true});
+    await writeFile(path.join(f.root,"geosite.dat"),geoBuf);
+    await writeFile(path.join(f.root,"agent-mcp-core","geosite.dat"),geoBuf);
+
+    // 1. Unknown service / geosite is rejected cleanly before preview write
+    const badRecipe=await tool(f.v,"preview_change",{
+      recipe:"service_egress",
+      recipe_spec:{services:["nonexistent_svc_xyz"],group_name:"US-Fallback",filter_regex:"^Node-"},
+    });
+    assert.equal(badRecipe.error,true);
+    assert.match(badRecipe.message,/does not exist in local geosite\.dat/);
+
+    // 2. Declarative service_egress recipe: chatgpt(alias->openai) + google + meta + linkedin -> US-Fallback + DoH DNS
+    const recPrev=await tool(f.v,"preview_change",{
+      recipe:"service_egress",
+      recipe_spec:{
+        services:["chatgpt","google","meta","linkedin"],
+        group_name:"US-Fallback",
+        group_type:"fallback",
+        filter_regex:"^Node-[AB]$",
+        extra_domains:["custom-ai.example.test"],
+      },
+    });
+    assert.equal(recPrev.valid,true,JSON.stringify(recPrev));
+    assert.equal(recPrev.bundle,true);
+    assert.equal(recPrev.recipe,"service_egress");
+    assert.equal(recPrev.targets.length,3);
+
+    const recApp=await tool(f.v,"apply_change",{preview_id:recPrev.preview_id,confirm_preview:recPrev.confirm_preview});
+    assert.equal(recApp.ok,true,JSON.stringify(recApp));
+
+    const diskRules=parseConfig(await readFile(path.join(f.root,"profiles","M-rules.yaml"),"utf8")).data;
+    assert.equal(diskRules.prepend[0],"DOMAIN,dl.google.com,DIRECT");
+    assert.ok(diskRules.prepend.includes("GEOSITE,openai,US-Fallback"));
+    assert.ok(diskRules.prepend.includes("GEOSITE,google,US-Fallback"));
+    assert.ok(diskRules.prepend.includes("GEOSITE,meta,US-Fallback"));
+    assert.ok(diskRules.prepend.includes("GEOSITE,linkedin,US-Fallback"));
+    assert.ok(diskRules.prepend.includes("DOMAIN-SUFFIX,custom-ai.example.test,US-Fallback"));
+
+    const diskMerge=parseConfig(await readFile(path.join(f.root,"profiles","M-merge.yaml"),"utf8")).data;
+    assert.equal(diskMerge.dns["nameserver-policy"]["resolver-host.provider.test"],"https://dns.provider.test/dns-query/fake-token");
+    assert.deepEqual(diskMerge.dns.fallback,["https://1.1.1.1/dns-query#US-Fallback","https://8.8.8.8/dns-query#US-Fallback"]);
+
+    // 3. diff_runtime detects un-reloaded disk group/rules + temporary mode drift + degraded automatic group
+    m.state.mode="direct";
+    m.groups["Node-A"]={name:"Node-A",type:"Socks5",history:[{time:"2026-12-28T00:00:00Z",delay:0}]};
+    m.groups["Node-B"]={name:"Node-B",type:"Socks5",history:[{time:"2026-12-28T00:00:00Z",delay:0}]};
+    const drift=await tool(f.v,"diff_runtime",{});
+    assert.equal(drift.inSync,false,JSON.stringify(drift));
+    assert.equal(drift.reloadRecommended,true);
+    assert.ok(drift.groups.onlyOnDisk.includes("US-Fallback"));
+    assert.ok(drift.settingDrifts.some(d=>d.field==="mode"&&d.disk==="rule"&&d.runtime==="direct"));
+    assert.ok(drift.groups.degradedAutomaticGroups.some(g=>g.group==="Auto"),JSON.stringify(drift.groups));
+
+    // Rollback service_egress bundle
+    const rb1=await tool(f.v,"rollback_change",{backup_id:recPrev.preview_id,txn:recApp.rollback_ticket,confirm:"rollback recipe"});
+    assert.equal(rb1.rolledBack,true);
+
+    // 4. tun_safe_guard recipe adds process offload + full IPv4/IPv6 private/link-local/CGNAT direct guards + fake-ip-filter
+    const tunPrev=await tool(f.v,"preview_change",{
+      recipe:"tun_safe_guard",
+      recipe_spec:{processes:["ollama.exe","dockerd.exe"],configure_fake_ip_filter:true},
+    });
+    assert.equal(tunPrev.valid,true,JSON.stringify(tunPrev));
+    assert.equal(tunPrev.recipe,"tun_safe_guard");
+    const tunApp=await tool(f.v,"apply_change",{preview_id:tunPrev.preview_id,confirm_preview:tunPrev.confirm_preview});
+    assert.equal(tunApp.ok,true);
+    const tunRules=parseConfig(await readFile(path.join(f.root,"profiles","M-rules.yaml"),"utf8")).data;
+    assert.ok(tunRules.prepend.includes("PROCESS-NAME,ollama.exe,DIRECT"));
+    assert.ok(tunRules.prepend.includes("IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"));
+    assert.ok(tunRules.prepend.includes("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"));
+  } finally {delete process.env.CLASH_VERGE_SECRET;await m.close();await rm(f.root,{recursive:true,force:true});}
+});
