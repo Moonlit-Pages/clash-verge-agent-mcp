@@ -4,23 +4,23 @@
 
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
-> **适用版本：0.1.0（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验和 MCP stdio 协议；尚未完成 Clash Verge 真 GUI 的跨平台端到端验证。部署前请先阅读[安全边界](#安全边界)。
+> **适用版本：0.1.1（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验和 MCP stdio 协议；部署前请先阅读[安全边界](#安全边界)。
 
 ## 它能做什么
 
 - **读取**：查看 Clash Verge Rev 的 profile、当前选择、原始配置片段、关联增强项，以及实时规则、代理组、连接和控制器状态。
 - **校验**：检查 YAML 语法与规则语义；配置同版本 `mihomo` 后，对每个候选配置执行真实 `-t` 校验。
 - **预览**：生成候选文件、备份和脱敏 diff，支持单域名指定节点/直连、进程分流、局域网守护、受限字段 patch、完整 YAML 和基于备份的候选。
-- **确认后应用**：只写入 App 清单登记的本地 profile 及其 `rules` / `proxies` / `groups` 配套文件；支持冲突检测、备份日志和受保护回滚。
+- **确认后应用**：只写入 App 清单登记的本地 profile 及其 `rules` / `proxies` / `groups` / `merge` 配套文件；支持冲突检测、备份日志和受保护回滚。
 - **运行时控制**：切换已有显式 Selector、临时切换 `rule` / `direct` 模式、检查连接和规则、关闭单条连接、刷新已存在的本地 provider。
 - **开关意图**：备份并写入 `verge.yaml` 中的系统代理 / TUN 开关；**不会**代替 App 或操作系统实际创建 TUN、安装系统代理或提权。
 - **附带 Skill**：[`clash-verge-config`](skills/clash-verge-config/SKILL.md) 约束 Agent 的调用顺序、确认流程与“不影响日常上网”的检查方法。
 
 ## 安全边界
 
-| 层面 | 0.1.0 的行为 |
+| 层面 | 0.1.1 的行为 |
 |---|---|
-| 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile 和限定配套项；不改订阅 URL、不直接写 App 生成的运行时 `config.yaml`。 |
+| 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile 和限定配套项（`rules` / `proxies` / `groups` / `merge`）；不改订阅 URL、不直接写 App 生成的运行时 `config.yaml`。 |
 | 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
 | 文件安全 | 校验原文件哈希、加锁、原子替换、维护 journal；回滚要求当前文件仍匹配已应用版本，避免覆盖后来的手工编辑。 |
 | 生效与写盘分离 | 默认没有可信适配器，`apply_change` 写文件后返回 `applied:false`。随后由用户在 Clash Verge UI 重载，或自行配置可信适配器；写盘成功不等于网络已经改变。 |
@@ -75,7 +75,7 @@ corepack pnpm test
 
 未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
 
-**发布前验证结果（2026-12-28）**：在 Windows、Node v24.13.1、mihomo v1.19.35（windows amd64）上运行，10/10 通过。覆盖真实 `-t` 接受/拒绝、MCP `initialize` / `tools/list` / `tools/call`、两阶段确认、失败适配器恢复、回滚冲突、单连接关闭、无 `GLOBAL`、provider 刷新与脱敏。它不是 Clash Verge GUI、真实 OS 路由或用户网络出口的端到端测试。
+**发布前验证结果（2026-12-28）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）上运行，11/11 通过。覆盖真实 `-t` 接受/拒绝、MCP `initialize` / `tools/list` / `tools/call`、两阶段确认、companion `prepend`/`append`/`delete` 与 `merge` 合成深测及精确回滚、空注释模板解析、僵尸锁自动回收、失败适配器恢复、回滚冲突、单连接关闭、无 `GLOBAL`、provider 刷新与脱敏。它不是 Clash Verge GUI、真实 OS 路由或用户网络出口的端到端测试。
 
 ## 接入 MCP 客户端
 

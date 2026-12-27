@@ -5,7 +5,7 @@ import { callTool, runSummary, toolNames, type ToolName } from "./intent.js";
 import { resolvePaths, Vault } from "./safety.js";
 
 export function createServer(vault = new Vault(resolvePaths())) {
-  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "0.1.0" });
+  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "0.1.1" });
   const readConfig = z.object({
     profile: z.string().optional(), controller: z.string().optional(), unix_socket: z.string().optional(),
   });

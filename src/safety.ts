@@ -87,8 +87,34 @@ export class Vault {
     await this.ensureDir();
     const f = path.join(this.paths.backups, "mcp.lock");
     let handle;
-    try { handle = await open(f, "wx", 0o600); } catch (e: any) { throw new Error(e.code === "EEXIST" ? "Another configuration operation is active. If the owner is dead, inspect mcp.lock before removing it." : message(e)); }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        handle = await open(f, "wx", 0o600);
+        break;
+      } catch (e: any) {
+        if (e.code === "EEXIST" && attempt === 0 && await this.reclaimStaleLock(f)) continue;
+        throw new Error(e.code === "EEXIST" ? "Another configuration operation is active. If the owner is dead, inspect mcp.lock before removing it." : message(e));
+      }
+    }
+    if (!handle) throw new Error("Another configuration operation is active. If the owner is dead, inspect mcp.lock before removing it.");
     try { await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now(), host: "local-operation" })); } finally { await handle.close(); }
+  }
+  private async reclaimStaleLock(file: string): Promise<boolean> {
+    try {
+      const info = JSON.parse(await readFile(file, "utf8"));
+      const ownerPid = info?.pid;
+      if (!Number.isInteger(ownerPid) || ownerPid <= 0 || ownerPid === process.pid) return false;
+      try {
+        process.kill(ownerPid, 0);
+        return false;
+      } catch (err: any) {
+        if (err?.code !== "ESRCH") return false;
+      }
+      await unlink(file);
+      return true;
+    } catch {
+      return false;
+    }
   }
   async unlock() { await unlink(path.join(this.paths.backups, "mcp.lock")).catch(() => {}); }
   async withState<T>(work: () => Promise<T>): Promise<T> {
@@ -181,14 +207,15 @@ export class Vault {
       throw new Error(`SAFE_EXIT: ${message(e)}; previous file restored. Runtime was not reloaded.`);
     }
   }
-  async rollbackConfig(id: string, txn: string, apply: (text: string) => Promise<void>) {
+  async rollbackConfig(id: string, txn: string, apply: (text: string, targetId: string) => Promise<void>) {
     if (!/^b-[a-zA-Z0-9-]+$/.test(id) || !/^[a-zA-Z0-9_-]{8,}$/.test(txn)) throw new Error("Invalid rollback ticket.");
     await this.exclusive(async () => {
       const j = await this.readJournal();
       const entry = j.backups.find((b: any) => b.id === id);
       const issuedHere = j.applied?.backupId === id && j.applied?.sha === entry?.appliedSha;
       if (!entry || !entry.validated || !entry.originalBackup || entry.txn !== txn || !issuedHere || j.active !== id) throw new Error("Rollback requires an applied, issued transaction ID for this backup.");
-      const activeFile = path.join(this.paths.profiles, path.basename(await this.profileFilename(entry.pid)));
+      const targetId = entry.targetId || entry.pid;
+      const activeFile = path.join(this.paths.profiles, path.basename(await this.profileFilename(targetId)));
       const current = await readFile(activeFile);
       const currentHash = hash(current);
       if (!entry.appliedSha || currentHash !== entry.appliedSha) throw new Error("Rollback_CONFLICT: profile changed since apply; restore the full app backup instead.");
@@ -200,10 +227,10 @@ export class Vault {
       if (hash(await readFile(activeFile)) !== hash(original)) {
         await this.atomic(activeFile, current); throw new Error("Rollback write verification failed; safety copy restored.");
       }
-      try { await apply(original.toString("utf8")); }
+      try { await apply(original.toString("utf8"), targetId); }
       catch (e) {
         await this.atomic(activeFile, current);
-        try { await apply(current.toString("utf8")); } catch (inner) { throw new Error(`Rollback apply failed; files restored, runtime reapply failed: ${message(inner)}`); }
+        try { await apply(current.toString("utf8"), targetId); } catch (inner) { throw new Error(`Rollback apply failed; files restored, runtime reapply failed: ${message(inner)}`); }
         throw new Error(`Rollback core rejected; previous runtime configuration restored: ${message(e)}`);
       }
       await this.writeJournal((j) => { const b = j.backups.find((x: any) => x.id === id); b.applied = false; b.rollbackTxn = txn; b.rolledBackAt = Date.now(); j.active = null; });

@@ -9,6 +9,10 @@ export function parseConfig(text: string): { data: Record<string, any>; doc: Doc
   if (Buffer.byteLength(text, "utf8") > 8 * 1024 * 1024) throw new Error("YAML exceeds the 8 MiB editing limit.");
   const doc = parseDocument(text, { merge: true, uniqueKeys: true });
   if (doc.errors.length) throw new Error(doc.errors.slice(0, 4).map((e) => e.message).join("\n"));
+  if (doc.contents === null) {
+    const empty = parseDocument("{}");
+    return { data: {}, doc: empty };
+  }
   const data = doc.toJS({ maxAliasCount: 128 });
   if (!isMap(doc.contents) || data === null || typeof data !== "object" || Array.isArray(data)) {
     throw new Error("Configuration must be a YAML mapping.");
@@ -82,6 +86,7 @@ export function validateConfig(data: Record<string, any>): Finding[] {
     }
     if (!["ss", "vmess", "vless", "trojan", "hysteria", "hysteria2", "tuic", "socks5", "http", "anytls", "ssh", "wireguard"].includes(proxy.type.toLowerCase())) {
       warning("PROXY_TYPE_UNVERIFIED", `Proxy type ${proxy.type} requires a core deep-test before deployment.`, `proxies[${i}]`);
+      add(proxy.name, [proxy.type.toUpperCase()]);
       continue;
     }
     if (typeof proxy.server !== "string" || !proxy.server.trim() || !Number.isInteger(proxy.port) || proxy.port < 1 || proxy.port > 65535) fail("INVALID_PROXY_ENDPOINT", "Proxy needs server and a port in 1..65535.", `proxies[${i}]`);
@@ -90,7 +95,7 @@ export function validateConfig(data: Record<string, any>): Finding[] {
   }
 
   let policy: string[] = [];
-  for (const [name, [type]] of eligible) if (["DIRECT", "REJECT", "PASS"].includes(name)) policy.push(name);
+  for (const [name] of eligible) policy.push(name);
   const groupMap = new Map<string, any>();
   const groups = data["proxy-groups"] ?? [];
   if (!Array.isArray(groups)) fail("INVALID_GROUPS", "proxy-groups must be a list.", "proxy-groups");
@@ -132,9 +137,10 @@ export function validateConfig(data: Record<string, any>): Finding[] {
     const parts = rule.trim().split(/\s*,\s*/);
     if (parts.length < 2 || parts.some((p) => !p)) { fail("INVALID_RULE", "A rule needs a type, payload, and destination."); continue; }
     const type = parts[0].toUpperCase();
-    const destination = parts[parts.length - 1];
-    const payload = parts.length >= 3 ? parts[1] : "";
-    const options = parts.length >= 4 ? parts.slice(2, -1) : [];
+    const isMatch = type === "MATCH";
+    const destination = isMatch ? parts[1] : (parts.length >= 3 ? parts[2] : parts[parts.length - 1]);
+    const payload = !isMatch && parts.length >= 3 ? parts[1] : "";
+    const options = isMatch ? parts.slice(2) : (parts.length >= 4 ? parts.slice(3) : []);
     if (destination === "REJECT" || destination === "REJECT-DROP") warning("BLOCK_RULE", "Block rules are preserved as-is and need scope review.");
     const expected = { "DOMAIN": 3, "DOMAIN-SUFFIX": 3, "DOMAIN-KEYWORD": 3, "DOMAIN-REGEX": 3, "DOMAIN-WILDCARD": 3, "IP-CIDR": 3, "IP-CIDR6": 3, "IP-SUFFIX": 3, "IP-ASN": 3, "GEOIP": 3, "GEOSITE": 3, "PROCESS-NAME": 3, "PROCESS-PATH": 3, "PROCESS-NAME-REGEX": 3, "PROCESS-PATH-REGEX": 3, "DST-PORT": 3, "SRC-PORT": 3, "SRC-IP-CIDR": 3, "IN-PORT": 3, "NETWORK": 3, "DSCP": 3, "RULE-SET": 3, "MATCH": 2, "AND": 3, "OR": 3, "NOT": 3 } as Record<string, number>;
     if (!(type in expected) || parts.length < expected[type]) { fail("RULE_FORMAT", "Unrecognized or incomplete rule syntax; use the target core version's syntax.", `rules[${data.rules.indexOf(rule)}]`); continue; }
@@ -144,7 +150,8 @@ export function validateConfig(data: Record<string, any>): Finding[] {
     if (type === "DOMAIN" && !isDomain(payload)) fail("INVALID_DOMAIN", "DOMAIN payload is not a hostname.", `rules[${data.rules.indexOf(rule)}]`);
     if (type === "DOMAIN-SUFFIX" && payload.startsWith("+.")) warning("RULE_SYNTAX", "DOMAIN-SUFFIX expects a suffix, not a +. prefix.");
     if (["DST-PORT", "SRC-PORT", "IN-PORT"].includes(type) && !/^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/.test(payload)) fail("INVALID_PORT", "Rule port is not valid.");
-    if (!["DIRECT", "REJECT", "PASS"].includes(destination) && !policy.includes(destination) && groupMap.has(destination)) fail("UNKNOWN_RULE_TARGET", "Undeclared destination.");
+    if (["DIRECT", "REJECT", "REJECT-DROP", "PASS"].includes(destination)) { /* built-in target */ }
+    else if (!policy.includes(destination)) fail("UNKNOWN_RULE_TARGET", "Undeclared destination.", `rules[${data.rules.indexOf(rule)}]`);
     if (options.some((opt: string) => !["no-resolve", "src", "extended-matching"].includes(opt))) warning("RULE_OPTION_UNVERIFIED", "Rule option will be checked by the chosen core.");
     if (payload) localDomains.add(payload.toLowerCase().replace(/^\+\./, "").replace(/^\./, "").replace(/^\*\./, ""));
   }

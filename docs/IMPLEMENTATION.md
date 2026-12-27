@@ -23,7 +23,7 @@
 - `CLASH_VERGE_ADAPTER_MODE=app-confirm` 仅执行用户安装的绝对路径 `CLASH_VERGE_ADAPTER_BIN`，参数 `pid digest`（重载）或 `rollback backup_id digest`。stdout 必须含 64 位 digest 且 exit 0 才声明应用确认。该 adapter 应在本机 App 的 sidecar 侧调用经过版本核验、先验证候选/确认、无 shell 注入的入口；本仓的 fixture 只模拟应用确认并写本地标记，**不能写系统代理、创建 TUN、重启真实 App**。没有该 adapter 不是失败，返回 `applied:false` 并指导用户用 UI reload。它是 **adapter 约定不是上游公开稳定 API**；从未对具体 Verge Rev 版本实机完成。硬编码权限、Tauri command 名称和项目构建需据目标版本再核实。
 - 服务自身只在本机 loopback/Unix 端点上做控制，没有 HTTP MCP server、公网监听、自动开机或修改路由/系统设置的实现。
 - 原生 `LocalSocket` 的 provider 返回值与 controller HTTP 是同一个 JSON/HTTP 协议，协议手册见 [官方 API](https://wiki.metacubex.one/api/)。本机 socket 测试尚需在目标 macOS/Linux/Windows 的 app 上核实真实路径；这不是纯 Node `execFile` 跨平台保证。
-- `apply_change` 当前不校验 companion 的 JavaScript 语义，不执行 JS；对非 `rules|proxies|groups` 的配套项只可读。验证 root profile 与局部组件后，App 还需要合并计算全量运行时才能确定实际行为。merge 的动作若修改 key 顺序、增加其他域/规则、影响某策略，读取并人工审阅。
+- `apply_change` 当前不校验 companion 的 JavaScript 语义，不执行 JS；对 `rules|proxies|groups` 支持根键 patch，对 `merge` 支持受保护的 `raw_yaml`（拦截 `external-controller*`/`secret`），并在预览与应用时把宿主 profile 与已关联的 `rules/proxies/groups/merge` 合成后执行静态与 `mihomo -t` 校验。App 侧 `Script` 或系统开关仍可能进一步影响最终运行时，需结合人工审阅与生效后验证。
 
 ## 与 UX 目标之间的实际缺口（应当解决后再称完整 Agent）
 
@@ -32,6 +32,6 @@
 3. `set_proxy` 带 `domain` 的旧实验（未接入生产途径）不能代表用户实际直连端口和账号出口；本版在调用任何 API 切换之前拒绝 `domain` 参数（`DOMAIN_VERIFICATION_DISABLED`）。只对**整个已有 Selector** 切换，明确告知同组其他流量会一起变。验证单域名效果须改为用 preview 加实际连接/规则和独立的非代理观测，不能用此参数做“只改一个域名”的保证。
 4. 主 package 不含 Tauri adapter；native system proxy/TUN 必须 UI 或由用户批准另行安装可信适配器。每次修改前读 `/configs` 保护当前本服务，不保证 App 用户没有手动切换 GLOBAL；服务在 UI 之外不能阻止其他操作。
 5. 仅控制验证了 Linux Node + mihomo 1.19.35、fixture，Windows named pipe 和 macOS 路径/服务 IPC 未验证（**待核实**）。不要描述为所有平台已经 E2E。`editing policy` 是有意限制的静态模型，不是通用 Clash 核心；内核深测也不替代线上出口实验。
-6. 锁没有自动过期回收，服务退出可能留下 `mcp.lock`；这是防止双写。需确认持有进程已经终止后，由用户手工检查与移除该测试/运行锁，或使用新的隔离测试目录。锁和状态文件不应在不核对所属程序的情况下删除。回滚在 reload 后应用失败时采用 best-effort，但不承诺黑盒网络一定复原。
+6. `mcp.lock` 记录持有者 `{ pid, at }`：若检测到锁文件存在且持有 `pid` 已终止（`ESRCH`），新操作会自动回收陈旧锁；存活进程的锁仍严格互斥。回滚按 `targetId` 精确定位目标文件（主 profile 或具体 companion），在 reload 后应用失败时采用 best-effort，但不承诺黑盒网络一定复原。
 
 后续如果绑定 native adapter，先在同版本源码对齐 Tauri call/sidecar staged config API、唯一 owner、版本哈希、权限过滤和用户确认，再补每个 OS 的注入、断网、GUI 最后一步及真实基线 A/B。避免直接把这个 MCP 包指向 `app 内部文件副本`以绕过权限与互斥。

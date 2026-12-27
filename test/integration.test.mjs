@@ -208,3 +208,68 @@ test("unsafe write rollback refuses conflicting edits, untouched unrelated profi
     assert.equal(await readFile(path.join(f.root,"profiles.yaml"),"utf8"),f.manifest);
   } finally {await rm(f.root,{recursive:true,force:true});}
 });
+test("v0.1.1: comment-only merge template, companion prepend synthesis + diff + rollback, and stale lock reclaim",async()=>{
+  const m=await mock(),f=await fixture("127.0.0.1:"+m.port); process.env.CLASH_VERGE_SECRET="mock-local-secret";
+  try {
+    const mergeTemplate="# Profile Enhancement Merge Template for Clash Verge\n\n";
+    const groupsCompanion="prepend: []\nappend: []\ndelete: []\n";
+    await writeFile(path.join(f.root,"profiles","M-merge.yaml"),mergeTemplate);
+    await writeFile(path.join(f.root,"profiles","M-groups.yaml"),groupsCompanion);
+    const manifest=`current: L-main\nitems:\n  - uid: L-main\n    type: local\n    name: Daily\n    file: L-main.yaml\n    option:\n      rules: M-rules\n      groups: M-groups\n      merge: M-merge\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-groups\n    type: groups\n    file: M-groups.yaml\n  - uid: M-merge\n    type: merge\n    file: M-merge.yaml\n`;
+    await writeFile(path.join(f.root,"profiles.yaml"),manifest);
+
+    // 1. Comment-only merge companion parses cleanly as {}
+    const rm0=await tool(f.v,"read_config",{companion:"merge"});
+    assert.equal(rm0.error,false,JSON.stringify(rm0));
+    assert.deepEqual(rm0.config,{});
+
+    // 2. Stale mcp.lock from a non-existent PID is reclaimed safely, while active PID lock is respected
+    await mkdir(path.join(f.root,"agent-backups"),{recursive:true});
+    const lockPath=path.join(f.root,"agent-backups","mcp.lock");
+    await writeFile(lockPath,JSON.stringify({pid:99999999,at:Date.now()-60000,host:"local-operation"}));
+    const pg=await tool(f.v,"preview_change",{companion:"groups",patch:{set:{prepend:[{name:"US-Fallback",type:"fallback",proxies:["Node-A","Node-B"],url:"https://www.gstatic.com/generate_204",interval:300}]}}});
+    assert.equal(pg.valid,true,JSON.stringify(pg));
+    // Companion diff compares against M-groups.yaml, not L-main.yaml
+    assert.doesNotMatch(pg.diff.unifiedPreview.join("\n"),/mixed-port|media\.example\.test/);
+    const ag=await tool(f.v,"apply_change",{preview_id:pg.preview_id,confirm_preview:pg.confirm_preview});
+    assert.equal(ag.ok,true,JSON.stringify(ag));
+
+    // Active PID lock must NOT be reclaimed
+    await writeFile(lockPath,JSON.stringify({pid:process.pid,at:Date.now(),host:"local-operation"}));
+    const blocked=await tool(f.v,"preview_change",{companion:"rules",patch:{set:{prepend:["DOMAIN,lock.example.test,DIRECT"]}}});
+    assert.equal(blocked.error,true);
+    assert.match(blocked.message,/Another configuration operation is active/);
+    await rm(lockPath,{force:true});
+
+    // 3. Companion prepend synthesis catches unknown rule target AND accepts group added in groups companion
+    const badRule=await tool(f.v,"preview_change",{companion:"rules",patch:{set:{prepend:["DOMAIN,bad.example.test,GhostGroup"]}}});
+    assert.ok(badRule.error || badRule.valid===false,JSON.stringify(badRule));
+
+    const goodRule=await tool(f.v,"preview_change",{companion:"rules",patch:{set:{prepend:["DOMAIN,ok.example.test,US-Fallback"]}}});
+    assert.equal(goodRule.valid,true,JSON.stringify(goodRule));
+    assert.equal(goodRule.summary.groups,3);
+    const ar=await tool(f.v,"apply_change",{preview_id:goodRule.preview_id,confirm_preview:goodRule.confirm_preview});
+    assert.equal(ar.ok,true,JSON.stringify(ar));
+
+    // 4. Companion rollback restores M-rules.yaml (not L-main.yaml)
+    const rbr=await tool(f.v,"rollback_change",{backup_id:goodRule.preview_id,txn:ar.rollback_ticket,confirm:"rollback companion rule"});
+    assert.equal(rbr.rolledBack,true,JSON.stringify(rbr));
+    assert.equal(await readFile(path.join(f.root,"profiles","M-rules.yaml"),"utf8"),f.companion);
+
+    // 5. Merge companion preview via companion:'merge' + raw_yaml validates synthesized DNS & blocks protected keys, then rolls back to comment-only template
+    const badMerge=await tool(f.v,"preview_change",{companion:"merge",raw_yaml:"secret: hijack\n"});
+    assert.equal(badMerge.error,true);
+    assert.match(badMerge.message,/TOP-LEVEL_PROTECTED/);
+
+    const mergeYaml="# Profile Enhancement Merge Template for Clash Verge\n\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - 223.5.5.5\n  fallback:\n    - https://1.1.1.1/dns-query#US-Fallback\n";
+    const pm=await tool(f.v,"preview_change",{companion:"merge",raw_yaml:mergeYaml});
+    assert.equal(pm.valid,true,JSON.stringify(pm));
+    const am=await tool(f.v,"apply_change",{preview_id:pm.preview_id,confirm_preview:pm.confirm_preview});
+    assert.equal(am.ok,true,JSON.stringify(am));
+    assert.equal(await readFile(path.join(f.root,"profiles","M-merge.yaml"),"utf8"),mergeYaml);
+
+    const rbm=await tool(f.v,"rollback_change",{backup_id:pm.preview_id,txn:am.rollback_ticket,confirm:"restore empty merge template"});
+    assert.equal(rbm.rolledBack,true,JSON.stringify(rbm));
+    assert.equal(await readFile(path.join(f.root,"profiles","M-merge.yaml"),"utf8"),mergeTemplate);
+  } finally {delete process.env.CLASH_VERGE_SECRET;await m.close();await rm(f.root,{recursive:true,force:true});}
+});
