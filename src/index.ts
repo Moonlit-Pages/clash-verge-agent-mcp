@@ -4,7 +4,7 @@ import { callTool, runSummary, toolNames, type ToolName } from "./intent.js";
 import { resolvePaths, Vault } from "./safety.js";
 
 export function createServer(vault = new Vault(resolvePaths())) {
-  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "0.6.0" });
+  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "0.7.0" });
   const readConfig = z.object({
     profile: z.string().optional(), controller: z.string().optional(), unix_socket: z.string().optional(), named_pipe: z.string().optional(),
   });
@@ -104,6 +104,7 @@ export function createServer(vault = new Vault(resolvePaths())) {
     list_backups: { title: "Audit previews, backups and file drift", description: "Read-only view of the local agent-mcp.json journal: pending previews, active rollbackable transaction, and whether target files drifted on disk since apply.", input: z.object({ limit: z.number().int().min(1).max(40).optional(), include_previews: z.boolean().optional() }), destructive: false, readOnly: true },
     diff_runtime: { title: "Compare disk config vs live runtime", description: "Read-only drift inspector comparing the synthesized disk profile + companions against the live mihomo controller (/configs, /rules, /proxies) to detect un-reloaded disk edits, temporary runtime mode/TUN switches, and degraded automatic fallback/url-test groups.", input: readConfig, destructive: false, readOnly: true },
     audit_companions: { title: "Audit companion health & self-heal references", description: "Read-only resilience audit across groups/rules/merge companions after subscription updates: detects dangling node/group/DNS-#fragment references, shadowed dead rules, and dropped provider DNS policies, returning similarity-ranked replacement suggestions and ready-to-preview self-healing arguments.", input: z.object({ profile: z.string().optional() }), destructive: false, readOnly: true },
+    compare_profiles: { title: "Compare two profiles & migration readiness", description: "Read-only comparison between two local/remote profiles: summarizes node counts, regional coverage, shared/missing proxy groups, DNS setup, and whether current companion rules/groups can migrate cleanly onto target_profile.", input: z.object({ base_profile: z.string().optional(), target_profile: z.string().min(1).max(96) }), destructive: false, readOnly: true },
     update_subscription: { title: "Refresh a remote provider", description: "Refresh an already configured local provider on the live controller, not a subscription URL request from this server. DESTRUCTIVE: changes node availability and possible egress; confirm first.", input: readConfig.extend({ type: z.literal("remote"), provider: z.string(), action: z.enum(["update", "healthcheck"]).optional(), confirm: z.string() }), destructive: true, readOnly: false },
     adapter_status: { title: "Report native application adapter", description: "Report opt-in reload adapter status (none, mihomo-reload, or external app-confirm binary).", input: z.object({}), destructive: false, readOnly: true },
   };
@@ -117,5 +118,78 @@ export function createServer(vault = new Vault(resolvePaths())) {
       return { ...r, content: [{ type: "text" as const, text: validated ?? "No result." }] };
     });
   }
+
+  const registerJsonResource = (name: string, uri: string, title: string, description: string, toolName: ToolName, toolArgs: Record<string, any> = {}) => {
+    server.registerResource(name, uri, { title, description, mimeType: "application/json" }, async (u, extra) => {
+      const r = await callTool(toolName, toolArgs, vault, extra.signal);
+      return {
+        contents: [{
+          uri: u.toString(),
+          mimeType: "application/json",
+          text: r.content?.[0]?.text ?? "{}",
+        }],
+      };
+    });
+  };
+
+  registerJsonResource("control_plane_status", "clash-verge://status", "Control-plane status", "Redacted live mihomo controller & Clash Verge switch status.", "get_status");
+  registerJsonResource("profiles_manifest", "clash-verge://profiles", "Profiles manifest", "Redacted list of Clash Verge profiles and active selection.", "list_profiles");
+  registerJsonResource("companions_audit", "clash-verge://companions/audit", "Companion integrity audit", "Read-only audit of current profile companions (dangling references & self-heal check).", "audit_companions");
+  registerJsonResource("backups_journal", "clash-verge://backups", "Backups & drift journal", "Read-only summary of pending previews, active rollback transaction, and disk drift.", "list_backups");
+
+  server.registerPrompt("route-services", {
+    title: "Route services to a dedicated fallback group with anti-poisoning DNS",
+    description: "Guided review-first workflow using the service_egress recipe, verify_route, and query_dns.",
+    argsSchema: {
+      services: z.string().describe("Comma-separated services, e.g. chatgpt,google,meta,linkedin"),
+      node_filter: z.string().describe("Regex matching desired nodes, e.g. 🇺🇸|US|OpenAI"),
+      group_name: z.string().optional().describe("Target fallback group name (default: US-Fallback)"),
+    },
+  }, ({ services, node_filter, group_name }) => {
+    const svcList = services.split(",").map((s) => s.trim()).filter(Boolean);
+    const grp = group_name?.trim() || "US-Fallback";
+    return {
+      messages: [{
+        role: "user",
+        content: {
+          type: "text",
+          text: `Follow a strict review-first workflow for Clash Verge Rev:\n1. Call get_status, list_profiles, and inspect_geodata to verify the active profile and GEOSITE categories for [${svcList.join(", ")}].\n2. Call preview_change with recipe="service_egress" and recipe_spec={ services: ${JSON.stringify(svcList)}, group_name: ${JSON.stringify(grp)}, filter_regex: ${JSON.stringify(node_filter)}, configure_dns: true }.\n3. Show me the diff, any DNS_OVERRIDE_SHADOWED / SCRIPT_LAYER_UNVERIFIED warnings, and stop for my explicit confirmation before calling apply_change.\n4. After reload, verify using query_dns, test_delay(target=${JSON.stringify(grp)}), and verify_route.`,
+        },
+      }],
+    };
+  });
+
+  server.registerPrompt("diagnose-domain", {
+    title: "Diagnose why a domain is not routing or resolving as expected",
+    description: "Read-only multi-layer diagnosis across DNS, GeoSite/GeoIP/Rule-Set, live connections, and runtime drift.",
+    argsSchema: {
+      domain: z.string().describe("Target domain hostname, e.g. chatgpt.com"),
+    },
+  }, ({ domain }) => ({
+    messages: [{
+      role: "user",
+      content: {
+        type: "text",
+        text: `Perform a read-only routing and DNS diagnosis for '${domain}':\n1. Call get_status and diff_runtime to check mode, TUN/system_proxy state, un-reloaded disk changes, and degraded automatic groups.\n2. Call query_dns(name=${JSON.stringify(domain)}, type="A") and inspect_geodata(domain=${JSON.stringify(domain)}) + inspect_geodata(ip=<resolved IP>).\n3. Call inspect_rules(domain=${JSON.stringify(domain)}) to identify firstMatch across explicit rules, GEOSITE, and RULE-SET.\n4. Call verify_route(domain=${JSON.stringify(domain)}) and inspect_connections(host=${JSON.stringify(domain)}) to compare actual live rule match and outbound chains, then report findings without mutating configuration.`,
+      },
+    }],
+  }));
+
+  server.registerPrompt("heal-after-update", {
+    title: "Audit and self-heal companion references after a subscription update",
+    description: "Detects renamed/removed subscription nodes in custom groups/rules and prepares a safe self-healing preview.",
+    argsSchema: {
+      profile: z.string().optional().describe("Optional profile UID (defaults to current profile)"),
+    },
+  }, ({ profile }) => ({
+    messages: [{
+      role: "user",
+      content: {
+        type: "text",
+        text: `Check companion resilience after subscription refresh${profile ? ` for profile '${profile}'` : ""}:\n1. Call audit_companions${profile ? `({ profile: ${JSON.stringify(profile)} })` : "({})"} and read_logs({ level: "warning" }).\n2. If healthy is false, present all dangling node/group/DNS references, shadowed rules, and similarity-ranked replacement suggestions.\n3. If suggestedPreviewArgs is available, run preview_change with it, show the diff, and wait for my confirmation before calling apply_change.`,
+      },
+    }],
+  }));
+
   return server;
 }

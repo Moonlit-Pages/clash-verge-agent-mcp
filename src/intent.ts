@@ -25,9 +25,10 @@ import { handleListBackups, handleQueryDns, handleReadLogs, handleTestDelay, han
 import { computeRuntimeDiff, expandPolicyRecipe } from "./recipes.js";
 import { extractMmdbSummary, loadMmdb, loadMrsFile, lookupMmdbIp, mrsDomainSetMatches, mrsIpCidrSetMatches, type MmdbDatabase, type MrsRuleSet } from "./mmdb_mrs.js";
 import { handleAuditCompanions } from "./audit.js";
+import { handleCompareProfiles } from "./doctor.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "list_backups" | "diff_runtime" | "audit_companions" | "update_subscription" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "list_backups", "diff_runtime", "audit_companions", "update_subscription", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "list_backups" | "diff_runtime" | "audit_companions" | "compare_profiles" | "update_subscription" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "list_backups", "diff_runtime", "audit_companions", "compare_profiles", "update_subscription", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -743,6 +744,9 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   }
   if (name === "audit_companions") {
     return await handleAuditCompanions(out, pid(v.profile), loadCachedProviderCatalog);
+  }
+  if (name === "compare_profiles") {
+    return await handleCompareProfiles(out, pid(v.base_profile), String(v.target_profile ?? ""), loadCachedProviderCatalog);
   }
   if (name === "update_subscription") {
     confirmation(v.confirm);

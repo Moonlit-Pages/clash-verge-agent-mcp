@@ -26,6 +26,7 @@
 | `list_backups` | 可选 `limit(1..40),include_previews` | `activeBackupId,hasPendingInterruptedTx,backups[id,kind,state,activeForRollback,drifted]` | 自动清理超期未应用的 `previewOnly` 快照 |
 | `diff_runtime` | 可选 `profile` 及控制器覆盖参数 | `inSync,reloadRecommended,counts,settingDrifts[],groups{onlyOnDisk,onlyInRuntime,memberMismatches,degradedAutomaticGroups},rules{headAligned,pendingOnDiskSample,onlyInRuntimeSample}` | 控制器不可达或 profile 不存在 |
 | `audit_companions` | 可选 `profile` | `healthy,inventory,issues{danglingGroupMembers,danglingGroupProviders,danglingRules,shadowedRules,danglingDnsRefs,droppedProviderPolicies},suggestedPreviewArgs` | profile 不存在或非 local/remote 宿主 |
+| `compare_profiles` | ★ `target_profile`，可选 `base_profile`（默认当前 profile） | `baseProfile,targetProfile`（节点数/地区分布/DNS 摘要）及 `comparison{sharedGroups,groupsMissingInTarget,groupsAddedInTarget,companionMigration}` | 源或目标 profile 不存在、与自身对比 |
 | `update_subscription` ★破坏性 | `type:"remote", provider, confirm`，可选 `action:"update"|"healthcheck"` | `updated, healthcheck, provider, restoredGroups, missingSelections` 与 selection 快照 | 未关联 profile、provider 不存在、缺确认、控制器失败；仅已存在的本地 provider。刷新可能换 endpoints，不对任意订阅 URL 发网络请求 |
 | `adapter_status` | 无 | `mode,configured,contract` | 无；当前默认 `none`，不是可应用状态的保证 |
 

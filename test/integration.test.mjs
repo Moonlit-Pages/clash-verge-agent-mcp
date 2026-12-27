@@ -923,3 +923,81 @@ test("v0.6.0: audit_companions self-healing after subscription node rename, MMDB
     assert.equal(auditAfter.healthy,true,JSON.stringify(auditAfter));
   } finally {delete process.env.CLASH_VERGE_SECRET;await m.close();await rm(f.root,{recursive:true,force:true});}
 });
+test("v0.7.0: --doctor CLI (Markdown & JSON privacy), MCP resources/prompts protocol, and compare_profiles migration readiness",async()=>{
+  const m=await mock(),f=await fixture("127.0.0.1:"+m.port); process.env.CLASH_VERGE_SECRET="mock-local-secret";
+  let client;
+  try {
+    // Prepare primary & backup remote profiles + companions + geodata
+    const primaryYaml=`mode: rule\nmixed-port: 18997\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver-policy:\n    sub1.provider.test: https://dns1.provider.test/dns-query\nproxies:\n  - { name: "🇺🇸 US-01", type: socks5, server: localhost, port: 11080 }\n  - { name: "🇭🇰 HK-01", type: socks5, server: localhost, port: 11081 }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: ["🇺🇸 US-01", "🇭🇰 HK-01", DIRECT] }\n  - { name: OpenAI, type: select, proxies: ["🇺🇸 US-01"] }\nrules:\n  - 'MATCH,DIRECT'\n`;
+    const backupYaml=`mode: rule\nmixed-port: 18997\ndns:\n  enable: true\n  enhanced-mode: fake-ip\nproxies:\n  - { name: "🇯🇵 JP-01", type: socks5, server: localhost, port: 12080 }\n  - { name: "🇸🇬 SG-01", type: socks5, server: localhost, port: 12081 }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: ["🇯🇵 JP-01", "🇸🇬 SG-01", DIRECT] }\nrules:\n  - 'MATCH,DIRECT'\n`;
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),primaryYaml);
+    await writeFile(path.join(f.root,"profiles","R-backup.yaml"),backupYaml);
+    await writeFile(path.join(f.root,"profiles","M-groups.yaml"),`prepend:\n  - name: US-Fallback\n    type: fallback\n    proxies:\n      - "🇺🇸 US-01"\n    url: https://www.gstatic.com/generate_204\n    interval: 300\nappend: []\ndelete: []\n`);
+    await writeFile(path.join(f.root,"profiles","M-rules.yaml"),`prepend:\n  - 'DOMAIN-SUFFIX,chatgpt.example.test,US-Fallback'\n  - 'DOMAIN-SUFFIX,legacy.example.test,OpenAI'\nappend: []\ndelete: []\n`);
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: PrimarySub\n    file: L-main.yaml\n    option:\n      rules: M-rules\n      groups: M-groups\n  - uid: R-backup\n    type: remote\n    name: BackupSub\n    file: R-backup.yaml\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-groups\n    type: groups\n    file: M-groups.yaml\n`);
+    await writeFile(path.join(f.root,"geosite.dat"),makeGeoSiteFixture({OPENAI:[[2,"openai.com"]]}));
+    await writeFile(path.join(f.root,"geoip.dat"),makeGeoIpFixture({CN:[[[223,5,5,0],24]]}));
+
+    // 1. compare_profiles detects region coverage, missing groups, and companion migration gaps
+    const cmp=await tool(f.v,"compare_profiles",{target_profile:"R-backup"});
+    assert.equal(cmp.baseProfile.regions.US,1,JSON.stringify(cmp));
+    assert.equal(cmp.targetProfile.regions.JP,1);
+    assert.deepEqual(cmp.comparison.sharedGroups,["Proxy"]);
+    assert.deepEqual(cmp.comparison.groupsMissingInTarget,["OpenAI"]);
+    assert.equal(cmp.comparison.companionMigration.readyWithoutEdits,false);
+    assert.equal(cmp.comparison.companionMigration.incompatibleCompanionNodes[0].missingNodeInTarget,"🇺🇸 US-01");
+    assert.deepEqual(cmp.comparison.companionMigration.incompatibleCompanionRuleTargets,["OpenAI"]);
+
+    // 2. MCP stdio Resources & Prompts verification
+    const transport=new StdioClientTransport({
+      command:process.execPath,
+      args:[path.join(repo,"dist/cli.js")],
+      env:{...process.env,CLASH_VERGE_DIR:f.root,CLASH_VERGE_CONTROLLER:`127.0.0.1:${m.port}`,CLASH_VERGE_SECRET:"mock-local-secret"},
+    });
+    client=new Client({name:"v070-client",version:"0.7.0"});
+    await client.connect(transport);
+
+    const resList=await client.listResources();
+    const uris=resList.resources.map(r=>r.uri);
+    assert.ok(uris.includes("clash-verge://status"),JSON.stringify(uris));
+    assert.ok(uris.includes("clash-verge://companions/audit"));
+    const statusResource=await client.readResource({uri:"clash-verge://status"});
+    const statusJson=JSON.parse(statusResource.contents[0].text);
+    assert.equal(statusJson.controllerAvailable,true);
+    assert.doesNotMatch(statusResource.contents[0].text,/mock-local-secret/);
+
+    const promptList=await client.listPrompts();
+    const promptNames=promptList.prompts.map(p=>p.name);
+    assert.deepEqual(promptNames.sort(),["diagnose-domain","heal-after-update","route-services"]);
+    const routePrompt=await client.getPrompt({name:"route-services",arguments:{services:"chatgpt,google",node_filter:"US",group_name:"US-Auto"}});
+    assert.match(routePrompt.messages[0].content.text,/service_egress/);
+    assert.match(routePrompt.messages[0].content.text,/US-Auto/);
+
+    // 3. CLI --doctor --json & Markdown privacy verification (no paths, secrets, or profile UIDs leaked)
+    const runDoc=(extraArgs)=>new Promise((res,rej)=>{
+      const p=spawn(process.execPath,[path.join(repo,"dist/cli.js"),"--doctor",...extraArgs],{
+        env:{...process.env,CLASH_VERGE_DIR:f.root,CLASH_VERGE_CONTROLLER:`127.0.0.1:${m.port}`,CLASH_VERGE_SECRET:"mock-local-secret"},
+      });
+      let out="",err="";
+      p.stdout.on("data",d=>out+=d.toString("utf8"));
+      p.stderr.on("data",d=>err+=d.toString("utf8"));
+      p.on("exit",code=>res({code,out,err}));
+      p.on("error",rej);
+    });
+    const docJson=await runDoc(["--json"]);
+    assert.equal(docJson.code,0,docJson.out+docJson.err);
+    const parsedDoc=JSON.parse(docJson.out);
+    assert.equal(parsedDoc.controlPlaneReady,true);
+    assert.doesNotMatch(docJson.out,/mock-local-secret|L-main|PrimarySub|clash-agent-fixture/);
+
+    const docMd=await runDoc([]);
+    assert.equal(docMd.code,0);
+    assert.match(docMd.out,/# Clash Verge Agent MCP Doctor/);
+    assert.doesNotMatch(docMd.out,/mock-local-secret|L-main|clash-agent-fixture/);
+  } finally {
+    if(client) await client.close().catch(()=>{});
+    delete process.env.CLASH_VERGE_SECRET;
+    await m.close();
+    await rm(f.root,{recursive:true,force:true});
+  }
+});

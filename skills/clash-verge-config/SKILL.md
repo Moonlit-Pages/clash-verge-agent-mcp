@@ -34,6 +34,7 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `verify_route` | 只读；经本地 `mixed-port` 发起无状态探针并关联 `/connections`，一键验证真实命中规则与代理出口链 |
 | `read_logs` `list_backups` | 只读；读取脱敏日志尾部排查内核报错、审计待确认预览与已应用文件的磁盘漂移状态 |
 | `diff_runtime` `audit_companions` | 只读；对比磁盘合成配置与实时运行时漂移，并在订阅刷新后扫描配套层悬空节点/组/DNS 引用与死规则、生成一键自愈预览建议 |
+| `compare_profiles` | 只读；对比两个 Profile 的节点地区分布、策略组差异及当前配套层迁移兼容性 |
 | `update_subscription` | **节点和出口会变、用户确认**；已配置本地 provider 刷新，不给订阅 URL |
 | `adapter_status` | 只读；Opt-in app adapter，无配置时不能声称自动 reload |
 
