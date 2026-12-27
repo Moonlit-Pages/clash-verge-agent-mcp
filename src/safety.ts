@@ -178,6 +178,79 @@ export class Vault {
     await this.writeJournal((j) => { j.backups = [({ id, label, pid, sha: hash(text), at: Date.now(), validated: result.valid, ...meta, originalBackup: meta.originalBackup || null, active: false }), ...(j.backups ?? [])].slice(0, 40); });
     return { id, sha: hash(text), validation: result };
   }
+  async bundleSnapshot(items: Array<{ targetId: string; companion?: string; baseSha: string; text: string }>, effectiveYaml: string, label: string, pid: string, extraFindings: Finding[] = [], signal?: AbortSignal) {
+    await this.ensureDir();
+    const id = `b-${stamp(new Date())}-${randomBytes(3).toString("hex")}`;
+    const result = await this.validateCandidate(effectiveYaml, true, signal);
+    const findings = [...result.findings, ...extraFindings];
+    const valid = !findings.some((f) => f.level === "error");
+    const validation = { ...result, valid, findings };
+    const bundleItems: Array<{ index: number; targetId: string; companion: string | null; baseSha: string; sha: string }> = [];
+    for (let idx = 0; idx < items.length; idx++) {
+      const it = items[idx];
+      await this.atomic(path.join(this.paths.backups, `${id}.${idx}.yaml`), it.text);
+      bundleItems.push({ index: idx, targetId: it.targetId, companion: it.companion ?? null, baseSha: it.baseSha, sha: hash(it.text) });
+    }
+    const combinedSha = hash(bundleItems.map((x) => `${x.targetId}:${x.sha}`).join("|"));
+    await this.writeJournal((j) => {
+      j.backups = [({
+        id, label, pid, sha: combinedSha, at: Date.now(), validated: valid,
+        kind: "bundle", bundle: bundleItems, originalBackup: pid, active: false,
+      }), ...(j.backups ?? [])].slice(0, 40);
+    });
+    return { id, sha: combinedSha, bundle: bundleItems, validation };
+  }
+  async writeBundleApplied(items: Array<{ index: number; targetId: string; baseSha: string; text: string }>, backupId: string, record: Record<string, any> = {}) {
+    const manifestPath = path.join(this.paths.root, "profiles.yaml");
+    const manifestBefore = await readFile(manifestPath, "utf8");
+    const manifestData = parseConfig(manifestBefore).data;
+    const resolved: Array<{ index: number; targetId: string; file: string; old: Buffer; oldHash: string; text: string; newHash: string }> = [];
+    const seenTargets = new Set<string>();
+    for (const it of items) {
+      if (seenTargets.has(it.targetId)) throw new Error(`Duplicate target ${it.targetId} in bundle.`);
+      seenTargets.add(it.targetId);
+      const item = manifestData.items?.find((i: any) => i.uid === it.targetId);
+      const relative = item?.file;
+      if (typeof relative !== "string" || relative.includes("/") || relative.includes("\\") || relative.startsWith(".") || !/\.ya?ml$/.test(relative)) throw new Error("Profile filename is unsafe.");
+      const file = path.join(this.paths.profiles, relative);
+      const old = await readFile(file);
+      const oldHash = hash(old);
+      if (oldHash !== it.baseSha) throw new Error("PREVIEW_CHANGED: one or more bundle targets changed since preview. Generate a new preview.");
+      await this.atomic(path.join(this.paths.backups, `${backupId}.${it.index}.original`), old);
+      resolved.push({ index: it.index, targetId: it.targetId, file, old, oldHash, text: it.text, newHash: hash(it.text) });
+    }
+    const previous = await this.readJournal();
+    const tx = { kind: "bundle", targets: resolved.map((r) => ({ index: r.index, targetId: r.targetId, file: r.file, expectedSha: r.oldHash })), manifest: manifestPath, manifestSha: hash(manifestBefore), backupId, at: Date.now(), ...record };
+    await this.writeJournal((j) => { j.active = backupId; j.pending = tx; });
+    const written: typeof resolved = [];
+    try {
+      if (hash(await readFile(manifestPath)) !== hash(manifestBefore)) throw new Error("CONFLICT: manifest changed while bundle was being applied.");
+      for (const r of resolved) {
+        if (hash(await readFile(r.file)) !== r.oldHash) throw new Error(`CONFLICT: ${r.targetId} changed while bundle was being prepared.`);
+      }
+      for (const r of resolved) {
+        await this.atomic(r.file, r.text);
+        written.push(r);
+        if (hash(await readFile(r.file)) !== r.newHash) throw new Error(`WRITE_VERIFY_FAILED: ${r.targetId}`);
+      }
+      const combinedSha = hash(resolved.map((x) => `${x.targetId}:${x.newHash}`).join("|"));
+      await this.writeJournal((j) => {
+        j.pending = null;
+        j.applied = { backupId, pid: record.pid ?? resolved[0]?.targetId, sha: combinedSha, bundle: resolved.map((x) => ({ index: x.index, targetId: x.targetId, sha: x.newHash })), at: Date.now() };
+      });
+      return { backupId, sha: combinedSha, targets: resolved.map((x) => ({ index: x.index, targetId: x.targetId, sha: x.newHash })) };
+    } catch (e) {
+      try {
+        for (const r of [...written].reverse()) {
+          const now = await readFile(r.file);
+          if (hash(now) === r.newHash) await this.atomic(r.file, r.old);
+          else if (hash(now) !== r.oldHash) throw new Error(`Recovery conflict on ${r.targetId}: file changed again.`);
+        }
+        await this.writeJournal((j) => { j.pending = null; j.applied = previous.applied; j.active = previous.active ?? null; });
+      } catch (rollback) { throw new Error(`${message(e)}; rollback failed: ${message(rollback)}. Retain app-data copy; see pending journal.`); }
+      throw new Error(`SAFE_EXIT: ${message(e)}; previous files restored. Runtime was not reloaded.`);
+    }
+  }
   async writeApplied(pid: string, text: string, backupId: string, record: Record<string, any> = {}) {
     const manifestPath = path.join(this.paths.root, "profiles.yaml");
     const manifestBefore = await readFile(manifestPath, "utf8");
@@ -214,6 +287,37 @@ export class Vault {
       const entry = j.backups.find((b: any) => b.id === id);
       const issuedHere = j.applied?.backupId === id && j.applied?.sha === entry?.appliedSha;
       if (!entry || !entry.validated || !entry.originalBackup || entry.txn !== txn || !issuedHere || j.active !== id) throw new Error("Rollback requires an applied, issued transaction ID for this backup.");
+      if (entry.kind === "bundle" && Array.isArray(entry.bundle)) {
+        const appliedMap = new Map<string, string>((j.applied?.bundle ?? []).map((x: any) => [String(x.targetId), String(x.sha)]));
+        const items: Array<{ index: number; targetId: string; activeFile: string; current: Buffer; original: Buffer }> = [];
+        for (const it of entry.bundle) {
+          const activeFile = path.join(this.paths.profiles, path.basename(await this.profileFilename(it.targetId)));
+          const current = await readFile(activeFile);
+          const expectedApplied = appliedMap.get(it.targetId);
+          if (!expectedApplied || hash(current) !== expectedApplied) throw new Error("Rollback_CONFLICT: profile changed since apply; restore the full app backup instead.");
+          const original = await readFile(path.join(this.paths.backups, `${id}.${it.index}.original`));
+          if (hash(original) !== it.baseSha) throw new Error("Original artifact digest mismatch.");
+          const check = await this.validateCandidate(original.toString("utf8"));
+          if (!check.valid) throw new Error("Original backup no longer passes validation.");
+          items.push({ index: it.index, targetId: it.targetId, activeFile, current, original });
+        }
+        const restored: typeof items = [];
+        try {
+          for (const it of [...items].reverse()) {
+            await this.atomic(it.activeFile, it.original);
+            restored.push(it);
+            if (hash(await readFile(it.activeFile)) !== hash(it.original)) throw new Error(`Rollback write verification failed on ${it.targetId}`);
+          }
+          for (const it of [...items].reverse()) {
+            await apply(it.original.toString("utf8"), it.targetId);
+          }
+        } catch (e) {
+          for (const it of restored) await this.atomic(it.activeFile, it.current).catch(() => {});
+          throw new Error(`Rollback failed; previous configuration restored where possible: ${message(e)}`);
+        }
+        await this.writeJournal((j) => { const b = j.backups.find((x: any) => x.id === id); b.applied = false; b.rollbackTxn = txn; b.rolledBackAt = Date.now(); j.active = null; });
+        return;
+      }
       const targetId = entry.targetId || entry.pid;
       const activeFile = path.join(this.paths.profiles, path.basename(await this.profileFilename(targetId)));
       const current = await readFile(activeFile);

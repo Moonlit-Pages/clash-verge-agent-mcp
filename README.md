@@ -4,21 +4,21 @@
 
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
-> **适用版本：0.1.1（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验和 MCP stdio 协议；部署前请先阅读[安全边界](#安全边界)。
+> **适用版本：0.2.0（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验和 MCP stdio 协议；部署前请先阅读[安全边界](#安全边界)。
 
 ## 它能做什么
 
 - **读取**：查看 Clash Verge Rev 的 profile、当前选择、原始配置片段、关联增强项，以及实时规则、代理组、连接和控制器状态。
 - **校验**：检查 YAML 语法与规则语义；配置同版本 `mihomo` 后，对每个候选配置执行真实 `-t` 校验。
-- **预览**：生成候选文件、备份和脱敏 diff，支持单域名指定节点/直连、进程分流、局域网守护、受限字段 patch、完整 YAML 和基于备份的候选。
-- **确认后应用**：只写入 App 清单登记的本地 profile 及其 `rules` / `proxies` / `groups` / `merge` 配套文件；支持冲突检测、备份日志和受保护回滚。
+- **预览**：生成候选文件、备份和脱敏 diff，支持**跨 `groups` / `rules` / `merge` 多文件原子事务（Bundle）**、面向远程订阅配套层的结构化动作（`upsert_group`、`prepend_rules`、`remove_rules`、`configure_dns`）、单域名指定节点/直连、进程分流、局域网守护、受限字段 patch、完整 YAML 和基于备份的候选，内置 Clash Verge 渲染管线模拟与 UI DNS 覆写/Script 冲突预警。
+- **确认后应用**：只写入 App 清单登记的本地 profile 及其 `rules` / `proxies` / `groups` / `merge` 配套文件；支持单文件或多文件 Bundle 原子写入、冲突检测、备份日志和受保护一键回滚。
 - **运行时控制**：切换已有显式 Selector、临时切换 `rule` / `direct` 模式、检查连接和规则、关闭单条连接、刷新已存在的本地 provider。
 - **开关意图**：备份并写入 `verge.yaml` 中的系统代理 / TUN 开关；**不会**代替 App 或操作系统实际创建 TUN、安装系统代理或提权。
 - **附带 Skill**：[`clash-verge-config`](skills/clash-verge-config/SKILL.md) 约束 Agent 的调用顺序、确认流程与“不影响日常上网”的检查方法。
 
 ## 安全边界
 
-| 层面 | 0.1.1 的行为 |
+| 层面 | 0.2.0 的行为 |
 |---|---|
 | 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile 和限定配套项（`rules` / `proxies` / `groups` / `merge`）；不改订阅 URL、不直接写 App 生成的运行时 `config.yaml`。 |
 | 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
@@ -75,7 +75,7 @@ corepack pnpm test
 
 未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
 
-**发布前验证结果（2026-12-28）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）上运行，11/11 通过。覆盖真实 `-t` 接受/拒绝、MCP `initialize` / `tools/list` / `tools/call`、两阶段确认、companion `prepend`/`append`/`delete` 与 `merge` 合成深测及精确回滚、空注释模板解析、僵尸锁自动回收、失败适配器恢复、回滚冲突、单连接关闭、无 `GLOBAL`、provider 刷新与脱敏。它不是 Clash Verge GUI、真实 OS 路由或用户网络出口的端到端测试。
+**发布前验证结果（2026-12-28）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）上运行，12/12 通过。覆盖真实 `-t` 接受/拒绝、MCP `initialize` / `tools/list` / `tools/call`、两阶段确认、跨 `groups` + `rules` + `merge` 多文件原子事务（Bundle）预览/应用/一键回滚、配套层高层 action（含正则筛节点与订阅 DNS 解析器自动保护）、Clash Verge 渲染管线冲突预警（`DNS_OVERRIDE_SHADOWED` / `SCRIPT_LAYER_UNVERIFIED`）、`geosite.dat` 零依赖解析与 `GEOSITE` 首条规则命中推演、空注释模板解析、僵尸锁自动回收、失败适配器恢复、回滚冲突、单连接关闭、无 `GLOBAL`、provider 刷新与脱敏。它不是 Clash Verge GUI、真实 OS 路由或用户网络出口的端到端测试。
 
 ## 接入 MCP 客户端
 
@@ -110,7 +110,7 @@ corepack pnpm test
 | `CLASH_VERGE_UNIX_SOCKET` | 可选，Unix socket 的绝对路径；用于支持该控制方式的系统。 |
 | `CLASH_VERGE_ADAPTER_MODE` / `CLASH_VERGE_ADAPTER_BIN` | 可选的可信应用适配器。当前适配器契约不是上游稳定 API，使用前必须自行核对目标 Clash Verge 版本；详见[安装说明](docs/INSTALL.md#已配置适配器可选未实装平台绑定)。 |
 
-Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入，并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 14 个工具，且只读调用 `get_status` / `list_profiles` 能成功。
+Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入，并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 15 个工具，且只读调用 `get_status` / `list_profiles` 能成功。
 
 ## 推荐工作流
 
@@ -129,7 +129,7 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 
 ## 工具一览
 
-共 14 个工具。完整参数、返回字段、错误码与边界见[工具契约](docs/TOOLS.md)。
+共 15 个工具。完整参数、返回字段、错误码与边界见[工具契约](docs/TOOLS.md)。
 
 | 工具 | 作用 | 性质 |
 |---|---|---|
@@ -137,21 +137,22 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 | `list_profiles` | 列出 profile、当前项和关联信息 | 只读 |
 | `read_config` | 读取原始片段、关联增强项或已渲染的运行时规则/组 | 只读、脱敏 |
 | `validate_config` | YAML、策略检查与真实内核深测 | 只读 |
-| `preview_change` | 生成候选、备份、校验结果与 diff | 写预审文件，不激活 |
-| `apply_change` | 用一次性票据应用已预览的本地 profile | 破坏性、需确认 |
-| `rollback_change` | 恢复指定已应用备份 | 破坏性、需确认 |
+| `preview_change` | 生成单文件或多文件 Bundle 候选、全渲染管线校验与 diff | 写预审文件，不激活 |
+| `apply_change` | 用一次性票据原子应用已预览的 profile 或配套 Bundle | 破坏性、需确认 |
+| `rollback_change` | 原子恢复指定已应用的单文件或 Bundle 备份 | 破坏性、需确认 |
 | `set_proxy` | 切换一个已有显式 Selector | 影响共享选择器、需确认 |
 | `set_mode` | 临时切换 `rule` / `direct` | 影响运行时路由、需确认 |
 | `set_network_switch` | 备份并写入 `system_proxy` / `tun` 开关 | 仅写 App 开关、需确认 |
 | `inspect_connections` | 分页检查连接；可按单个 ID 关闭 | 关闭单条时为破坏性 |
-| `inspect_rules` | 分页读取运行时规则并辅助域名匹配 | 只读 |
+| `inspect_rules` | 分页读取运行时规则并结合 `geosite.dat` 推演 `firstMatch` | 只读 |
+| `inspect_geodata` | 查询本机 `geosite.dat` 类目、条目明细与域名反查 | 只读 |
 | `update_subscription` | 更新或健康检查已存在的本地 provider | 会改变节点可用性、需确认 |
 | `adapter_status` | 报告可选应用适配器的配置状态 | 只读 |
 
 说明：
 
 - `profile` 参数使用 `profiles.yaml` 中的 `uid`，不是文件名或显示名称。
-- `preview_change` 支持的结构化 action：`domain_direct`、`domain_node`、`offload_process`、`lan_guard`；也支持受限顶层 `patch`、完整 `raw_yaml` 和 `profile_based_on`。
+- `preview_change` 支持单目标修改与 `changes: [...]` 多配套层原子 Bundle；结构化 action 包括本地 profile 动作（`domain_direct`、`domain_node`、`offload_process`、`lan_guard`）与配套层动作（`upsert_group`、`prepend_rules`、`remove_rules`、`configure_dns`）；也支持受限顶层 `patch`、完整 `raw_yaml` 和 `profile_based_on`。
 - `apply_change` 的 `applied:true` 仅在可信适配器明确确认时出现；默认只完成受校验的文件写入。
 - `set_proxy` 当前拒绝 `domain` 参数，**不会**承诺只影响某一个域名；它只切换整个 Selector，且不关闭旧连接。
 - 完整规则、DNS、IPv6、QUIC 与 WebRTC 的影响需要独立验证，任何单个“查 IP”结果都不足以证明日常上网零影响。

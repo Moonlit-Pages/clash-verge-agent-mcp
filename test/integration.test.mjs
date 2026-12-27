@@ -273,3 +273,148 @@ test("v0.1.1: comment-only merge template, companion prepend synthesis + diff + 
     assert.equal(await readFile(path.join(f.root,"profiles","M-merge.yaml"),"utf8"),mergeTemplate);
   } finally {delete process.env.CLASH_VERGE_SECRET;await m.close();await rm(f.root,{recursive:true,force:true});}
 });
+function pbVarint(n){const a=[];while(n>=0x80){a.push((n&0x7f)|0x80);n=Math.floor(n/128);}a.push(n);return Buffer.from(a);}
+function pbBytes(fieldNo,buf){return Buffer.concat([pbVarint((fieldNo<<3)|2),pbVarint(buf.length),buf]);}
+function pbUint(fieldNo,val){return Buffer.concat([pbVarint((fieldNo<<3)|0),pbVarint(val)]);}
+function makeGeoSiteFixture(cats){
+  const entries=[];
+  for(const [code,domains] of Object.entries(cats)){
+    const domBufs=domains.map(([dtype,val,attrs=[]])=>{
+      const parts=[pbUint(1,dtype),pbBytes(2,Buffer.from(val,"utf8"))];
+      for(const k of attrs) parts.push(pbBytes(3,pbBytes(1,Buffer.from(k,"utf8"))));
+      return pbBytes(2,Buffer.concat(parts));
+    });
+    entries.push(pbBytes(1,Buffer.concat([pbBytes(1,Buffer.from(code,"utf8")),...domBufs])));
+  }
+  return Buffer.concat(entries);
+}
+test("v0.2.0: atomic multi-companion bundle, companion actions, provider DNS guard, render diagnostics and geosite evaluation",async()=>{
+  const m=await mock(),f=await fixture("127.0.0.1:"+m.port); process.env.CLASH_VERGE_SECRET="mock-local-secret";
+  try {
+    // Prepare remote profile with provider DNS nameserver-policy, companions, script & geosite.dat
+    const mainWithProviderDns=config(`dns:\n  enable: true\n  nameserver:\n    - 223.5.5.5\n  nameserver-policy:\n    node-entry.provider.test: https://resolver.provider.test/dns-query/fake-provider-token\n`);
+    const mergeTemplate="# Profile Enhancement Merge Template for Clash Verge\n\n";
+    const groupsCompanion="prepend: []\nappend: []\ndelete: []\n";
+    const activeScript="function main(config) { config.rules = config.rules || []; return config; }\n";
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),mainWithProviderDns);
+    await writeFile(path.join(f.root,"profiles","M-merge.yaml"),mergeTemplate);
+    await writeFile(path.join(f.root,"profiles","M-groups.yaml"),groupsCompanion);
+    await writeFile(path.join(f.root,"profiles","M-script.js"),activeScript);
+    const manifest=`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: RemoteSub\n    file: L-main.yaml\n    option:\n      rules: M-rules\n      groups: M-groups\n      merge: M-merge\n      script: M-script\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-groups\n    type: groups\n    file: M-groups.yaml\n  - uid: M-merge\n    type: merge\n    file: M-merge.yaml\n  - uid: M-script\n    type: script\n    file: M-script.js\n`;
+    await writeFile(path.join(f.root,"profiles.yaml"),manifest);
+
+    // Seed synthetic geosite.dat in both root (for inspect_geodata/inspect_rules) and agent-mcp-core (if needed)
+    const geoBuf=makeGeoSiteFixture({
+      OPENAI:[[2,"openai.com"],[2,"chatgpt.com",["ads"]]],
+      META:[[2,"facebook.com"],[2,"instagram.com"],[2,"whatsapp.com"]],
+      GOOGLE:[[2,"google.com"],[2,"youtube.com"],[2,"gstatic.com",["cn"]]],
+    });
+    await writeFile(path.join(f.root,"geosite.dat"),geoBuf);
+
+    // 1. inspect_geodata: category search, category entries (+ @attr selector), and domain reverse lookup
+    const gList=await tool(f.v,"inspect_geodata",{query:"open"});
+    assert.equal(gList.available,true);
+    assert.equal(gList.matchedCount,1);
+    assert.equal(gList.categories[0].category,"openai");
+
+    const gMissing=await tool(f.v,"inspect_geodata",{category:"chatgpt"});
+    assert.equal(gMissing.exists,false);
+
+    const gAttr=await tool(f.v,"inspect_geodata",{category:"google@cn"});
+    assert.equal(gAttr.exists,true);
+    assert.equal(gAttr.count,1);
+    assert.equal(gAttr.entries[0].value,"gstatic.com");
+
+    const gRev=await tool(f.v,"inspect_geodata",{domain:"www.instagram.com"});
+    assert.equal(gRev.matchedCount,1);
+    assert.equal(gRev.categories[0].category,"meta");
+
+    // 2. prepend_rules rejects non-existent GEOSITE category ('chatgpt') before core test
+    const badGeo=await tool(f.v,"preview_change",{action:"prepend_rules",rules:["GEOSITE,chatgpt,Proxy"]});
+    assert.equal(badGeo.error,true);
+    assert.match(badGeo.message,/GEOSITE category 'chatgpt' does not exist/);
+
+    // 3. configure_dns rejects respect-rules:true without proxy-server-nameserver
+    const badDns=await tool(f.v,"preview_change",{action:"configure_dns",dns:{enable:true,"respect-rules":true}});
+    assert.equal(badDns.error,true);
+    assert.match(badDns.message,/DNS_CONSTRAINT/);
+
+    // 4. Enable UI DNS override in verge.yaml -> synthesizeVergeRender emits DNS_OVERRIDE_SHADOWED & SCRIPT_LAYER_UNVERIFIED warnings
+    await writeFile(path.join(f.root,"verge.yaml"),"enable_tun_mode: true\nenable_dns_settings: true\n");
+    await writeFile(path.join(f.root,"dns_config.yaml"),"enable: true\nenhanced-mode: fake-ip\nnameserver:\n  - 119.29.29.29\n");
+
+    // 5. Atomic multi-companion bundle: upsert_group (regex) + prepend_rules + configure_dns (preserving provider nameserver-policy)
+    const bundlePrev=await tool(f.v,"preview_change",{
+      label:"Atomic bundle: US-Fallback + rules + DNS",
+      changes:[
+        {
+          action:"upsert_group",
+          group_spec:{name:"US-Fallback",type:"fallback",filter_regex:"^Node-[AB]$",url:"https://www.gstatic.com/generate_204",interval:300,lazy:false},
+        },
+        {
+          action:"prepend_rules",
+          rules:["DOMAIN,chatgpt.example.test,US-Fallback","DOMAIN-SUFFIX,insta.example.test,US-Fallback"],
+        },
+        {
+          action:"configure_dns",
+          dns:{
+            enable:true,
+            "enhanced-mode":"fake-ip",
+            nameserver:["223.5.5.5"],
+            fallback:["https://1.1.1.1/dns-query#US-Fallback"],
+          },
+        },
+      ],
+    });
+    assert.equal(bundlePrev.valid,true,JSON.stringify(bundlePrev));
+    assert.equal(bundlePrev.bundle,true);
+    assert.equal(bundlePrev.targets.length,3);
+    const codes=bundlePrev.validation.findings.map(x=>x.code);
+    assert.ok(codes.includes("DNS_OVERRIDE_SHADOWED"),JSON.stringify(codes));
+    assert.ok(codes.includes("SCRIPT_LAYER_UNVERIFIED"),JSON.stringify(codes));
+
+    // Apply atomic bundle
+    const bundleApp=await tool(f.v,"apply_change",{preview_id:bundlePrev.preview_id,confirm_preview:bundlePrev.confirm_preview});
+    assert.equal(bundleApp.ok,true,JSON.stringify(bundleApp));
+    assert.equal(bundleApp.bundle,true);
+
+    // Verify all 3 companion files updated, host remote profile untouched, and provider nameserver-policy preserved in merge
+    assert.equal(await readFile(path.join(f.root,"profiles","L-main.yaml"),"utf8"),mainWithProviderDns);
+    const savedGroups=parseConfig(await readFile(path.join(f.root,"profiles","M-groups.yaml"),"utf8")).data;
+    assert.equal(savedGroups.prepend[0].name,"US-Fallback");
+    assert.deepEqual(savedGroups.prepend[0].proxies,["Node-A","Node-B"]);
+    const savedRules=parseConfig(await readFile(path.join(f.root,"profiles","M-rules.yaml"),"utf8")).data;
+    assert.deepEqual(savedRules.prepend,["DOMAIN,chatgpt.example.test,US-Fallback","DOMAIN-SUFFIX,insta.example.test,US-Fallback"]);
+    const savedMerge=parseConfig(await readFile(path.join(f.root,"profiles","M-merge.yaml"),"utf8")).data;
+    assert.equal(savedMerge.dns["nameserver-policy"]["node-entry.provider.test"],"https://resolver.provider.test/dns-query/fake-provider-token");
+    assert.deepEqual(savedMerge.dns.fallback,["https://1.1.1.1/dns-query#US-Fallback"]);
+
+    // 6. Rollback atomic bundle restores all 3 companions in one call (including comment-only M-merge.yaml)
+    const bundleRb=await tool(f.v,"rollback_change",{backup_id:bundlePrev.preview_id,txn:bundleApp.rollback_ticket,confirm:"rollback entire bundle"});
+    assert.equal(bundleRb.rolledBack,true,JSON.stringify(bundleRb));
+    assert.equal(await readFile(path.join(f.root,"profiles","M-groups.yaml"),"utf8"),groupsCompanion);
+    assert.equal(await readFile(path.join(f.root,"profiles","M-rules.yaml"),"utf8"),f.companion);
+    assert.equal(await readFile(path.join(f.root,"profiles","M-merge.yaml"),"utf8"),mergeTemplate);
+
+    // 7. inspect_rules evaluates runtime GeoSite rules against local geosite.dat and reports firstMatch
+    const origRules=await new MihomoClient({endpoint:`127.0.0.1:${m.port}`,secret:"mock-local-secret"}).get("/rules");
+    assert.ok(Array.isArray(origRules.rules));
+    // Add a mock server with GeoSite rule to verify firstMatch
+    const geoServer=http.createServer((_req,res)=>{
+      res.writeHead(200,{"content-type":"application/json"});
+      res.end(JSON.stringify({rules:[
+        {index:0,type:"GeoSite",payload:"openai",proxy:"US-Fallback",extra:{hitCount:3,disabled:false,hitAt:"2026-12-28T00:00:00Z"}},
+        {index:1,type:"GeoSite",payload:"meta",proxy:"US-Fallback",extra:{hitCount:1,disabled:false,hitAt:"2026-12-28T00:00:00Z"}},
+        {index:2,type:"Match",payload:"",proxy:"DIRECT",extra:{hitCount:9,disabled:false,hitAt:"2026-12-28T00:00:00Z"}},
+      ]}));
+    });
+    await new Promise(r=>geoServer.listen(0,"127.0.0.1",r));
+    try {
+      const ir=await tool(f.v,"inspect_rules",{controller:`127.0.0.1:${geoServer.address().port}`,domain:"chatgpt.com"});
+      assert.equal(ir.geositeEvaluated,true,JSON.stringify(ir));
+      assert.equal(ir.firstMatch.type,"GeoSite");
+      assert.equal(ir.firstMatch.payload,"openai");
+      assert.equal(ir.firstMatch.proxy,"US-Fallback");
+    } finally { await new Promise(r=>geoServer.close(r)); }
+  } finally {delete process.env.CLASH_VERGE_SECRET;await m.close();await rm(f.root,{recursive:true,force:true});}
+});

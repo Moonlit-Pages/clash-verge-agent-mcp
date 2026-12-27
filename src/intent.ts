@@ -1,14 +1,17 @@
-import { isIP } from "node:net";
 import path from "node:path";
 import { clip, hash, runProcess, type Vault } from "./safety.js";
-import { serializeConfig, validateConfig } from "./schema.js";
+import { serializeConfig, validateConfig, parseConfig, object, type Finding } from "./schema.js";
 import { ControllerError, MihomoClient } from "./client.js";
 import { redact, redactText } from "./redact.js";
-import { readFile, realpath } from "node:fs/promises";
-import { parseConfig, object } from "./schema.js";
+import { readFile } from "node:fs/promises";
+import { findMatchingGeoCategories, geoSiteMatchesDomain, loadGeoSite, parseGeoSiteSelector, type GeoSiteIndex } from "./geodata.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "update_subscription" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "update_subscription", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "update_subscription" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "update_subscription", "adapter_status"];
+
+const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
+const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
+const PROVIDER_DNS_KEYS = ["nameserver-policy", "proxy-server-nameserver", "proxy-server-nameserver-policy"] as const;
 
 const enc = (s: string) => encodeURIComponent(s);
 const pid = (v?: string) => { if (v !== undefined && !/^[A-Za-z0-9_-]{1,96}$/.test(v)) throw new Error("Invalid profile ID."); return v; };
@@ -19,9 +22,6 @@ function endpoint(v: { controller?: string; unix_socket?: string }) {
 }
 function client(v: { controller?: string; unix_socket?: string }, signal?: AbortSignal): MihomoClient {
   return new MihomoClient({ endpoint: endpoint(v), secret: process.env.CLASH_VERGE_SECRET, timeout: 5000, signal });
-}
-function names<T extends { name?: string }>(items: T[]) {
-  const output = new Set<string>(); for (const item of items) if (typeof item.name === "string" && !output.has(item.name)) output.add(item.name); return [...output];
 }
 function safeHeaders(value: Record<string, any>, keys: string[]) { return Object.fromEntries(keys.filter((k) => typeof value[k] === "string" && !/[\r\n]/.test(value[k])).map((k) => [k, value[k]])); }
 async function profile(v: { profile?: string }, out: any) {
@@ -105,6 +105,58 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     if (typeof v.raw_yaml !== "string") throw new Error("Provide raw_yaml or profile.");
     return await out.validateCandidate(v.raw_yaml, false, signal);
   }
+  if (name === "inspect_geodata") {
+    const geo = await loadGeoSite(out.paths.root);
+    if (!geo) return { available: false, totalCategories: 0, note: "No local geosite.dat found in CLASH_VERGE_DIR or agent-mcp-core." };
+    const limit = clamp(v.limit, 50, 200);
+    const offset = Math.max(0, Math.trunc(v.offset || 0));
+    if (typeof v.domain === "string" && v.domain.trim()) {
+      const dom = ensureDomain(v.domain.trim());
+      if (!dom) throw new Error("Invalid domain.");
+      const matches = findMatchingGeoCategories(geo, dom, 200);
+      return {
+        available: true,
+        totalCategories: geo.categories.size,
+        domain: dom,
+        matchedCount: matches.length,
+        truncated: offset + limit < matches.length,
+        categories: matches.slice(offset, offset + limit),
+      };
+    }
+    if (typeof v.category === "string" && v.category.trim()) {
+      const sel = parseGeoSiteSelector(v.category);
+      const entry = geo.categories.get(sel.category);
+      if (!entry) return { available: true, totalCategories: geo.categories.size, category: sel.category, exists: false, count: 0, entries: [] };
+      const filtered = sel.attr
+        ? entry.entries.filter((e) => {
+            const has = Boolean(e.attrs?.includes(sel.attr!));
+            return sel.negateAttr ? !has : has;
+          })
+        : entry.entries;
+      return {
+        available: true,
+        totalCategories: geo.categories.size,
+        category: entry.code.toLowerCase(),
+        selector: v.category.trim(),
+        exists: true,
+        count: filtered.length,
+        truncated: offset + limit < filtered.length,
+        entries: filtered.slice(offset, offset + limit),
+      };
+    }
+    const q = typeof v.query === "string" ? v.query.trim().toLowerCase() : "";
+    const all = [...geo.categories.values()]
+      .filter((c) => !q || c.code.toLowerCase().includes(q))
+      .sort((a, b) => a.code.localeCompare(b.code))
+      .map((c) => ({ category: c.code.toLowerCase(), count: c.entries.length }));
+    return {
+      available: true,
+      totalCategories: geo.categories.size,
+      matchedCount: all.length,
+      truncated: offset + limit < all.length,
+      categories: all.slice(offset, offset + limit),
+    };
+  }
   if (name === "preview_change" || name === "apply_change") {
     const isApply = name === "apply_change";
     if (v.confirm && v.confirm_preview) throw new Error("Use either confirm or confirm_preview, not both.");
@@ -116,15 +168,75 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     const base = await out.readProject(p.id);
     return await out.withState(async () => {
       await out.ensureDir();
-      let initial = await out.readJournal();
       if (isApply) {
         if (!v.preview_id || !v.confirm_preview) throw new Error("APPLY_REQUIRES_CONFIRMATION: pass exact preview_id and confirm_preview; each is single-use.");
         const j = await out.readJournal(); const preview = j.backups.find((b: any) => b.id === v.preview_id);
-        const baseCheck = await out.validateCandidate(base.text, true);
+        const baseCheck = await out.validateCandidate(base.text, true, signal);
         const originalValid = baseCheck.valid || baseCheck.findings.filter((f) => f.level === "error").every((f) => ["CORE_NOT_CONFIGURED", "CORE_UNAVAILABLE", "CORE_REJECTED"].includes(f.code));
         const ticket = `${preview?.id}:${String(v.confirm_preview).slice(0, 80)}`;
         if (!preview?.previewOnly || !preview.validated || j.previewUsed?.includes(ticket)) throw new Error("PREVIEW_INVALID: confirmation expired, unissued, or already used. Preview again.");
         await out.writeJournal((j) => { j.previewUsed = [...(Array.isArray(j.previewUsed) ? j.previewUsed : []), ticket]; });
+
+        if (preview.kind === "bundle" && Array.isArray(preview.bundle)) {
+          const overrides = new Map<string, Record<string, any>>();
+          const applyItems: Array<{ index: number; targetId: string; baseSha: string; text: string }> = [];
+          for (const it of preview.bundle) {
+            if (!/^[A-Za-z0-9_-]+$/.test(String(it.targetId))) throw new Error("Unsafe preview target.");
+            const targetBase = it.targetId === p.id ? base : await out.relatedProfile(it.targetId);
+            if (it.baseSha !== targetBase.sha) throw new Error("PREVIEW_CHANGED: base profile no longer matches preview. Generate a new preview, do not force apply.");
+            const text = await readFile(path.join(out.paths.backups, `${preview.id}.${it.index}.yaml`), "utf8");
+            overrides.set(it.targetId, parseConfig(text).data);
+            applyItems.push({ index: it.index, targetId: it.targetId, baseSha: it.baseSha, text });
+          }
+          const hostId = preview.pid || p.id;
+          const rendered = await synthesizeVergeRender(out, indexData, hostId, overrides);
+          if (!rendered) throw new Error("Unable to synthesize bundle host profile.");
+          const check = await out.validateCandidate(rendered.yaml, true, signal);
+          const allFindings = [...check.findings, ...rendered.findings];
+          if ((allFindings.some((f) => f.level === "error") && originalValid) || check.summary.mode === "global") {
+            throw new Error("Current validation constraints reject this bundle candidate (including core deep-test if configured).");
+          }
+          const appliedRecord = await out.writeBundleApplied(applyItems, preview.id, { pid: hostId, txn: preview.txn, previewOnly: false });
+          await out.writeJournal((j) => { const b = j.backups.find((b: any) => b.id === preview.id); Object.assign(b, { previewOnly: false, state: "file-write", appliedSha: appliedRecord.sha }); });
+          const adapter = process.env.CLASH_VERGE_ADAPTER_MODE || "none";
+          let appResult: unknown = { applied: false, reason: "no_adapter" };
+          try {
+            if (adapter !== "none") {
+              const cmd = process.env.CLASH_VERGE_ADAPTER_BIN;
+              if (!cmd || !path.isAbsolute(cmd)) throw new Error("CLASH_VERGE_ADAPTER_BIN must be an absolute path.");
+              for (const t of appliedRecord.targets) {
+                const r = await runProcess(cmd, [t.targetId, t.sha], 15000, { ...process.env, NO_PROXY: "*" }, signal);
+                if (!r.ok || !r.stdout.includes(t.sha)) throw new Error(`Application adapter did not confirm ${t.targetId}.`);
+              }
+              appResult = { applied: true, adapter, digest: appliedRecord.sha, targets: appliedRecord.targets };
+            }
+            await out.writeJournal((j) => { j.backups.find((b: any) => b.id === preview.id).state = adapter === "none" ? "awaiting-app-apply" : "applied"; });
+            return {
+              ok: true,
+              applied: adapter !== "none",
+              bundle: true,
+              preview_id: preview.id,
+              rollback_ticket: preview.txn,
+              targets: appliedRecord.targets.map((t) => source({ id: t.targetId, sha: t.sha })),
+              application: appResult,
+              ...(adapter === "none" ? { note: "Bundle preview is confirmed and atomically saved across all target companions. Restart/reload through the Clash Verge Rev UI or a separately configured reliable adapter before validating live behavior; no adapter was configured." } : {}),
+            };
+          } catch (e) {
+            try {
+              for (const it of [...applyItems].reverse()) {
+                const original = await readFile(path.join(out.paths.backups, `${preview.id}.${it.index}.original`));
+                const file = path.join(out.paths.profiles, await out.profileFilename(it.targetId));
+                await out.atomic(file, original);
+              }
+              await out.writeJournal((j) => { const b = j.backups.find((b: any) => b.id === preview.id); b.state = "application-failed"; j.active = null; });
+            } catch (inner) {
+              await out.writeJournal((j) => { const b = j.backups.find((b: any) => b.id === preview.id); b.state = "application-and-rollback-failed"; b.applied = false; j.active = null; });
+              throw new Error(`SAFE_EXIT: bundle application failed (${redactText(e, 300)}); rollback failed (${redactText(inner, 300)}).`);
+            }
+            throw new Error(`SAFE_EXIT: bundle application did not complete; companion files restored where possible. ${redactText(e, 800)}`);
+          }
+        }
+
         const targetId = preview.targetId || String(preview.pid);
         if (!/^[A-Za-z0-9_-]+$/.test(targetId)) throw new Error("Unsafe preview target.");
         const targetBase = targetId === p.id ? base : await out.relatedProfile(targetId);
@@ -133,8 +245,12 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
         let check = await out.validateCandidate(candidateText, preview.wholeProfile === true, signal);
         if (preview.wholeProfile === false) {
           const hostId = preview.effectiveBaseId && preview.effectiveBaseId !== targetId ? preview.effectiveBaseId : (indexData.current && indexData.current !== targetId ? indexData.current : undefined);
-          const effective = await synthesizeEffectiveConfig(out, indexData, hostId, targetId, preview.companionKind, parseConfig(candidateText).data);
-          if (effective) check = await out.validateCandidate(effective, true, signal);
+          const rendered = await synthesizeVergeRender(out, indexData, hostId, new Map([[targetId, parseConfig(candidateText).data]]));
+          if (rendered) {
+            const eff = await out.validateCandidate(rendered.yaml, true, signal);
+            const mergedFindings = [...eff.findings, ...rendered.findings];
+            check = { ...eff, valid: !mergedFindings.some((f) => f.level === "error"), findings: mergedFindings };
+          }
         }
         if ((!check.valid && originalValid) || check.summary.mode === "global") throw new Error("Current validation constraints reject this candidate (including core deep-test if configured).");
         const appliedRecord = await out.writeApplied(targetId, candidateText, preview.id, { originalSha: preview.baseSha, txn: preview.txn, previewOnly: false });
@@ -157,7 +273,6 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
           await out.writeJournal((j) => { j.backups.find((b: any) => b.id === preview.id).state = adapter === "none" ? "awaiting-app-apply" : "applied"; });
           return { ok: true, applied: adapter !== "none", preview_id: preview.id, rollback_ticket: preview.txn, source: source({ id: targetId, sha: hash(changed) }), application: appResult, ...(adapter === "none" ? { note: "Preview is confirmed and saved to the profile. Restart/reload through the Clash Verge Rev UI or a separately configured reliable adapter before validating live behavior; no adapter was configured." } : {}) };
         } catch (e) {
-          // A failed app reload is recoverable using the exact applied original, not a global app reset.
           try {
             if (changed) {
               const original = await readFile(path.join(out.paths.backups, `${preview.id}.original`));
@@ -174,7 +289,62 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
           throw new Error(`SAFE_EXIT: application did not complete; profile restored where possible. ${redactText(e, 800)}`);
         }
       }
+
       if (v.source && !["candidate", "file"].includes(v.source)) throw new Error("Unsupported source.");
+
+      // Multi-file atomic bundle preview
+      if (Array.isArray(v.changes)) {
+        if (v.companion || v.action || v.patch || v.raw_yaml !== undefined || v.profile_based_on) {
+          throw new Error("When changes[] is provided, omit top-level companion, action, patch, raw_yaml, and profile_based_on.");
+        }
+        if (!["local", "remote"].includes(p.item.type)) throw new Error("Bundle preview requires a local or remote host profile.");
+        const stagedOverrides = new Map<string, Record<string, any>>();
+        const stagedMeta = new Map<string, { companion: "rules" | "proxies" | "groups" | "merge"; targetId: string; baseSha: string; baseText: string; guard: string[]; text: string }>();
+        const order: string[] = [];
+        for (const step of v.changes) {
+          const resolved = await resolveCompanionStep(out, indexData, p, base.data, step, stagedOverrides);
+          const existing = stagedMeta.get(resolved.targetId);
+          if (!existing) {
+            order.push(resolved.targetId);
+            stagedMeta.set(resolved.targetId, resolved);
+          } else {
+            existing.text = resolved.text;
+          }
+          stagedOverrides.set(resolved.targetId, resolved.data);
+        }
+        const items = order.map((tid) => {
+          const m = stagedMeta.get(tid)!;
+          return { targetId: m.targetId, companion: m.companion, baseSha: m.baseSha, baseText: m.baseText, text: m.text };
+        });
+        const rendered = await synthesizeVergeRender(out, indexData, p.id, stagedOverrides);
+        if (!rendered) throw new Error("Unable to synthesize effective configuration for bundle.");
+        const b = await out.bundleSnapshot(items, rendered.yaml, v.label || "reviewed multi-companion bundle", p.id, rendered.findings, signal);
+        if (!b.validation.valid) {
+          return { valid: false, bundle: true, findings: b.validation.findings, dryRun: true, applied: false };
+        }
+        const diffs = items.map((it) => ({ targetId: it.targetId, companion: it.companion, diff: diffPreview(it.baseText, it.text) }));
+        const txn = `${Buffer.from(b.id).toString("hex").slice(-24)}${hash(`${b.id}:${b.sha}`).slice(0, 24)}`;
+        await out.writeJournal((j) => {
+          const x = j.backups.find((e: any) => e.id === b.id);
+          x.txn = txn; x.diffs = diffs; x.previewOnly = true; x.state = "preview";
+        });
+        return {
+          preview_id: b.id,
+          confirm_preview: txn,
+          bundle: true,
+          valid: true,
+          dryRun: true,
+          validateApply: v.validateApply === true,
+          validation: b.validation,
+          summary: b.validation.summary,
+          targets: b.bundle.map((it) => ({ companion: it.companion, base: source({ id: it.targetId, sha: it.baseSha }), candidate: source({ id: it.targetId, sha: it.sha }) })),
+          diffs,
+          runtimeChanged: false,
+          note: "Dry-run bundle only. Apply in a separate call with preview_id and confirm_preview to atomically write all companion files.",
+        };
+      }
+
+      // Single-target preview (supports companion actions, profile actions, rooted patch, merge raw_yaml, or profile_based_on)
       let text = base.text;
       let diffBaseText = base.text;
       let targetId = p.id;
@@ -182,49 +352,54 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       let baseSha = base.sha;
       let guard: string[] = [];
       let companionKind: "rules" | "proxies" | "groups" | "merge" | undefined;
-      if (v.companion && !v.raw_yaml) {
-        const kind = v.companion;
-        if (!["rules", "proxies", "groups"].includes(kind)) throw new Error("Only prepend/append/delete companions are edited by this rooted path. Pass raw_yaml with companion:'merge' for explicit merge overlay review.");
-        const cid = p.item.option?.[kind]; if (typeof cid !== "string") throw new Error("This profile has no linked companion of that kind.");
-        const companion = await out.relatedProfile(cid);
-        targetId = cid; wholeProfile = false; baseSha = companion.sha; diffBaseText = companion.text; companionKind = kind;
-        guard = companion.data.delete ?? []; text = applyPatch(companion.text, v.patch ?? { set: {} });
-      }
-      else if (v.companion === "merge" && v.raw_yaml !== undefined) {
-        const cid = p.item.option?.merge; if (typeof cid !== "string") throw new Error("This profile has no linked companion of that kind.");
-        const companion = await out.relatedProfile(cid);
-        targetId = cid; wholeProfile = false; baseSha = companion.sha; diffBaseText = companion.text; companionKind = "merge";
-      }
-      else if (!v.companion && ["rules", "proxies", "groups", "merge"].includes(p.item.type)) {
-        wholeProfile = false; companionKind = p.item.type;
-        if (companionKind !== "merge") guard = base.data.delete ?? [];
-      }
-      else if (v.profile_based_on) {
-        if (!/^b-[A-Za-z0-9-]+$/.test(v.profile_based_on)) throw new Error("Invalid backup identifier.");
-        text = await readFile(path.join(out.paths.backups, `${v.profile_based_on}.yaml`), "utf8");
-      }
-      if (v.profile_based_on && v.raw_yaml !== undefined && v.patch) throw new Error("Use only one of profile_based_on, raw_yaml or patch.");
-      if (v.companion && (v.action || v.profile_based_on || (v.raw_yaml !== undefined && v.companion !== "merge"))) throw new Error("Companion edits accept a rooted patch only (or raw_yaml for companion='merge'), not actions or another backup.");
-      if (!wholeProfile && v.companion && v.companion !== "merge" && !v.patch) throw new Error("Pass a rooted companion patch.");
-      if (v.patch && !v.companion) text = applyPatch(text, v.patch);
-      else if (v.action) text = applyAction(text, v.action, v.domain, v.target, v.group, v.ips);
-      if (v.action && v.patch) throw new Error("Choose action or patch, not both.");
-      if (v.action && (v.profile_based_on || v.raw_yaml || !wholeProfile)) throw new Error("Actions must modify the selected profile directly; use a reviewed raw edit or rooted patch.");
-      if (v.raw_yaml !== undefined) {
-        const parsedRaw = parseConfig(v.raw_yaml).data;
-        if (companionKind === "merge") {
-          for (const k of Object.keys(parsedRaw)) {
-            if (["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"].includes(k.toLowerCase())) {
-              throw new Error(`TOP-LEVEL_PROTECTED: ${k} cannot be modified through a merge companion.`);
-            }
-          }
+
+      if (v.action && COMPANION_ACTIONS.has(v.action)) {
+        if (v.patch || v.raw_yaml !== undefined || v.profile_based_on) throw new Error("Choose action, patch, raw_yaml, or profile_based_on separately.");
+        const resolved = await resolveCompanionStep(out, indexData, p, base.data, v, new Map());
+        targetId = resolved.targetId;
+        wholeProfile = false;
+        baseSha = resolved.baseSha;
+        diffBaseText = resolved.baseText;
+        companionKind = resolved.companion;
+        guard = resolved.guard;
+        text = resolved.text;
+      } else {
+        if (v.companion && !v.raw_yaml) {
+          const kind = v.companion;
+          if (!["rules", "proxies", "groups"].includes(kind)) throw new Error("Only prepend/append/delete companions are edited by this rooted path. Pass raw_yaml or action:'configure_dns' with companion:'merge' for merge overlay review.");
+          const cid = p.item.option?.[kind]; if (typeof cid !== "string") throw new Error("This profile has no linked companion of that kind.");
+          const companion = await out.relatedProfile(cid);
+          targetId = cid; wholeProfile = false; baseSha = companion.sha; diffBaseText = companion.text; companionKind = kind;
+          guard = companion.data.delete ?? []; text = applyPatch(companion.text, v.patch ?? { set: {} });
+        } else if (v.companion === "merge" && v.raw_yaml !== undefined) {
+          const cid = p.item.option?.merge; if (typeof cid !== "string") throw new Error("This profile has no linked companion of that kind.");
+          const companion = await out.relatedProfile(cid);
+          targetId = cid; wholeProfile = false; baseSha = companion.sha; diffBaseText = companion.text; companionKind = "merge";
+        } else if (!v.companion && ["rules", "proxies", "groups", "merge"].includes(p.item.type)) {
+          wholeProfile = false; companionKind = p.item.type;
+          if (companionKind !== "merge") guard = base.data.delete ?? [];
+        } else if (v.profile_based_on) {
+          if (!/^b-[A-Za-z0-9-]+$/.test(v.profile_based_on)) throw new Error("Invalid backup identifier.");
+          text = await readFile(path.join(out.paths.backups, `${v.profile_based_on}.yaml`), "utf8");
         }
-        for (const f of validateConfig(parsedRaw)) if (f.code === "MODE_NOT_SAFE") throw new Error("MODE_MUTATION_REJECTED: not a permitted persistent mode.");
-        text = v.raw_yaml;
+        if (v.profile_based_on && v.raw_yaml !== undefined && v.patch) throw new Error("Use only one of profile_based_on, raw_yaml or patch.");
+        if (v.companion && (v.action || v.profile_based_on || (v.raw_yaml !== undefined && v.companion !== "merge"))) throw new Error("Companion edits accept a companion action, a rooted patch, or raw_yaml for companion='merge'.");
+        if (!wholeProfile && v.companion && v.companion !== "merge" && !v.patch) throw new Error("Pass a rooted companion patch or companion action.");
+        if (v.patch && !v.companion) text = applyPatch(text, v.patch);
+        else if (v.action) text = applyAction(text, v.action, v.domain, v.target, v.group, v.ips);
+        if (v.action && v.patch) throw new Error("Choose action or patch, not both.");
+        if (v.action && (v.profile_based_on || v.raw_yaml || !wholeProfile)) throw new Error("Profile actions modify the selected local profile directly; use companion actions (upsert_group, prepend_rules, remove_rules, configure_dns) for remote/companion layers.");
+        if (v.raw_yaml !== undefined) {
+          const parsedRaw = parseConfig(v.raw_yaml).data;
+          if (companionKind === "merge") assertSafeMergeOverlay(parsedRaw);
+          for (const f of validateConfig(parsedRaw)) if (f.code === "MODE_NOT_SAFE") throw new Error("MODE_MUTATION_REJECTED: not a permitted persistent mode.");
+          text = v.raw_yaml;
+        }
+        if (v.raw_yaml !== undefined && v.profile_based_on) throw new Error("Use exactly one of raw_yaml or profile_based_on.");
+        if (v.patch && (v.raw_yaml !== undefined || v.profile_based_on)) throw new Error("Choose patch, raw_yaml, or profile_based_on separately.");
       }
-      if (v.raw_yaml !== undefined && v.profile_based_on) throw new Error("Use exactly one of raw_yaml or profile_based_on.");
-      if (v.patch && (v.raw_yaml !== undefined || v.profile_based_on)) throw new Error("Choose patch, raw_yaml, or profile_based_on separately.");
-      let inlineWrapper: string | undefined;
+
+      let renderedResult: { yaml: string; findings: Finding[] } | undefined;
       if (!wholeProfile) {
         const inner = parseConfig(text).data;
         if (companionKind !== "merge") {
@@ -232,10 +407,15 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
           if (inner.delete !== undefined && JSON.stringify(inner.delete) !== JSON.stringify(guard)) throw new Error("Existing delete selectors must not be altered; use explicit profile-level review.");
         }
         const hostId = p.id === targetId ? (indexData.current && indexData.current !== targetId ? indexData.current : undefined) : p.id;
-        inlineWrapper = await synthesizeEffectiveConfig(out, indexData, hostId, targetId, companionKind, inner);
+        renderedResult = await synthesizeVergeRender(out, indexData, hostId, new Map([[targetId, inner]]));
       }
       const b = await out.candidateSnapshot(text, isApply ? "initially empty backup" : (v.label || "reviewed configuration change"), p.id, { previewOnly: true, baseSha, originalBackup: isApply ? null : targetId, targetId, wholeProfile, companionKind, effectiveBaseId: p.id });
-      const effectiveValidation = inlineWrapper ? await out.validateCandidate(inlineWrapper, true, signal) : b.validation;
+      let effectiveValidation = b.validation;
+      if (renderedResult) {
+        const eff = await out.validateCandidate(renderedResult.yaml, true, signal);
+        const mergedFindings = [...eff.findings, ...renderedResult.findings];
+        effectiveValidation = { ...eff, valid: !mergedFindings.some((f) => f.level === "error"), findings: mergedFindings };
+      }
       if (b.validation.valid && effectiveValidation.valid && !isApply) {
         const delta = diffPreview(diffBaseText, text);
         const txn = `${Buffer.from(b.id).toString("hex").slice(-24)}${hash(`${b.id}:${baseSha}:${b.sha}`).slice(0, 24)}`;
@@ -269,7 +449,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   if (name === "set_proxy") {
     confirmation(v.confirm);
     const c = client({ controller: v.controller, unix_socket: v.unix_socket }, signal);
-    const [proxies, config] = await Promise.all([c.get("/proxies"), c.get("/configs")]);
+    const [proxies] = await Promise.all([c.get("/proxies"), c.get("/configs")]);
     const groups = Object.values(proxies.proxies ?? {}) as any[];
     const g = groups.find((x) => x.name === v.group && Array.isArray(x.all));
     if (!g || ["URLTest", "Fallback", "LoadBalance"].includes(g.type)) throw new Error("Only an explicit selector group can be changed; automatic groups follow health checks.");
@@ -337,20 +517,32 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     if (!Array.isArray(rules) || rules.some((r: any) => typeof r.type !== "string" || typeof r.proxy !== "string")) throw new Error("Unexpected rules response.");
     const query = typeof v.domain === "string" ? v.domain.toLowerCase().replace(/\.$/, "") : undefined; if (v.domain && !ensureDomain(v.domain)) throw new Error("Invalid domain.");
     const offset = Math.max(0, Math.trunc(v.offset || 0));
-    const matched = query ? rules.filter((r: any) => jsonRuleMatches(r, query)) : rules;
-    return { passive: true, matched: matched.length, total: rules.length, truncated: matched.slice(offset, offset + limit).length < matched.length && offset + limit < matched.length, rules: clip(matched.slice(offset, offset + limit).map((r: any) => ({ index: r.index, type: r.type, payload: r.payload, proxy: r.proxy, extra: r.extra ? { hitCount: r.extra.hitCount, disabled: r.extra.disabled, hitAt: r.extra.hitAt } : null })), limit), note: "Rule index/order comes from runtime where available. Match previews are conservative recommendations, not verdicts for a connection. No connection table enumeration or rule modifications." };
+    const useGeo = v.include_geosite !== false;
+    const geo = query && useGeo ? await loadGeoSite(out.paths.root) : undefined;
+    const matched = query ? rules.filter((r: any) => runtimeRuleMatchesDomain(r, query, geo)) : rules;
+    const formatRule = (r: any) => ({ index: r.index, type: r.type, payload: r.payload, proxy: r.proxy, extra: r.extra ? { hitCount: r.extra.hitCount, disabled: r.extra.disabled, hitAt: r.extra.hitAt } : null });
+    const firstActive = query ? matched.find((r: any) => !r.extra?.disabled) : undefined;
+    return {
+      passive: true,
+      matched: matched.length,
+      total: rules.length,
+      geositeEvaluated: Boolean(query && geo),
+      ...(query ? { firstMatch: firstActive ? formatRule(firstActive) : null } : {}),
+      truncated: matched.slice(offset, offset + limit).length < matched.length && offset + limit < matched.length,
+      rules: clip(matched.slice(offset, offset + limit).map(formatRule), limit),
+      note: "Rule index/order comes from runtime where available. Domain evaluation covers explicit domain rules, GEOSITE (when local geosite.dat is available), and final MATCH; IP/ASN/PROCESS/RULE-SET rules still depend on live connection metadata.",
+    };
   }
   if (name === "update_subscription") {
     confirmation(v.confirm);
     const p = await profile(v, out); if (p.item.type !== "remote" || v.type !== "remote") throw new Error("Only a remote profile can be updated.");
-    // Never echo a URL or read credentials into the result. Fetching a URL is outside this tool's protocol.
     const action = v.action === "healthcheck" ? "healthcheck" : "update";
     const c = client({ controller: v.controller, unix_socket: v.unix_socket }, signal); const before = await c.get("/providers/proxies");
     const provider = v.provider;
     if (typeof provider !== "string" || !provider || !before.providers?.[provider]) throw new Error("PROVIDER_NAME_REQUIRED: use the controller's provider name, not the subscription URL.");
     if (!p.item.option?.rules && !p.item.option?.proxies && !p.item.option?.groups) throw new Error("No linked remote profile provider is evident.");
     const beforeTarget = (await c.get("/proxies")).proxies ?? {};
-    const providerMatches = p.item.name === provider || Object.values(beforeTarget).some((x: any) => x.name === provider);
+    const providerMatches = p.item.name === provider || Object.values(beforeTarget).some((x: any) => x?.name === provider);
     if (!providerMatches) throw new Error("Only a controller-visible provider matching this profile name can be refreshed; provider names are never inferred from credentials.");
     const previous: [string, string][] = Object.values(beforeTarget).filter((x: any) => x?.type === "Selector" && typeof x.name === "string" && typeof x.now === "string").map((x: any) => [x.name, x.now]);
     const snapshot = await out.candidateSnapshot(JSON.stringify(previous), "provider update selection snapshot", p.id, { kind: "selection-snapshot" });
@@ -374,16 +566,256 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   throw new Error("Unknown tool.");
 }
 
+function assertSafeMergeOverlay(parsedRaw: Record<string, any>) {
+  for (const k of Object.keys(parsedRaw)) {
+    if (PROTECTED_MERGE_KEYS.has(k.toLowerCase())) {
+      throw new Error(`TOP-LEVEL_PROTECTED: ${k} cannot be modified through a merge companion.`);
+    }
+  }
+}
+
+async function resolveCompanionStep(
+  out: Vault,
+  indexData: { items: any[]; current?: string },
+  host: { id: string; item: any },
+  hostData: Record<string, any>,
+  step: Record<string, any>,
+  stagedOverrides: Map<string, Record<string, any>>,
+): Promise<{ companion: "rules" | "proxies" | "groups" | "merge"; targetId: string; baseSha: string; baseText: string; guard: string[]; text: string; data: Record<string, any> }> {
+  const inferredCompanion = step.companion || (
+    step.action === "upsert_group" ? "groups" :
+    step.action === "prepend_rules" || step.action === "remove_rules" ? "rules" :
+    step.action === "configure_dns" ? "merge" : undefined
+  );
+  if (!inferredCompanion || !["rules", "proxies", "groups", "merge"].includes(inferredCompanion)) {
+    throw new Error("Each companion change must specify companion ('rules'|'proxies'|'groups'|'merge') or a companion action.");
+  }
+  const kind = inferredCompanion as "rules" | "proxies" | "groups" | "merge";
+  const cid = host.item.option?.[kind];
+  if (typeof cid !== "string") throw new Error(`Host profile ${host.id} has no linked '${kind}' companion.`);
+  const diskCompanion = await out.relatedProfile(cid);
+  const currentData: Record<string, any> = stagedOverrides.has(cid)
+    ? JSON.parse(JSON.stringify(stagedOverrides.get(cid)!))
+    : JSON.parse(JSON.stringify(diskCompanion.data));
+  const guard: string[] = kind !== "merge" && Array.isArray(diskCompanion.data.delete) ? diskCompanion.data.delete : [];
+
+  const modes = [step.action !== undefined, step.patch !== undefined, step.raw_yaml !== undefined].filter(Boolean).length;
+  if (modes !== 1) throw new Error(`Companion '${kind}' step requires exactly one of action, patch, or raw_yaml.`);
+
+  let nextText: string;
+  if (step.raw_yaml !== undefined) {
+    if (kind !== "merge") throw new Error(`raw_yaml is only supported for companion='merge', not '${kind}'.`);
+    const parsed = parseConfig(step.raw_yaml).data;
+    assertSafeMergeOverlay(parsed);
+    for (const f of validateConfig(parsed)) if (f.code === "MODE_NOT_SAFE") throw new Error("MODE_MUTATION_REJECTED: not a permitted persistent mode.");
+    nextText = step.raw_yaml;
+  } else if (step.patch !== undefined) {
+    if (kind === "merge") throw new Error("Use action:'configure_dns' or raw_yaml for companion='merge'.");
+    nextText = applyPatch(serializeConfig(currentData), step.patch);
+  } else {
+    nextText = await applyCompanionAction(out, indexData, host, hostData, kind, currentData, step, stagedOverrides);
+  }
+
+  const nextData = parseConfig(nextText).data;
+  if (kind !== "merge") {
+    if (Array.isArray(nextData.delete) && nextData.delete.length !== guard.length) throw new Error("Deleting existing rule/group entries expands beyond a rooted edit; use a complete reviewed profile instead.");
+    if (nextData.delete !== undefined && JSON.stringify(nextData.delete) !== JSON.stringify(guard)) throw new Error("Existing delete selectors must not be altered; use explicit profile-level review.");
+  }
+  return { companion: kind, targetId: cid, baseSha: diskCompanion.sha, baseText: diskCompanion.text, guard, text: nextText, data: nextData };
+}
+
+async function applyCompanionAction(
+  out: Vault,
+  indexData: { items: any[]; current?: string },
+  host: { id: string; item: any },
+  hostData: Record<string, any>,
+  kind: "rules" | "proxies" | "groups" | "merge",
+  currentData: Record<string, any>,
+  step: Record<string, any>,
+  stagedOverrides: Map<string, Record<string, any>>,
+): Promise<string> {
+  const action = step.action;
+  if (action === "upsert_group") {
+    if (kind !== "groups") throw new Error("upsert_group targets companion='groups'.");
+    const spec = step.group_spec;
+    if (!spec || typeof spec !== "object") throw new Error("upsert_group requires group_spec.");
+    const name = String(spec.name ?? "").trim();
+    if (!name || ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL"].includes(name.toUpperCase())) throw new Error("Invalid or reserved group name.");
+
+    const proxiesCid = host.item.option?.proxies;
+    const proxiesLayer = typeof proxiesCid === "string"
+      ? (stagedOverrides.get(proxiesCid) ?? await out.relatedProfile(proxiesCid).then((r) => r.data).catch(() => undefined))
+      : undefined;
+    const availableProxies: string[] = [
+      ...(Array.isArray(hostData.proxies) ? hostData.proxies.map((p: any) => p?.name) : []),
+      ...(Array.isArray(proxiesLayer?.prepend) ? proxiesLayer.prepend.map((p: any) => p?.name) : []),
+      ...(Array.isArray(proxiesLayer?.append) ? proxiesLayer.append.map((p: any) => p?.name) : []),
+    ].filter((n): n is string => typeof n === "string" && n.length > 0);
+    const availableGroups: string[] = [
+      ...(Array.isArray(hostData["proxy-groups"]) ? hostData["proxy-groups"].map((g: any) => g?.name) : []),
+      ...(Array.isArray(currentData.prepend) ? currentData.prepend.map((g: any) => g?.name) : []),
+      ...(Array.isArray(currentData.append) ? currentData.append.map((g: any) => g?.name) : []),
+    ].filter((n): n is string => typeof n === "string" && n.length > 0 && n !== name);
+    const validTargets = new Set<string>(["DIRECT", "REJECT", "PASS", ...availableProxies, ...availableGroups]);
+
+    const members: string[] = [];
+    const seen = new Set<string>();
+    const pushMember = (m: string) => { if (!seen.has(m)) { seen.add(m); members.push(m); } };
+    if (Array.isArray(spec.proxies)) {
+      for (const m of spec.proxies) {
+        if (!validTargets.has(m)) throw new Error(`Group member '${m}' does not exist in host profile or companion proxies/groups.`);
+        pushMember(m);
+      }
+    }
+    if (typeof spec.filter_regex === "string" && spec.filter_regex.length > 0) {
+      let re: RegExp;
+      try { re = new RegExp(spec.filter_regex); } catch { throw new Error("Invalid filter_regex in group_spec."); }
+      for (const pName of availableProxies) if (re.test(pName)) pushMember(pName);
+    }
+    if (!members.length) throw new Error("upsert_group resolved zero members; check proxies or filter_regex.");
+
+    const groupObj: Record<string, any> = { name, type: spec.type, proxies: members };
+    if (["url-test", "fallback", "load-balance"].includes(spec.type)) {
+      groupObj.url = spec.url || "https://www.gstatic.com/generate_204";
+      groupObj.interval = spec.interval ?? 300;
+      if (spec.timeout !== undefined) groupObj.timeout = spec.timeout;
+      if (spec.lazy !== undefined) groupObj.lazy = spec.lazy;
+      if (spec.type === "url-test" && spec.tolerance !== undefined) groupObj.tolerance = spec.tolerance;
+      if (spec.type === "load-balance" && spec.strategy !== undefined) groupObj.strategy = spec.strategy;
+    } else {
+      if (spec.url !== undefined) groupObj.url = spec.url;
+      if (spec.interval !== undefined) groupObj.interval = spec.interval;
+      if (spec.timeout !== undefined) groupObj.timeout = spec.timeout;
+      if (spec.lazy !== undefined) groupObj.lazy = spec.lazy;
+    }
+
+    const pos = spec.position === "append" ? "append" : "prepend";
+    const other = pos === "prepend" ? "append" : "prepend";
+    const listPos = Array.isArray(currentData[pos]) ? [...currentData[pos]] : [];
+    const listOther = Array.isArray(currentData[other]) ? currentData[other].filter((g: any) => g?.name !== name) : [];
+    const idx = listPos.findIndex((g: any) => g?.name === name);
+    if (idx >= 0) listPos[idx] = groupObj;
+    else listPos.push(groupObj);
+
+    return serializeConfig({
+      prepend: pos === "prepend" ? listPos : listOther,
+      append: pos === "append" ? listPos : listOther,
+      delete: Array.isArray(currentData.delete) ? currentData.delete : [],
+    });
+  }
+
+  if (action === "prepend_rules" || action === "remove_rules") {
+    if (kind !== "rules") throw new Error(`${action} targets companion='rules'.`);
+    const inputRules: string[] = Array.isArray(step.rules) ? step.rules.map((r: string) => r.trim()).filter(Boolean) : [];
+    if (!inputRules.length) throw new Error(`${action} requires a non-empty rules[] list.`);
+    const curPrepend: string[] = Array.isArray(currentData.prepend) ? currentData.prepend.filter((x: unknown): x is string => typeof x === "string") : [];
+    const curAppend: string[] = Array.isArray(currentData.append) ? currentData.append.filter((x: unknown): x is string => typeof x === "string") : [];
+    const curDelete = Array.isArray(currentData.delete) ? currentData.delete : [];
+
+    if (action === "remove_rules") {
+      const toRemove = new Set(inputRules);
+      return serializeConfig({
+        prepend: curPrepend.filter((r) => !toRemove.has(r)),
+        append: curAppend.filter((r) => !toRemove.has(r)),
+        delete: curDelete,
+      });
+    }
+
+    const geo = await loadGeoSite(out.paths.root);
+    for (const r of inputRules) {
+      const parts = r.split(/\s*,\s*/);
+      if (parts.length < 3 || parts[0].toUpperCase() === "MATCH") throw new Error(`prepend_rules rejects malformed or MATCH rule: ${r}`);
+      if (parts[0].toUpperCase() === "GEOSITE" && geo) {
+        const sel = parseGeoSiteSelector(parts[1]);
+        if (!geo.categories.has(sel.category)) throw new Error(`GEOSITE category '${sel.category}' does not exist in local geosite.dat.`);
+      }
+    }
+    const existingSet = new Set(curPrepend);
+    const dedupNew: string[] = [];
+    const seenNew = new Set<string>();
+    for (const r of inputRules) {
+      if (!existingSet.has(r) && !seenNew.has(r)) {
+        seenNew.add(r);
+        dedupNew.push(r);
+      }
+    }
+    return serializeConfig({
+      prepend: [...dedupNew, ...curPrepend],
+      append: curAppend,
+      delete: curDelete,
+    });
+  }
+
+  if (action === "configure_dns") {
+    if (kind !== "merge") throw new Error("configure_dns targets companion='merge'.");
+    const dnsInput = step.dns;
+    if (!dnsInput || typeof dnsInput !== "object" || Array.isArray(dnsInput)) throw new Error("configure_dns requires a dns mapping.");
+    const preserveProvider = step.preserve_provider_dns !== false;
+    const baseDns = object(hostData.dns);
+    const existingMergeDns = object(currentData.dns);
+    const mergedDns: Record<string, any> = { ...existingMergeDns, ...dnsInput };
+
+    if (preserveProvider) {
+      for (const key of PROVIDER_DNS_KEYS) {
+        const hostVal = baseDns[key];
+        if (hostVal === undefined) continue;
+        if (key === "nameserver-policy" && typeof hostVal === "object" && hostVal && !Array.isArray(hostVal)) {
+          const userPolicy = object(dnsInput[key]);
+          const prevMergePolicy = object(existingMergeDns[key]);
+          // Host provider resolver keys win unless preserve_provider_dns is explicitly false
+          mergedDns[key] = { ...prevMergePolicy, ...userPolicy, ...hostVal };
+        } else if (dnsInput[key] === undefined && existingMergeDns[key] === undefined) {
+          mergedDns[key] = hostVal;
+        }
+      }
+    }
+
+    const effectiveRespectRules = mergedDns["respect-rules"] ?? baseDns["respect-rules"];
+    const effectiveProxyServerNs = mergedDns["proxy-server-nameserver"] ?? baseDns["proxy-server-nameserver"];
+    if (effectiveRespectRules === true && (!Array.isArray(effectiveProxyServerNs) || effectiveProxyServerNs.length === 0)) {
+      throw new Error("DNS_CONSTRAINT: respect-rules:true requires a non-empty proxy-server-nameserver list in mihomo.");
+    }
+
+    const geo = await loadGeoSite(out.paths.root);
+    if (geo && mergedDns["nameserver-policy"] && typeof mergedDns["nameserver-policy"] === "object") {
+      for (const pattern of Object.keys(mergedDns["nameserver-policy"])) {
+        if (pattern.toLowerCase().startsWith("geosite:")) {
+          const cats = pattern.slice("geosite:".length).split(",").map((s) => s.trim()).filter(Boolean);
+          for (const c of cats) {
+            const sel = parseGeoSiteSelector(c);
+            if (!geo.categories.has(sel.category)) throw new Error(`GEOSITE category '${sel.category}' in nameserver-policy does not exist in local geosite.dat.`);
+          }
+        }
+      }
+    }
+
+    const nextMerge = { ...currentData, dns: mergedDns };
+    assertSafeMergeOverlay(nextMerge);
+    return serializeConfig(nextMerge);
+  }
+
+  throw new Error(`Unsupported companion action: ${action}`);
+}
+
 function ensureDomain(value: string) {
   if (!value || value.length > 253 || value.includes("*") || value.includes("/")) throw new Error("Invalid domain.");
   try { return new URL(`http://${value}`).hostname.toLowerCase() === value.toLowerCase() && !value.includes(":") ? value.toLowerCase() : null; } catch { return null; }
 }
 function jsonRuleMatches(r: any, q: string): boolean {
-  const t = String(r.type).toUpperCase(), p = String(r.payload).toLowerCase().replace(/\.$/, "");
-  if (t === "DOMAIN" || t === "DOMAIN-REGEX") return t === "DOMAIN" ? q === p : safeRegex(p, q);
-  if (t === "DOMAIN-SUFFIX") return q === p || q.endsWith(`.${p}`);
-  if (t === "DOMAIN-KEYWORD") return q.includes(p);
-  if (t === "DOMAIN-WILDCARD") return new RegExp("^" + p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$").test(q);
+  const t = String(r.type).toUpperCase().replace(/\s+/g, ""), p = String(r.payload ?? "").toLowerCase().replace(/\.$/, "");
+  if (t === "DOMAIN" || t === "DOMAIN-REGEX" || t === "DOMAINREGEX") return t === "DOMAIN" ? q === p : safeRegex(p, q);
+  if (t === "DOMAIN-SUFFIX" || t === "DOMAINSUFFIX") return q === p || q.endsWith(`.${p}`);
+  if (t === "DOMAIN-KEYWORD" || t === "DOMAINKEYWORD") return q.includes(p);
+  if (t === "DOMAIN-WILDCARD" || t === "DOMAINWILDCARD") return new RegExp("^" + p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$").test(q);
+  return false;
+}
+function runtimeRuleMatchesDomain(r: any, q: string, geo?: GeoSiteIndex): boolean {
+  if (jsonRuleMatches(r, q)) return true;
+  const t = String(r.type).toUpperCase().replace(/\s+/g, "");
+  if (t === "GEOSITE" && geo && typeof r.payload === "string") {
+    return geoSiteMatchesDomain(geo, r.payload, q);
+  }
+  if (t === "MATCH") return true;
   return false;
 }
 function safeRegex(p: string, q: string) { try { return new RegExp(p, "i").test(q); } catch { return false; } }
@@ -408,7 +840,7 @@ function applyPatch(text: string, patch: string | Record<string, unknown>) {
   if (checked.some((f) => f.level === "error")) throw new Error("Candidate validation failed before preview.");
   return serializeConfig(current);
 }
-function applyAction(text: string, action: string, domain: string, target: string, group: string, ips: string[]) {
+function applyAction(text: string, action: string, domain: string, target: string, _group: string, ips: string[]) {
   const data = parseConfig(text).data;
   const rules: string[] = data.rules;
   if (!Array.isArray(rules)) throw new Error("Missing rules list.");
@@ -429,7 +861,7 @@ function applyAction(text: string, action: string, domain: string, target: strin
     for (const ip of ips) checkPrivateCidr(ip);
     data.rules = [...ips.map((ip) => `IP-CIDR,${ip},DIRECT,no-resolve`), ...rules];
     return serializeConfig(data);
-  } else throw new Error("Unknown action; use domain_direct, domain_node, offload_process, or lan_guard.");
+  } else throw new Error("Unknown profile action; use domain_direct, domain_node, offload_process, lan_guard, or companion actions (upsert_group, prepend_rules, remove_rules, configure_dns).");
   const guards = rules.filter((r) => /^(?:IP-CIDR6?|GEOIP),.*,DIRECT(?:,no-resolve)?$/i.test(r));
   if (action.startsWith("domain_") && rules.includes(row)) throw new Error("Rule already exists; no duplicate inserted.");
   data.rules = [...guards, row, ...rules.filter((r) => !guards.includes(r))];
@@ -515,33 +947,142 @@ function applySeqCompanion(config: Record<string, any>, field: "rules" | "proxie
   });
   return config;
 }
-async function synthesizeEffectiveConfig(out: Vault, indexData: { items: any[]; current?: string }, hostId: string | undefined, targetId: string, overrideKind: string | undefined, overrideData: Record<string, any>): Promise<string | undefined> {
+
+function isPassThroughScript(code: string): boolean {
+  const stripped = code
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "")
+    .replace(/\s+/g, "");
+  return stripped === "" || /^functionmain\(([a-zA-Z_$][\w$]*)(?:,[a-zA-Z_$][\w$]*)?\)\{return\1;?\}$/.test(stripped);
+}
+
+/**
+ * Full Clash Verge Rev render pipeline simulator:
+ * 1. Host profile
+ * 2. Sequence companions (rules, proxies, proxy-groups)
+ * 3. use_tun adjustments when verge.yaml enable_tun_mode is true
+ * 4. dns_config.yaml authoritative capture when verge.yaml DNS override is active
+ * 5. Global Merge + profile merge
+ * 6. Authoritative DNS enforcement & non-passthrough Script layer detection
+ */
+async function synthesizeVergeRender(
+  out: Vault,
+  indexData: { items: any[]; current?: string },
+  hostId: string | undefined,
+  overrides: Map<string, Record<string, any>>,
+): Promise<{ yaml: string; findings: Finding[] } | undefined> {
+  const overrideTargets = [...overrides.keys()];
   const hostItem = (hostId ? indexData.items.find((i: any) => i.uid === hostId && ["local", "remote"].includes(i.type)) : undefined)
-    || indexData.items.find((i: any) => ["local", "remote"].includes(i.type) && Object.values(i.option ?? {}).includes(targetId));
+    || indexData.items.find((i: any) => ["local", "remote"].includes(i.type) && overrideTargets.some((tid) => Object.values(i.option ?? {}).includes(tid)));
   if (!hostItem) return undefined;
+
+  const findings: Finding[] = [];
   const host = await out.readProject(hostItem.uid);
-  let wrapper: Record<string, any> = JSON.parse(JSON.stringify(host.data));
-  const loadLayer = async (kind: "rules" | "proxies" | "groups" | "merge") => {
+  let wrapper: Record<string, any> = overrides.has(hostItem.uid)
+    ? JSON.parse(JSON.stringify(overrides.get(hostItem.uid)!))
+    : JSON.parse(JSON.stringify(host.data));
+
+  const loadCompanion = async (kind: "rules" | "proxies" | "groups" | "merge") => {
     const cid = hostItem.option?.[kind];
-    if (cid === targetId) return overrideData;
-    if (typeof cid !== "string") return kind === targetId && overrideKind === kind ? overrideData : undefined;
+    if (typeof cid !== "string") return undefined;
+    if (overrides.has(cid)) return overrides.get(cid);
     try { return (await out.relatedProfile(cid)).data; } catch { return undefined; }
   };
-  const rulesLayer = await loadLayer("rules");
+
+  const rulesLayer = await loadCompanion("rules");
   if (rulesLayer) wrapper = applySeqCompanion(wrapper, "rules", rulesLayer);
-  const proxiesLayer = await loadLayer("proxies");
+  const proxiesLayer = await loadCompanion("proxies");
   if (proxiesLayer) wrapper = applySeqCompanion(wrapper, "proxies", proxiesLayer);
-  const groupsLayer = await loadLayer("groups");
+  const groupsLayer = await loadCompanion("groups");
   if (groupsLayer) wrapper = applySeqCompanion(wrapper, "proxy-groups", groupsLayer);
-  const globalMergeItem = indexData.items.find((i: any) => i.uid === "Merge" && i.type === "merge");
-  if (globalMergeItem) {
-    const gm = globalMergeItem.uid === targetId ? overrideData : await out.relatedProfile(globalMergeItem.uid).then((r) => r.data).catch(() => undefined);
-    if (gm) wrapper = applyMergeOverlay(wrapper, gm);
+
+  const verge = parseConfig(await readFile(out.paths.verge, "utf8").catch(() => "{}")).data;
+  const tunEnabled = verge.enable_tun_mode === true;
+  if (tunEnabled) {
+    const tunMap = { ...object(wrapper.tun), enable: true };
+    wrapper.tun = tunMap;
+    const dnsMap = { ...object(wrapper.dns) };
+    const mode = typeof dnsMap["enhanced-mode"] === "string" ? dnsMap["enhanced-mode"] : "fake-ip";
+    if (mode === "fake-ip") {
+      dnsMap.enable = true;
+      dnsMap.ipv6 = wrapper.ipv6 === true;
+      if (!dnsMap["enhanced-mode"]) dnsMap["enhanced-mode"] = "fake-ip";
+      if (!dnsMap["fake-ip-range"]) dnsMap["fake-ip-range"] = "198.18.0.1/16";
+      if (!dnsMap["fake-ip-range6"]) dnsMap["fake-ip-range6"] = "2001:2::0/64";
+    }
+    wrapper.dns = dnsMap;
   }
-  const mergeLayer = await loadLayer("merge");
-  if (mergeLayer) wrapper = applyMergeOverlay(wrapper, mergeLayer);
-  return serializeConfig(wrapper);
+
+  const profileDnsSetting = object(verge.profile_dns_settings)[hostItem.uid];
+  const dnsOverrideEnabled = profileDnsSetting && typeof profileDnsSetting.enabled === "boolean"
+    ? profileDnsSetting.enabled
+    : verge.enable_dns_settings === true;
+  let authoritativeDns: Record<string, any> | undefined;
+  if (dnsOverrideEnabled) {
+    const dnsCfgText = await readFile(path.join(out.paths.root, "dns_config.yaml"), "utf8").catch(() => "{}");
+    const dnsCfgRaw = parseConfig(dnsCfgText).data;
+    const candidateDns = dnsCfgRaw.dns && typeof dnsCfgRaw.dns === "object" && !Array.isArray(dnsCfgRaw.dns) ? dnsCfgRaw.dns : dnsCfgRaw;
+    if (Object.keys(candidateDns).length > 0) {
+      authoritativeDns = candidateDns;
+      wrapper.dns = { ...object(wrapper.dns), ...authoritativeDns };
+    }
+  }
+
+  const globalMergeItem = indexData.items.find((i: any) => i.uid === "Merge" && i.type === "merge");
+  let mergeTouchedDns = false;
+  if (globalMergeItem) {
+    const gm = overrides.has(globalMergeItem.uid)
+      ? overrides.get(globalMergeItem.uid)
+      : await out.relatedProfile(globalMergeItem.uid).then((r) => r.data).catch(() => undefined);
+    if (gm) {
+      if (gm.dns !== undefined) mergeTouchedDns = true;
+      wrapper = applyMergeOverlay(wrapper, gm);
+    }
+  }
+  const mergeLayer = await loadCompanion("merge");
+  if (mergeLayer) {
+    if (mergeLayer.dns !== undefined) mergeTouchedDns = true;
+    wrapper = applyMergeOverlay(wrapper, mergeLayer);
+  }
+
+  if (dnsOverrideEnabled && mergeTouchedDns) {
+    if (authoritativeDns) {
+      const shadowed = Object.keys(authoritativeDns).filter((k) => mergeLayer?.dns && k in object(mergeLayer.dns));
+      wrapper.dns = { ...object(wrapper.dns), ...authoritativeDns };
+      findings.push({
+        code: "DNS_OVERRIDE_SHADOWED",
+        level: "warning",
+        path: "dns",
+        message: `Clash Verge UI DNS override is enabled for profile ${hostItem.uid}; authoritative dns_config.yaml keys (${shadowed.join(", ") || "dns.*"}) will shadow merge companion DNS settings until DNS override is disabled in the UI.`,
+      });
+    } else {
+      findings.push({
+        code: "DNS_OVERRIDE_SHADOWED",
+        level: "warning",
+        path: "dns",
+        message: `Clash Verge UI DNS override is enabled for profile ${hostItem.uid}; UI DNS settings may shadow merge companion DNS settings.`,
+      });
+    }
+  }
+
+  for (const scriptUid of ["Script", hostItem.option?.script]) {
+    if (typeof scriptUid !== "string") continue;
+    const sItem = indexData.items.find((i: any) => i.uid === scriptUid && i.type === "script");
+    if (!sItem || typeof sItem.file !== "string" || /[\\/]/.test(sItem.file)) continue;
+    const code = await readFile(path.join(out.paths.profiles, sItem.file), "utf8").catch(() => "");
+    if (code && !isPassThroughScript(code)) {
+      findings.push({
+        code: "SCRIPT_LAYER_UNVERIFIED",
+        level: "warning",
+        path: `script:${scriptUid}`,
+        message: `Script companion '${scriptUid}' contains active JavaScript logic that is never executed by this server and may alter final runtime rules, groups, or DNS.`,
+      });
+    }
+  }
+
+  return { yaml: serializeConfig(wrapper), findings };
 }
+
 function diffPreview(before: string, after: string) {
   const a = before.trimEnd().split("\n"), b = after.trimEnd().split("\n");
   const out: string[] = []; let common = 0, max = Math.max(a.length, b.length);
@@ -551,16 +1092,6 @@ function diffPreview(before: string, after: string) {
     if (out.length >= 85) { out.push("[diff truncated; inspect candidate before applying]"); break; }
   }
   return { additions: b.length - common, removals: a.length - common, unifiedPreview: out, note: "Only validation and diff are provided; unchanged existing credentials may appear, so do not publish previews." };
-}
-async function probeOrigin(port: number, host: string, signal: AbortSignal) {
-  const probe = path.join(process.cwd(), "adapters", "loopback-probe.mjs");
-  const r = await runProcess(process.execPath, [probe, String(port), host], 9000, { ...process.env, NO_PROXY: "*", HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "" }, signal);
-  if (!r.ok || !r.stdout.includes('"ok":true')) throw new Error("Router probe could not return a verified egress sample; preview a domain rule and inspect the connection before claiming success.");
-}
-async function probeBaseline(port: number, host: string, signal: AbortSignal) {
-  const probe = path.join(process.cwd(), "adapters", "loopback-probe.mjs");
-  const r = await runProcess(process.execPath, [probe, String(port), host], 9000, { ...process.env, NO_PROXY: "*", HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", http_proxy: "", https_proxy: "", all_proxy: "" }, signal);
-  if (!r.ok || !r.stdout.includes('"ok":true')) throw new Error("Baseline egress not measured; this unattached session cannot claim no change for other traffic.");
 }
 export function runSummary(name: ToolName, args: Record<string, any>) {
   return { name, mayModifyFiles: ["preview_change", "apply_change", "rollback_change", "set_network_switch", "update_subscription"].includes(name), canModifyLive: ["apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "update_subscription"].includes(name), args: redact(args) };

@@ -1,36 +1,75 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { callTool, runSummary, toolNames, type ToolName } from "./intent.js";
 import { resolvePaths, Vault } from "./safety.js";
 
 export function createServer(vault = new Vault(resolvePaths())) {
-  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "0.1.1" });
+  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "0.2.0" });
   const readConfig = z.object({
     profile: z.string().optional(), controller: z.string().optional(), unix_socket: z.string().optional(),
   });
-  const companionFields = {
-    profile: z.string().optional(), controller: z.string().optional(), unix_socket: z.string().optional(),
-  };
+  const actionEnum = z.enum(["domain_direct", "domain_node", "offload_process", "lan_guard", "upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
+  const groupSpecSchema = z.object({
+    name: z.string().min(1).max(120),
+    type: z.enum(["select", "url-test", "fallback", "load-balance", "relay"]),
+    proxies: z.array(z.string().min(1)).optional(),
+    filter_regex: z.string().max(240).optional(),
+    url: z.string().max(400).optional(),
+    interval: z.number().int().min(5).max(86400).optional(),
+    timeout: z.number().int().min(100).max(60000).optional(),
+    tolerance: z.number().int().min(0).max(10000).optional(),
+    lazy: z.boolean().optional(),
+    strategy: z.enum(["consistent-hashing", "round-robin", "sticky-sessions"]).optional(),
+    position: z.enum(["prepend", "append"]).optional(),
+  });
+  const patchSchema = z.object({ set: z.record(z.string(), z.unknown()).optional(), unset: z.array(z.string()).optional() });
+  const changeItem = z.object({
+    companion: z.enum(["merge", "rules", "proxies", "groups"]).optional(),
+    action: actionEnum.optional(),
+    domain: z.string().optional(),
+    target: z.string().optional(),
+    group: z.string().optional(),
+    ips: z.array(z.string()).optional(),
+    group_spec: groupSpecSchema.optional(),
+    rules: z.array(z.string().min(1)).max(500).optional(),
+    dns: z.record(z.string(), z.unknown()).optional(),
+    preserve_provider_dns: z.boolean().optional(),
+    patch: patchSchema.optional(),
+    raw_yaml: z.string().optional(),
+  });
   const preview = z.object({
-    profile: z.string().optional(), companion: z.enum(["merge", "script", "rules", "proxies", "groups"]).optional(), action: z.enum(["domain_direct", "domain_node", "offload_process", "lan_guard"]).optional(),
-    domain: z.string().optional(), target: z.string().optional(), group: z.string().optional(), ips: z.array(z.string()).optional(),
-    patch: z.object({ set: z.record(z.string(), z.unknown()).optional(), unset: z.array(z.string()).optional() }).optional(),
-    raw_yaml: z.string().optional(), profile_based_on: z.string().optional(), label: z.string().max(160).optional(), validateApply: z.boolean().optional(),
+    profile: z.string().optional(),
+    companion: z.enum(["merge", "script", "rules", "proxies", "groups"]).optional(),
+    action: actionEnum.optional(),
+    domain: z.string().optional(),
+    target: z.string().optional(),
+    group: z.string().optional(),
+    ips: z.array(z.string()).optional(),
+    group_spec: groupSpecSchema.optional(),
+    rules: z.array(z.string().min(1)).max(500).optional(),
+    dns: z.record(z.string(), z.unknown()).optional(),
+    preserve_provider_dns: z.boolean().optional(),
+    patch: patchSchema.optional(),
+    raw_yaml: z.string().optional(),
+    profile_based_on: z.string().optional(),
+    changes: z.array(changeItem).min(1).max(8).optional(),
+    label: z.string().max(160).optional(),
+    validateApply: z.boolean().optional(),
   });
   const specs: Record<ToolName, { title: string; description: string; input: z.ZodObject<any>; destructive: boolean; readOnly: boolean; }> = {
     get_status: { title: "Control-plane status", description: "Read local mihomo mode, capture switches and runtime version. Never returns controller credentials or proxy endpoints.", input: readConfig, destructive: false, readOnly: true },
     list_profiles: { title: "List Clash profiles", description: "Read profile metadata without source URLs or passwords.", input: z.object({}), destructive: false, readOnly: true },
     read_config: { title: "Read selected configuration", description: "Read local profile sections, a linked companion, or live rendered rules and groups. Secrets are omitted; runtime view is not a copy of persistent YAML.", input: readConfig.extend({ source: z.enum(["original", "full"]).optional(), companion: z.enum(["merge", "script", "rules", "proxies", "groups"]).optional(), sections: z.array(z.string()).max(20).optional(), include_connection_overrides: z.boolean().optional() }), destructive: false, readOnly: true },
     validate_config: { title: "Validate YAML and policy", description: "Parse, check daily-use constraints, and run the configured mihomo deep-test on a candidate. Does not write or activate.", input: z.object({ profile: z.string().optional(), raw_yaml: z.string().optional() }), destructive: false, readOnly: true },
-    preview_change: { title: "Dry-run a configuration change", description: "Generate a validated, backed-up candidate and a redacted diff. Confirmation is separate. Raw YAML is treated as untrusted data, never executed. Does not activate a profile.", input: preview, destructive: false, readOnly: false },
-    apply_change: { title: "Confirm and save a reviewed profile", description: "Requires the exact single-use preview_id and confirm_preview from a separate preview call. Writes a typed profile file, never a subscription URL or live config.yaml. Adapter reload is opt-in; unconfigured returns applied:false. DESTRUCTIVE: may change routed traffic; ask the user before calling.", input: z.object({ profile: z.string().optional(), preview_id: z.string(), confirm_preview: z.string() }), destructive: true, readOnly: false },
-    rollback_change: { title: "Restore one reviewed backup", description: "Restore the file and optionally reload only if the current file still matches appliedSha. DESTRUCTIVE: requires explicit user permission and confirm plus the issued backup_id and txn.", input: readConfig.extend({ backup_id: z.string(), txn: z.string(), confirm: z.string() }), destructive: true, readOnly: false },
+    preview_change: { title: "Dry-run a configuration change", description: "Generate a validated, backed-up single or multi-companion bundle candidate with full Clash Verge render synthesis and a redacted diff. Confirmation is separate. Raw YAML is treated as untrusted data, never executed. Does not activate a profile.", input: preview, destructive: false, readOnly: false },
+    apply_change: { title: "Confirm and save a reviewed profile", description: "Requires the exact single-use preview_id and confirm_preview from a separate preview call. Atomically writes a single profile/companion or a multi-companion bundle, never a subscription URL or live config.yaml. Adapter reload is opt-in; unconfigured returns applied:false. DESTRUCTIVE: may change routed traffic; ask the user before calling.", input: z.object({ profile: z.string().optional(), preview_id: z.string(), confirm_preview: z.string() }), destructive: true, readOnly: false },
+    rollback_change: { title: "Restore one reviewed backup", description: "Restore the single file or multi-file bundle and optionally reload only if current files still match appliedSha. DESTRUCTIVE: requires explicit user permission and confirm plus the issued backup_id and txn.", input: readConfig.extend({ backup_id: z.string(), txn: z.string(), confirm: z.string() }), destructive: true, readOnly: false },
     set_proxy: { title: "Change one explicit selector", description: "Live selector change on a named group. May affect all traffic selecting that group, not just one domain. No established traffic is closed. DESTRUCTIVE: confirm before use.", input: readConfig.extend({ group: z.string(), target: z.string(), domain: z.string().optional(), confirm: z.string(), selector_only: z.boolean().optional() }), destructive: true, readOnly: false },
     set_mode: { title: "Temporarily switch rule or direct", description: "Temporary live switch. Global mode rejected. May route existing traffic differently; never call without consent. Requires temporary:true and confirm.", input: readConfig.extend({ mode: z.enum(["rule", "direct", "global"]), temporary: z.literal(true), confirm: z.string() }), destructive: true, readOnly: false },
     set_network_switch: { title: "Back up and toggle capture switches", description: "Writes the native Clash Verge switch setting with a backup; cannot enable a system proxy or create a TUN interface itself. Requires confirm and, for enabling capture, an explicit scope. DESTRUCTIVE.", input: readConfig.extend({ switch: z.enum(["system_proxy", "tun"]), enable: z.boolean(), scope: z.enum(["explicit_offload"]).optional(), processes: z.array(z.string()).max(5).optional(), confirm: z.string() }), destructive: true, readOnly: false },
     inspect_connections: { title: "Inspect or close one connection", description: "Page active connections with host/rule filters. Only an individually named close_id can close a connection, with confirm; no bulk close endpoint is offered. DESTRUCTIVE only for close_id.", input: readConfig.extend({ host: z.string().optional(), resolvedIp: z.string().optional(), ip: z.string().optional(), rule: z.string().optional(), limit: z.number().optional(), close_id: z.string().optional(), confirm: z.string().optional() }), destructive: true, readOnly: false },
-    inspect_rules: { title: "Inspect runtime rules", description: "Read ordered runtime rules and hit sketches. Domain matching preview is limited to explicit domain rules.", input: readConfig.extend({ domain: z.string().optional(), limit: z.number().optional(), offset: z.number().optional() }), destructive: false, readOnly: true },
+    inspect_rules: { title: "Inspect runtime rules", description: "Read ordered runtime rules and hit sketches. When domain is passed, evaluates explicit domain rules and local geosite.dat GEOSITE rules to report firstMatch.", input: readConfig.extend({ domain: z.string().optional(), include_geosite: z.boolean().optional(), limit: z.number().optional(), offset: z.number().optional() }), destructive: false, readOnly: true },
+    inspect_geodata: { title: "Inspect local GeoSite categories", description: "Read-only query over the local geosite.dat database: verify category existence, search category names, list domain entries in a category, or reverse-lookup which GEOSITE categories match a domain.", input: z.object({ query: z.string().max(120).optional(), category: z.string().max(120).optional(), domain: z.string().max(253).optional(), limit: z.number().int().min(1).max(200).optional(), offset: z.number().int().min(0).optional() }), destructive: false, readOnly: true },
     update_subscription: { title: "Refresh a remote provider", description: "Refresh an already configured local provider on the live controller, not a subscription URL request from this server. DESTRUCTIVE: changes node availability and possible egress; confirm first.", input: readConfig.extend({ type: z.literal("remote"), provider: z.string(), action: z.enum(["update", "healthcheck"]).optional(), confirm: z.string() }), destructive: true, readOnly: false },
     adapter_status: { title: "Report native application adapter", description: "Report opt-in Tauri-sidecar automation status without calling an unverified IPC method.", input: z.object({}), destructive: false, readOnly: true },
   };

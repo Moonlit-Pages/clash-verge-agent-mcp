@@ -28,7 +28,8 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `set_mode` | **临时影响全部规则**；仅 rule/direct，global 被拒绝 |
 | `set_network_switch` | **系统级捕获、用户确认**；只保存 verge 开关，不能代用户点 UI接管理权限 |
 | `inspect_connections` | **关闭单个连接时破坏性**；分页、只返回白名单字段，不批量关 |
-| `inspect_rules` | 只读；命中需实际按顺序判断，UI.match 预览不等于运行判定 |
+| `inspect_rules` | 只读；结合 `geosite.dat` 评估显式域名与 `GEOSITE` 规则并返回 `firstMatch`，仍需用实时连接核验 IP/进程分支 |
+| `inspect_geodata` | 只读；查询本机 `geosite.dat` 类目是否存在、展开条目或反查域名命中哪些 `GEOSITE` 类目（避免盲写不存在的类目） |
 | `update_subscription` | **节点和出口会变、用户确认**；已配置本地 provider 刷新，不给订阅 URL |
 | `adapter_status` | 只读；Opt-in app adapter，无配置时不能声称自动 reload |
 
