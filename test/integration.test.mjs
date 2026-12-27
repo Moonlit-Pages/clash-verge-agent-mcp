@@ -418,3 +418,151 @@ test("v0.2.0: atomic multi-companion bundle, companion actions, provider DNS gua
     } finally { await new Promise(r=>geoServer.close(r)); }
   } finally {delete process.env.CLASH_VERGE_SECRET;await m.close();await rm(f.root,{recursive:true,force:true});}
 });
+test("v0.3.0: Windows named pipe / local auto-discovery, diagnostics (query_dns, test_delay, verify_route, read_logs), list_backups + preview GC, and mihomo-reload adapter",async()=>{
+  const f=await fixture();
+  let reloadedPayloads=[];
+  let mixedProxyServer,ctrlServer,pipeServer;
+  try {
+    // Local mock mixed-port HTTP proxy server that records an active connection on request
+    const liveConns=[];
+    mixedProxyServer=http.createServer((req,res)=>{
+      const u=new URL(req.url,"http://example.test");
+      liveConns.push({
+        id:"conn-probe-01",
+        metadata:{host:u.hostname,destinationIP:"198.51.100.10",destinationPort:80,network:"tcp",type:"HTTP"},
+        rule:"GeoSite",
+        rulePayload:"openai",
+        chains:["Node-A","US-Fallback"],
+      });
+      res.writeHead(204);
+      res.end();
+    });
+    await new Promise(r=>mixedProxyServer.listen(0,"127.0.0.1",r));
+    const mixedPort=mixedProxyServer.address().port;
+
+    const handler=async(req,res)=>{
+      const chunks=[]; for await(const c of req) chunks.push(c);
+      const raw=Buffer.concat(chunks).toString("utf8");
+      let body; try{body=JSON.parse(raw);}catch{}
+      if(req.headers.authorization!=="Bearer discovered-local-secret"){res.writeHead(401);res.end("unauthorized");return;}
+      const u=new URL(req.url,"http://localhost");
+      const send=(d,code=200)=>{res.writeHead(code,code===204?{}:{"content-type":"application/json"});res.end(code===204?"":JSON.stringify(d));};
+      if(u.pathname==="/version") return send({version:"v1.19.35",meta:true});
+      if(u.pathname==="/configs"&&req.method==="GET") return send({mode:"rule",ipv6:false,"mixed-port":mixedPort,tun:{enable:false}});
+      if(u.pathname==="/configs"&&req.method==="PUT"){reloadedPayloads.push(body?.payload||"");return send(undefined,204);}
+      if(u.pathname==="/rules") return send({rules:[{index:0,type:"Match",payload:"",proxy:"DIRECT"}]});
+      if(u.pathname==="/connections") return send({connections:liveConns});
+      if(u.pathname==="/dns/query") return send({Status:0,AD:false,Answer:[{name:u.searchParams.get("name"),type:1,TTL:120,data:"198.51.100.42"}]});
+      if(u.pathname==="/proxies") return send({proxies:{Proxy:{name:"Proxy",type:"Selector",now:"Node-A",all:["Node-A","Node-B"]},"Node-A":{name:"Node-A",type:"Socks5"}}});
+      if(u.pathname==="/group/Proxy/delay") return send({"Node-A":188,"Node-B":205});
+      if(u.pathname==="/proxies/Node-A/delay") return send({delay:188});
+      return send({},404);
+    };
+    ctrlServer=http.createServer(handler);
+    await new Promise(r=>ctrlServer.listen(0,"127.0.0.1",r));
+    const ctrlPort=ctrlServer.address().port;
+
+    // 1. Zero-config auto-discovery from clash-verge.yaml (without CLASH_VERGE_CONTROLLER or CLASH_VERGE_SECRET env vars)
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    delete process.env.CLASH_VERGE_SECRET;
+    await writeFile(path.join(f.root,"clash-verge.yaml"),`external-controller: 127.0.0.1:${ctrlPort}\nsecret: discovered-local-secret\nmixed-port: ${mixedPort}\n`);
+
+    const st=await tool(f.v,"get_status",{});
+    assert.equal(st.controllerAvailable,true,JSON.stringify(st));
+    assert.equal(st.autoDiscovered,true);
+    assert.equal(st.transport,"http");
+    assert.doesNotMatch(JSON.stringify(st),/discovered-local-secret/);
+
+    // 2. Windows Named Pipe transport test (runs on win32; verifies pipe rejection guard on all OSes)
+    assert.throws(()=>new MihomoClient({endpoint:"\\\\.\\pipe\\..\\bad"}),(err)=>err.code==="INVALID_PIPE");
+    if(process.platform==="win32"){
+      const pipeName=`\\\\.\\pipe\\clash-verge-mcp-test-${process.pid}-${Date.now()}`;
+      pipeServer=http.createServer(handler);
+      await new Promise(r=>pipeServer.listen(pipeName,r));
+      await writeFile(path.join(f.root,"clash-verge.yaml"),`external-controller-pipe: ${pipeName}\nsecret: discovered-local-secret\nmixed-port: ${mixedPort}\n`);
+      const stPipe=await tool(f.v,"get_status",{});
+      assert.equal(stPipe.controllerAvailable,true,JSON.stringify(stPipe));
+      assert.equal(stPipe.transport,"pipe");
+      assert.equal(stPipe.autoDiscovered,true);
+      await writeFile(path.join(f.root,"clash-verge.yaml"),`external-controller: 127.0.0.1:${ctrlPort}\nsecret: discovered-local-secret\nmixed-port: ${mixedPort}\n`);
+    }
+
+    // 3. Diagnostic tools: query_dns, test_delay (group & node), verify_route, read_logs (with redaction)
+    const dnsRes=await tool(f.v,"query_dns",{name:"chatgpt.example.test",type:"A"});
+    assert.equal(dnsRes.answerCount,1,JSON.stringify(dnsRes));
+    assert.equal(dnsRes.answers[0].data,"198.51.100.42");
+
+    const grpDelay=await tool(f.v,"test_delay",{target:"Proxy"});
+    assert.equal(grpDelay.kind,"group",JSON.stringify(grpDelay));
+    assert.equal(grpDelay.delays["Node-A"],188);
+
+    const nodeDelay=await tool(f.v,"test_delay",{target:"Node-A"});
+    assert.equal(nodeDelay.kind,"proxy",JSON.stringify(nodeDelay));
+    assert.equal(nodeDelay.delay,188);
+
+    const routeRes=await tool(f.v,"verify_route",{url:"http://probe.example.test/generate_204",method:"HEAD"});
+    assert.equal(routeRes.statusCode,204,JSON.stringify(routeRes));
+    assert.equal(routeRes.rule,"GeoSite");
+    assert.deepEqual(routeRes.chains,["Node-A","US-Fallback"]);
+
+    await mkdir(path.join(f.root,"logs"),{recursive:true});
+    await writeFile(path.join(f.root,"logs","latest.log"),`time="2026-12-28T01:00:00Z" level=info msg="loaded config"\ntime="2026-12-28T01:01:00Z" level=error msg="upstream failed Authorization: Bearer super-secret-log-token password=my-pass"\n`);
+    const logRes=await tool(f.v,"read_logs",{level:"error"});
+    assert.equal(logRes.available,true);
+    assert.equal(logRes.returnedLines,1);
+    assert.doesNotMatch(JSON.stringify(logRes),/super-secret-log-token|my-pass/);
+    assert.match(JSON.stringify(logRes),/REDACTED/);
+
+    // 4. mihomo-reload adapter + list_backups drift detection + preview TTL GC
+    process.env.CLASH_VERGE_ADAPTER_MODE="mihomo-reload";
+    const adSt=await tool(f.v,"adapter_status",{});
+    assert.equal(adSt.mode,"mihomo-reload");
+    assert.equal(adSt.configured,true);
+
+    // Seed an expired preview in journal to verify automatic GC
+    await mkdir(path.join(f.root,"agent-backups"),{recursive:true});
+    await writeFile(path.join(f.root,"agent-backups","b-expired-0001.yaml"),"prepend: []\n");
+    await writeFile(path.join(f.root,"agent-mcp.json"),JSON.stringify({
+      version:1,pending:null,active:null,applied:null,
+      backups:[{id:"b-expired-0001",label:"old preview",pid:"L-main",sha:"00",at:Date.now()-(9*24*3600*1000),validated:true,previewOnly:true}],
+    }));
+
+    const pv=await tool(f.v,"preview_change",{companion:"rules",patch:{set:{prepend:["DOMAIN,hot.example.test,Proxy"]}}});
+    assert.equal(pv.valid,true,JSON.stringify(pv));
+    const ap=await tool(f.v,"apply_change",{preview_id:pv.preview_id,confirm_preview:pv.confirm_preview});
+    assert.equal(ap.ok,true,JSON.stringify(ap));
+    assert.equal(ap.applied,true);
+    assert.equal(reloadedPayloads.length,1);
+    // Preserved control-plane secret is sent to local mihomo PUT /configs?force=true, never returned in tool result
+    assert.match(reloadedPayloads[0],/hot\.example\.test/);
+    assert.match(reloadedPayloads[0],/discovered-local-secret/);
+    assert.doesNotMatch(JSON.stringify(ap),/discovered-local-secret/);
+
+    const lb1=await tool(f.v,"list_backups",{});
+    assert.ok(!lb1.backups.some(b=>b.id==="b-expired-0001"),"expired previewOnly snapshot must be garbage-collected");
+    const activeEntry=lb1.backups.find(b=>b.id===pv.preview_id);
+    assert.equal(activeEntry.activeForRollback,true);
+    assert.equal(activeEntry.drifted,false);
+
+    // Simulate external manual edit -> list_backups detects drift
+    const rulesFile=path.join(f.root,"profiles","M-rules.yaml");
+    const appliedRulesText=await readFile(rulesFile,"utf8");
+    await writeFile(rulesFile,appliedRulesText+"# manual edit\n");
+    const lb2=await tool(f.v,"list_backups",{});
+    assert.equal(lb2.backups.find(b=>b.id===pv.preview_id).drifted,true);
+    assert.equal(lb2.backups.find(b=>b.id===pv.preview_id).activeForRollback,false);
+
+    // Restore applied bytes and rollback with live mihomo-reload
+    await writeFile(rulesFile,appliedRulesText);
+    const rb=await tool(f.v,"rollback_change",{backup_id:pv.preview_id,txn:ap.rollback_ticket,confirm:"rollback hot reload"});
+    assert.equal(rb.rolledBack,true,JSON.stringify(rb));
+    assert.equal(rb.liveReload,true);
+    assert.equal(reloadedPayloads.length,2);
+  } finally {
+    delete process.env.CLASH_VERGE_ADAPTER_MODE;
+    if(pipeServer) await new Promise(r=>pipeServer.close(r));
+    if(ctrlServer) await new Promise(r=>ctrlServer.close(r));
+    if(mixedProxyServer) await new Promise(r=>mixedProxyServer.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});

@@ -169,8 +169,31 @@ export class Vault {
       return "passed";
     } finally { await unlink(file).catch(() => {}); await unlink(`${file}.bak`).catch(() => {}); }
   }
+  async gcPreviews(ttlMs = Number(process.env.CLASH_VERGE_PREVIEW_TTL_MS || 7 * 24 * 60 * 60 * 1000)): Promise<number> {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) return 0;
+    const j = await this.readJournal();
+    const backups: any[] = Array.isArray(j.backups) ? j.backups : [];
+    const cutoff = Date.now() - ttlMs;
+    const expired = backups.filter((b) => b && b.previewOnly === true && b.id !== j.active && typeof b.at === "number" && b.at < cutoff);
+    if (!expired.length) return 0;
+    const expiredIds = new Set<string>(expired.map((b) => String(b.id)));
+    for (const b of expired) {
+      await unlink(path.join(this.paths.backups, `${b.id}.yaml`)).catch(() => {});
+      await unlink(path.join(this.paths.backups, `${b.id}.json`)).catch(() => {});
+      if (Array.isArray(b.bundle)) {
+        for (const it of b.bundle) {
+          await unlink(path.join(this.paths.backups, `${b.id}.${it.index}.yaml`)).catch(() => {});
+        }
+      }
+    }
+    await this.writeJournal((state) => {
+      state.backups = (state.backups ?? []).filter((b: any) => !expiredIds.has(String(b?.id)));
+    });
+    return expired.length;
+  }
   async candidateSnapshot(text: string, label: string, pid: string, meta: Record<string, unknown> = {}) {
     await this.ensureDir();
+    await this.gcPreviews().catch(() => 0);
     const id = `b-${stamp(new Date())}-${randomBytes(3).toString("hex")}`;
     if (meta.kind === "selection-snapshot") await this.atomic(path.join(this.paths.backups, `${id}.json`), text);
     const result = meta.kind === "selection-snapshot" ? { valid: true, findings: [], summary: { kind: "selection-snapshot" } } : await this.validateCandidate(text);
@@ -180,6 +203,7 @@ export class Vault {
   }
   async bundleSnapshot(items: Array<{ targetId: string; companion?: string; baseSha: string; text: string }>, effectiveYaml: string, label: string, pid: string, extraFindings: Finding[] = [], signal?: AbortSignal) {
     await this.ensureDir();
+    await this.gcPreviews().catch(() => 0);
     const id = `b-${stamp(new Date())}-${randomBytes(3).toString("hex")}`;
     const result = await this.validateCandidate(effectiveYaml, true, signal);
     const findings = [...result.findings, ...extraFindings];

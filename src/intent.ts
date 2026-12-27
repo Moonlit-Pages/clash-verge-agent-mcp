@@ -5,9 +5,10 @@ import { ControllerError, MihomoClient } from "./client.js";
 import { redact, redactText } from "./redact.js";
 import { readFile } from "node:fs/promises";
 import { findMatchingGeoCategories, geoSiteMatchesDomain, loadGeoSite, parseGeoSiteSelector, type GeoSiteIndex } from "./geodata.js";
+import { handleListBackups, handleQueryDns, handleReadLogs, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "update_subscription" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "update_subscription", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "list_backups" | "update_subscription" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "list_backups", "update_subscription", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -17,11 +18,8 @@ const enc = (s: string) => encodeURIComponent(s);
 const pid = (v?: string) => { if (v !== undefined && !/^[A-Za-z0-9_-]{1,96}$/.test(v)) throw new Error("Invalid profile ID."); return v; };
 const confirmation = (v: string | undefined) => { if (!v) throw new Error("CONFIRMATION_REQUIRED: inspect the preview and send its confirmation token in a separate call."); return v; };
 const clamp = (n: number | undefined, fallback = 100, max = 200) => Math.max(1, Math.min(max, Math.trunc(n ?? fallback)));
-function endpoint(v: { controller?: string; unix_socket?: string }) {
-  return v.controller || (v.unix_socket ? `unix:${v.unix_socket}` : process.env.CLASH_VERGE_CONTROLLER || process.env.CLASH_VERGE_UNIX_SOCKET && `unix:${process.env.CLASH_VERGE_UNIX_SOCKET}` || "127.0.0.1:9097");
-}
-function client(v: { controller?: string; unix_socket?: string }, signal?: AbortSignal): MihomoClient {
-  return new MihomoClient({ endpoint: endpoint(v), secret: process.env.CLASH_VERGE_SECRET, timeout: 5000, signal });
+async function client(out: Vault, v: ControllerTarget, signal?: AbortSignal): Promise<MihomoClient> {
+  return (await resolveControllerClient(out, v, signal)).client;
 }
 function safeHeaders(value: Record<string, any>, keys: string[]) { return Object.fromEntries(keys.filter((k) => typeof value[k] === "string" && !/[\r\n]/.test(value[k])).map((k) => [k, value[k]])); }
 async function profile(v: { profile?: string }, out: any) {
@@ -31,11 +29,11 @@ async function profile(v: { profile?: string }, out: any) {
   return { id: current, item: index.items.find((i: any) => i.uid === current) };
 }
 function source(v: any) { return { type: "file" as const, profile: v.id, digest: v.sha }; }
-async function runtime(v: Vault, target: { controller?: string; unix_socket?: string }, signal?: AbortSignal) {
-  const c = client(target, signal);
-  const [version, configs] = await Promise.all([c.get("/version"), c.get("/configs")]);
+async function runtime(out: Vault, target: ControllerTarget, signal?: AbortSignal) {
+  const resolved = await resolveControllerClient(out, target, signal);
+  const [version, configs] = await Promise.all([resolved.client.get("/version"), resolved.client.get("/configs")]);
   if (!version || typeof version.version !== "string" || !configs || !Number.isInteger(configs["mixed-port"])) throw new Error("Unexpected local mihomo response; refusing to mutate.");
-  return { version: { version: version.version, meta: version.meta }, configs };
+  return { version: { version: version.version, meta: version.meta }, configs, transport: resolved.transport, autoDiscovered: resolved.autoDiscovered };
 }
 const R = (result: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(redact(result)) }] });
 const timeoutSignal = (signal?: AbortSignal) => (signal ? AbortSignal.any([signal, AbortSignal.timeout(Number(process.env.CLASH_VERGE_TOOL_TIMEOUT_MS || 55000))]) : AbortSignal.timeout(Number(process.env.CLASH_VERGE_TOOL_TIMEOUT_MS || 55000)));
@@ -89,15 +87,15 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       const sections = (v.sections || ["mode", "mixed-port", "allow-lan", "dns", "tun", "proxies", "proxy-groups", "rules", "ipv6"]).filter((s: string) => typeof s === "string" && /^[a-z0-9-]+$/.test(s));
       return { source: "original", digest: config.sha, profile: selected, config: Object.fromEntries(sections.map((key: string) => [key, config.data[key] ?? null])), truncated: sections.length < Object.keys(config.data).length, connectionOverrides: v.include_connection_overrides === true ? Object.keys(object(config.data.proxySettingsProvider ?? {})) : undefined };
     }
-    const c = client(v, signal);
+    const c = await client(out, v, signal);
     const rules = await c.get("/rules"), proxies = await c.get("/proxies"), groups = await c.get("/group");
     return { source: "runtime", profile: selected, config: { mode: (await c.get("/configs")).mode, rules: rules.rules ?? [], groups: Array.isArray(groups.proxies) ? groups.proxies : [] }, names: Object.values(proxies.proxies ?? {}).map((p: any) => p.name), hint: "Rendered runtime view. Redacts endpoint/password/header detail." };
   }
   if (name === "get_status") {
     let rt: any; try { rt = await runtime(out, v, signal); } catch (e) { return { controllerAvailable: false, error: redactText(e instanceof Error ? e.message : e), configurationEditable: true }; }
     const verge = parseConfig(await readFile(out.paths.verge, "utf8").catch(() => "{}")).data;
-    const rules = await client({ controller: v.controller, unix_socket: v.unix_socket }, signal).get("/rules");
-    return { controllerAvailable: true, version: rt.version, mode: rt.configs.mode, ipv6: rt.configs.ipv6, tunActive: rt.configs.tun?.enable ?? false, systemProxy: typeof verge.enable_system_proxy === "boolean" ? verge.enable_system_proxy : null, mixedPort: rt.configs["mixed-port"], ruleCount: rules.rules?.length, switches: safeHeaders(verge, ["enable_system_proxy", "enable_tun_mode", "enable_auto_launch", "enable_proxy_guard"]) };
+    const rules = await (await client(out, v, signal)).get("/rules");
+    return { controllerAvailable: true, transport: rt.transport, autoDiscovered: rt.autoDiscovered, version: rt.version, mode: rt.configs.mode, ipv6: rt.configs.ipv6, tunActive: rt.configs.tun?.enable ?? false, systemProxy: typeof verge.enable_system_proxy === "boolean" ? verge.enable_system_proxy : null, mixedPort: rt.configs["mixed-port"], ruleCount: rules.rules?.length, switches: safeHeaders(verge, ["enable_system_proxy", "enable_tun_mode", "enable_auto_launch", "enable_proxy_guard"]) };
   }
   if (name === "validate_config") {
     if (v.profile) { const p = await profile(v, out); return await out.validateCandidate((await out.readProject(p.id)).text, true, signal); }
@@ -201,7 +199,9 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
           const adapter = process.env.CLASH_VERGE_ADAPTER_MODE || "none";
           let appResult: unknown = { applied: false, reason: "no_adapter" };
           try {
-            if (adapter !== "none") {
+            if (adapter === "mihomo-reload") {
+              appResult = await reloadMihomoRuntime(out, indexData, hostId, v, signal);
+            } else if (adapter !== "none") {
               const cmd = process.env.CLASH_VERGE_ADAPTER_BIN;
               if (!cmd || !path.isAbsolute(cmd)) throw new Error("CLASH_VERGE_ADAPTER_BIN must be an absolute path.");
               for (const t of appliedRecord.targets) {
@@ -263,7 +263,12 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
           if (!absolute || /[\\/]/.test(absolute)) throw new Error("Unsafe profile filename.");
           const file = path.join(out.paths.profiles, absolute);
           changed = await readFile(file);
-          if (adapter !== "none") {
+          if (adapter === "mihomo-reload") {
+            const hostId = preview.wholeProfile === false
+              ? (preview.effectiveBaseId && preview.effectiveBaseId !== targetId ? preview.effectiveBaseId : (indexData.current && indexData.current !== targetId ? indexData.current : p.id))
+              : targetId;
+            appResult = await reloadMihomoRuntime(out, indexData, hostId, v, signal);
+          } else if (adapter !== "none") {
             const cmd = process.env.CLASH_VERGE_ADAPTER_BIN;
             if (!cmd || !path.isAbsolute(cmd)) throw new Error("CLASH_VERGE_ADAPTER_BIN must be an absolute path.");
             const r = await runProcess(cmd, [targetId, hash(changed)], 15000, { ...process.env, NO_PROXY: "*" }, signal);
@@ -432,10 +437,12 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   }
   if (name === "rollback_change") {
     confirmation(v.confirm);
-    const target = await client({ controller: v.controller, unix_socket: v.unix_socket }, signal).get("/configs");
+    const liveClient = await client(out, v, signal);
+    const target = await liveClient.get("/configs");
     if (!target || typeof target.mode !== "string") throw new Error("Cannot verify live controller before rollback.");
+    const adapterMode = process.env.CLASH_VERGE_ADAPTER_MODE || "none";
     await out.rollbackConfig(v.backup_id, v.txn, async (_text, targetId) => {
-      if (process.env.CLASH_VERGE_ADAPTER_MODE === "app-confirm") {
+      if (adapterMode === "app-confirm") {
         const bin = process.env.CLASH_VERGE_ADAPTER_BIN;
         if (!bin || !path.isAbsolute(bin)) throw new Error("Missing rollback adapter executable.");
         const file = path.join(out.paths.profiles, await out.profileFilename(targetId));
@@ -444,11 +451,16 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
         if (!r.ok || !r.stdout.includes(digest)) throw new Error("Adapter did not confirm rollback reload.");
       }
     });
-    return { rolledBack: true, backup_id: v.backup_id, liveReload: process.env.CLASH_VERGE_ADAPTER_MODE === "app-confirm" };
+    if (adapterMode === "mihomo-reload") {
+      const idx = await out.profileIndex();
+      const hostId = pid(v.profile) || idx.current;
+      if (hostId) await reloadMihomoRuntime(out, idx, hostId, v, signal);
+    }
+    return { rolledBack: true, backup_id: v.backup_id, liveReload: adapterMode === "app-confirm" || adapterMode === "mihomo-reload" };
   }
   if (name === "set_proxy") {
     confirmation(v.confirm);
-    const c = client({ controller: v.controller, unix_socket: v.unix_socket }, signal);
+    const c = await client(out, v, signal);
     const [proxies] = await Promise.all([c.get("/proxies"), c.get("/configs")]);
     const groups = Object.values(proxies.proxies ?? {}) as any[];
     const g = groups.find((x) => x.name === v.group && Array.isArray(x.all));
@@ -464,7 +476,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   }
   if (name === "set_mode") {
     confirmation(v.confirm);
-    const c = client({ controller: v.controller, unix_socket: v.unix_socket }, signal); const before = await c.get("/configs");
+    const c = await client(out, v, signal); const before = await c.get("/configs");
     if (String(v.mode).toLowerCase() === "global") throw new Error("POLICY_REJECTED: global is disabled in this daily-use server; use a named selector and a domain rule in preview_change.");
     if (!["rule", "direct"].includes(v.mode)) throw new Error("Only a temporary switch between rule and direct is offered; use a preview for persistence. Direct bypasses rules.");
     if (v.temporary !== true) throw new Error("Mode switches are runtime-only and require temporary: true. Persist reviewable config through preview_change.");
@@ -475,7 +487,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     confirmation(v.confirm);
     if (!["system_proxy", "tun"].includes(v.switch) || typeof v.enable !== "boolean") throw new Error("Invalid switch request.");
     if (v.profile || v.raw_yaml) throw new Error("Switch tool only changes Clash Verge switch files, not rules.");
-    const c = client({ controller: v.controller, unix_socket: v.unix_socket }, signal);
+    const c = await client(out, v, signal);
     const before = await c.get("/configs");
     if (before.mode === "global") throw new Error("POLICY_REJECTED: global is active. Restore rule mode in the UI before changing network capture.");
     if (v.switch === "tun" && v.enable) {
@@ -495,7 +507,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     return { switch: v.switch, requested: v.enable, previous, saved: true, runtimeVerified: v.switch === "tun" ? after.tun?.enable === v.enable : null, backup_id: backup.id, note: "Writing a native switch does not verify the OS setting or apply it. Change this switch in the app; verify OS /configs before relying on it. No system settings or TUN interface was touched directly." };
   }
   if (name === "inspect_connections") {
-    const c = client({ controller: v.controller, unix_socket: v.unix_socket }, signal); const limit = clamp(v.limit);
+    const c = await client(out, v, signal); const limit = clamp(v.limit);
     if (v.close_id !== undefined) {
       confirmation(v.confirm);
       if (typeof v.close_id !== "string" || !/^[a-zA-Z0-9_-]{4,160}$/.test(v.close_id)) throw new Error("Invalid connection ID.");
@@ -512,7 +524,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     return { closeableCount: snapshot.connections?.length ?? 0, matched: rows.length, connections: clip(rows, limit).map((x: any) => ({ id: String(x.id), host: x.metadata?.host || x.metadata?.sniffHost || null, destination: x.metadata?.destinationIP || null, destinationPort: x.metadata?.destinationPort || null, process: x.metadata?.process || x.metadata?.processPath || null, network: x.metadata?.network || null, type: x.metadata?.type || null, rule: x.rule || null, rulePayload: x.rulePayload || null, chains: Array.isArray(x.chains) ? x.chains : [], startedAt: x.start || null })), truncated: rows.length > limit, note: "Active connections only. Existing connections may continue on a previous selector; no live connections closed." };
   }
   if (name === "inspect_rules") {
-    const c = client({ controller: v.controller, unix_socket: v.unix_socket }, signal); const limit = clamp(v.limit);
+    const c = await client(out, v, signal); const limit = clamp(v.limit);
     const result = await c.get("/rules"); const rules = result.rules ?? [];
     if (!Array.isArray(rules) || rules.some((r: any) => typeof r.type !== "string" || typeof r.proxy !== "string")) throw new Error("Unexpected rules response.");
     const query = typeof v.domain === "string" ? v.domain.toLowerCase().replace(/\.$/, "") : undefined; if (v.domain && !ensureDomain(v.domain)) throw new Error("Invalid domain.");
@@ -533,11 +545,16 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       note: "Rule index/order comes from runtime where available. Domain evaluation covers explicit domain rules, GEOSITE (when local geosite.dat is available), and final MATCH; IP/ASN/PROCESS/RULE-SET rules still depend on live connection metadata.",
     };
   }
+  if (name === "query_dns") return await handleQueryDns(out, v, signal);
+  if (name === "test_delay") return await handleTestDelay(out, v, signal);
+  if (name === "verify_route") return await handleVerifyRoute(out, v, signal);
+  if (name === "read_logs") return await handleReadLogs(out, v);
+  if (name === "list_backups") return await handleListBackups(out, v);
   if (name === "update_subscription") {
     confirmation(v.confirm);
     const p = await profile(v, out); if (p.item.type !== "remote" || v.type !== "remote") throw new Error("Only a remote profile can be updated.");
     const action = v.action === "healthcheck" ? "healthcheck" : "update";
-    const c = client({ controller: v.controller, unix_socket: v.unix_socket }, signal); const before = await c.get("/providers/proxies");
+    const c = await client(out, v, signal); const before = await c.get("/providers/proxies");
     const provider = v.provider;
     if (typeof provider !== "string" || !provider || !before.providers?.[provider]) throw new Error("PROVIDER_NAME_REQUIRED: use the controller's provider name, not the subscription URL.");
     if (!p.item.option?.rules && !p.item.option?.proxies && !p.item.option?.groups) throw new Error("No linked remote profile provider is evident.");
@@ -561,7 +578,8 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   }
   if (name === "adapter_status") {
     const supported = process.env.CLASH_VERGE_ADAPTER_MODE || "none";
-    return { mode: supported, configured: Boolean(process.env.CLASH_VERGE_ADAPTER_BIN), contract: "External application adapter is opt-in; mihomo API and configuration editing stay separate. No unverified Tauri IPC methods are called." };
+    const configured = supported === "mihomo-reload" || (supported === "app-confirm" && Boolean(process.env.CLASH_VERGE_ADAPTER_BIN));
+    return { mode: supported, configured, supportedModes: ["none", "mihomo-reload", "app-confirm"], contract: "Adapter reload is opt-in: 'mihomo-reload' hot-pushes the synthesized config via local controller PUT /configs?force=true while preserving control-plane fields; 'app-confirm' invokes a user-approved external executable." };
   }
   throw new Error("Unknown tool.");
 }
@@ -1081,6 +1099,53 @@ async function synthesizeVergeRender(
   }
 
   return { yaml: serializeConfig(wrapper), findings };
+}
+
+const CONTROL_PLANE_PRESERVE_KEYS = [
+  "external-controller",
+  "external-controller-unix",
+  "external-controller-pipe",
+  "external-controller-tls",
+  "external-controller-cors",
+  "secret",
+  "mixed-port",
+  "socks-port",
+  "port",
+  "redir-port",
+  "tproxy-port",
+  "allow-lan",
+  "bind-address",
+  "log-level",
+  "unified-delay",
+  "profile",
+] as const;
+
+async function reloadMihomoRuntime(
+  out: Vault,
+  indexData: { items: any[]; current?: string },
+  hostId: string,
+  target: ControllerTarget,
+  signal?: AbortSignal,
+) {
+  const rendered = await synthesizeVergeRender(out, indexData, hostId, new Map());
+  if (!rendered) throw new Error("Unable to synthesize configuration for mihomo-reload.");
+  const data = parseConfig(rendered.yaml).data;
+  for (const fname of ["clash-verge.yaml", "config.yaml"]) {
+    const raw = await readFile(path.join(out.paths.root, fname), "utf8").catch(() => "");
+    if (!raw) continue;
+    let runtimeCfg: Record<string, any>;
+    try { runtimeCfg = parseConfig(raw).data; } catch { continue; }
+    for (const k of CONTROL_PLANE_PRESERVE_KEYS) {
+      if (runtimeCfg[k] !== undefined) data[k] = runtimeCfg[k];
+    }
+    break;
+  }
+  const finalPayload = serializeConfig(data);
+  const c = await client(out, target, signal);
+  await c.put("/configs?force=true", { payload: finalPayload });
+  const verify = await c.get("/configs");
+  if (!verify || typeof verify.mode !== "string") throw new Error("Controller did not confirm live reload state.");
+  return { applied: true, adapter: "mihomo-reload", hostProfile: hostId, digest: hash(finalPayload), mode: verify.mode };
 }
 
 function diffPreview(before: string, after: string) {

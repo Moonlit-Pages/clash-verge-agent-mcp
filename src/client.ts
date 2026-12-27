@@ -5,27 +5,39 @@ import { parseController, assertLoopbackUrl, redactText } from "./redact.js";
 export interface ClientOptions { endpoint: string; secret?: string; allowRemote?: boolean; timeout?: number; socket?: string; signal?: AbortSignal; }
 export class ControllerError extends Error { constructor(readonly code: string, message: string) { super(redactText(message)); this.name = "ControllerError"; } }
 
+const WIN_PIPE_RE = /^\\\\\.\\pipe\\[A-Za-z0-9._-]+$/;
+
 /** mihomo's HTTP and IPC routes share the JSON protocol, not a Tauri IPC channel. */
 export class MihomoClient {
   readonly url: URL;
   readonly unixSocket?: string;
+  readonly namedPipe?: string;
   readonly options: ClientOptions;
   constructor(options: ClientOptions) {
     this.options = options;
-    let socket: string | undefined;
-    if (options.endpoint.startsWith("unix:") || /\.sock$/.test(options.endpoint) || options.socket) {
-      socket = options.endpoint.replace(/^unix:/, "") || options.socket!;
+    const raw = (options.endpoint || "").trim();
+    if (raw.startsWith("pipe:") || raw.startsWith("\\\\.\\pipe\\") || (options.socket && options.socket.startsWith("\\\\.\\pipe\\"))) {
+      const pipe = raw.startsWith("pipe:") ? raw.slice("pipe:".length) : (raw.startsWith("\\\\.\\pipe\\") ? raw : options.socket!);
+      if (!WIN_PIPE_RE.test(pipe) || pipe.includes("..") || pipe.includes("\0")) {
+        throw new ControllerError("INVALID_PIPE", "Windows named pipe must match \\\\.\\pipe\\<name> without traversal characters.");
+      }
+      this.url = new URL("http://localhost");
+      this.namedPipe = pipe;
+    } else if (raw.startsWith("unix:") || /\.sock$/.test(raw) || options.socket) {
+      const socket = raw.replace(/^unix:/, "") || options.socket!;
       if (!socket.startsWith("/") || socket.startsWith("//") || socket.includes("\0")) throw new ControllerError("INVALID_SOCKET", "Unix socket must be an absolute filesystem path.");
       this.url = new URL("http://localhost");
       this.unixSocket = socket;
-    } else this.url = parseController(options.endpoint, options.allowRemote === true);
+    } else {
+      this.url = parseController(raw, options.allowRemote === true);
+    }
     assertLoopbackUrl(this.url);
-    if (!["http:", "https:"].includes(this.url.protocol) || this.url.username || this.url.password || options.endpoint.includes("?") || options.endpoint.includes("#")) {
+    if (!["http:", "https:"].includes(this.url.protocol) || this.url.username || this.url.password || raw.includes("?") || raw.includes("#")) {
       throw new ControllerError("INVALID_CONTROLLER", "Invalid loopback controller URL.");
     }
   }
   async request(method: string, endpoint: string, payload?: unknown): Promise<any> {
-    if (!/^\/[a-zA-Z0-9._\/-]*(?:\?[a-zA-Z0-9._&=%+:-]*)?$/.test(endpoint) || endpoint.includes("..") || endpoint.startsWith("//")) throw new ControllerError("INVALID_ENDPOINT", "Refusing malformed controller endpoint.");
+    if (!/^\/[a-zA-Z0-9._\/%~-]*(?:\?[a-zA-Z0-9._&=%+:~-]*)?$/.test(endpoint) || endpoint.includes("..") || endpoint.startsWith("//")) throw new ControllerError("INVALID_ENDPOINT", "Refusing malformed controller endpoint.");
     if (this.unixSocket) {
       const stat = await lstat(this.unixSocket).catch(() => null);
       if (!stat?.isSocket() && !stat?.isSymbolicLink()) throw new ControllerError("IPC_UNAVAILABLE", "Configured Unix controller socket is absent.");
@@ -35,11 +47,12 @@ export class MihomoClient {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (body !== undefined) { headers["Content-Type"] = "application/json"; headers["Content-Length"] = String(Buffer.byteLength(body)); }
     if (this.options.secret) headers.Authorization = `Bearer ${this.options.secret}`;
+    const ipcPath = this.namedPipe || this.unixSocket;
     return new Promise((resolve, reject) => {
       const req = http.request({
         protocol: this.url.protocol, hostname: this.url.hostname.replace(/^\[|\]$/g, ""), port: this.url.port || undefined,
         path: endpoint, method, headers, signal: this.options.signal,
-        ...(this.unixSocket ? { socketPath: this.unixSocket } : {}),
+        ...(ipcPath ? { socketPath: ipcPath } : {}),
         ...(this.url.protocol === "https:" ? { rejectUnauthorized: true } : {}),
       }, (res) => {
         const chunks: Buffer[] = []; let bytes = 0;

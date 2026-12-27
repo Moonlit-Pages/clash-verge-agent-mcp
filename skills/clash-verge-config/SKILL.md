@@ -30,6 +30,9 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `inspect_connections` | **关闭单个连接时破坏性**；分页、只返回白名单字段，不批量关 |
 | `inspect_rules` | 只读；结合 `geosite.dat` 评估显式域名与 `GEOSITE` 规则并返回 `firstMatch`，仍需用实时连接核验 IP/进程分支 |
 | `inspect_geodata` | 只读；查询本机 `geosite.dat` 类目是否存在、展开条目或反查域名命中哪些 `GEOSITE` 类目（避免盲写不存在的类目） |
+| `query_dns` `test_delay` | 只读；验证内核 DNS 解析分流结果、测量单节点或策略组实时延迟与存活状态 |
+| `verify_route` | 只读；经本地 `mixed-port` 发起无状态探针并关联 `/connections`，一键验证真实命中规则与代理出口链 |
+| `read_logs` `list_backups` | 只读；读取脱敏日志尾部排查内核报错、审计待确认预览与已应用文件的磁盘漂移状态 |
 | `update_subscription` | **节点和出口会变、用户确认**；已配置本地 provider 刷新，不给订阅 URL |
 | `adapter_status` | 只读；Opt-in app adapter，无配置时不能声称自动 reload |
 

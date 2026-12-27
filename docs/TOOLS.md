@@ -19,6 +19,11 @@
 | `inspect_connections` | 可选 host,resolvedIp,ip,rule,limit,profile,controller；`close_id` 破坏性需 `confirm` | 只读：matched,连接白名单字段/链/rule，truncated；close：`closedId,liveApplied` | 不存在连接/非法 ID、未确认关闭。**没有 bulk close**；连接表会泄露本地进程等，勿公开报告 |
 | `inspect_rules` | `domain,include_geosite,limit,offset,profile,controller,unix_socket` 可选 | total/matched、`geositeEvaluated`、`firstMatch`（传 domain 时）、规则有序分页、hit 摘要；`passive:true` | 控制器错误和 domain 非法；结合本机 `geosite.dat` 评估显式域名规则、`GEOSITE`（含 `@attr`）与 `MATCH`，IP/ASN/PROCESS/RuleSet 仍取决于实时连接元数据 |
 | `inspect_geodata` | 可选 `query`（类目模糊搜索）、`category`（支持 `google@cn` 选择器）、`domain`（反查命中类目）、`limit,offset` | `available,totalCategories` 及匹配的 `categories[]` 或 `entries[]` | 无 `geosite.dat` 时返回 `available:false`；domain 非法时报错 |
+| `query_dns` | ★ `name`，可选 `type` (`A\|AAAA\|CNAME\|TXT\|HTTPS\|MX\|NS`) 及控制器覆盖参数 | `name,type,status,authenticatedData,answerCount,answers[]` | 回环/字面量 IP 拒绝；控制器不可达或 `/dns/query` 失败 |
+| `test_delay` | ★ `target`（节点名或组名），可选 `kind` (`auto\|proxy\|group`), `url`, `timeout` | `target,kind,url,timeout` 及 `delay`（单节点）或 `delays{}`（组） | 目标不存在、测速超时或非公开 http(s) URL |
+| `verify_route` | `url` 或 `domain`（可选 `path,method:HEAD\|GET,timeout`） | `statusCode,statusLine,mixedPort,rule,rulePayload,chains[],matchedConnections[]` | 无效 URL/回环目标、`mixed-port` 未开启或探针超时（无状态、不带 Cookie、不跟随重定向） |
+| `read_logs` | 可选 `file,lines(1..300),level(debug\|info\|warning\|error),keyword` | `available,file,availableFiles[],matchedLines,returnedLines,lines[]`（全量经 `redactText` 脱敏） | 路径穿越拒绝、指定日志文件不存在 |
+| `list_backups` | 可选 `limit(1..40),include_previews` | `activeBackupId,hasPendingInterruptedTx,backups[id,kind,state,activeForRollback,drifted]` | 自动清理超期未应用的 `previewOnly` 快照 |
 | `update_subscription` ★破坏性 | `type:"remote", provider, confirm`，可选 `action:"update"|"healthcheck"` | `updated, healthcheck, provider, restoredGroups, missingSelections` 与 selection 快照 | 未关联 profile、provider 不存在、缺确认、控制器失败；仅已存在的本地 provider。刷新可能换 endpoints，不对任意订阅 URL 发网络请求 |
 | `adapter_status` | 无 | `mode,configured,contract` | 无；当前默认 `none`，不是可应用状态的保证 |
 

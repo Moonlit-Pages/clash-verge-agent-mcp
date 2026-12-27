@@ -4,7 +4,7 @@
 
 1. 在可信路径 clone 或解压仓库，`corepack pnpm install --frozen-lockfile && corepack pnpm build`。`corepack pnpm test` 需要 Node；测试使用本地临时目录和 loopback fixture。若使用机器上 mihomo，设 `CLASH_VERGE_TEST_MIHOMO=/ABS/PATH/mihomo`，或用测试脚本显式指向已安装内核；无内核时部分用例会因缺少内核而失败，实际 core deep-test 应以现场内核为准。
 2. 将 `CLASH_VERGE_DIR` 设置到真实 Clash Verge 的 App 数据目录（见 README 按 OS 计算的路径）。`CLASH_VERGE_MIHOMO_BIN` 设置到**与 App 所用版本相同或兼容**的本机绝对路径。
-3. Controller：默认尝试 `127.0.0.1:9097`。真实值从 App 的 runtime 配置/本机状态确认；如 mixed-port 不是 7897, `get_status.mixedPort` 为现场值。Linux/macOS 传 `CLASH_VERGE_UNIX_SOCKET` 或每次参数 `unix_socket`。Windows named pipe 在当前 Node transport 下 **待补**：通过 WSL/Node 原生 named pipe 支持需先测试，不能填假路径当已支持。
+3. Controller：支持**零配置进程内只读自动发现**（优先读取 `CLASH_VERGE_DIR` 下 `clash-verge.yaml` / `config.yaml` 中的 Windows Named Pipe `\\.\pipe\*`、Unix Socket 或回环 HTTP 端点与 `secret`，密钥仅驻留进程内存发往本机内核，绝不回显）；也可通过 `CLASH_VERGE_CONTROLLER`、`CLASH_VERGE_NAMED_PIPE`、`CLASH_VERGE_UNIX_SOCKET`、`CLASH_VERGE_SECRET` 显式覆盖，兜底尝试 `127.0.0.1:9097`。
 4. **secret** 在受保护的进程 env/client secret 里，不入 `README`、`SKILL.md`、仓库、MCP 工具日志。服务不输出密钥；`raw_yaml` 的输入可以从同一客户端获得并直接交给 preview，但不应进入公共 transcript。
 5. 新建 client session 后先 `get_status`、`list_profiles`；确认能看到 profile 和 runtime mixed-port，再做任何确认。安装命令各异，具体 host's docs 优先。
 

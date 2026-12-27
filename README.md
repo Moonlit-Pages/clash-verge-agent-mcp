@@ -4,11 +4,12 @@
 
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
-> **适用版本：0.2.0（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验和 MCP stdio 协议；部署前请先阅读[安全边界](#安全边界)。
+> **适用版本：0.3.0（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面和 MCP stdio 协议；部署前请先阅读[安全边界](#安全边界)。
 
 ## 它能做什么
 
-- **读取**：查看 Clash Verge Rev 的 profile、当前选择、原始配置片段、关联增强项，以及实时规则、代理组、连接和控制器状态。
+- **读取与零配置接入**：查看 Clash Verge Rev 的 profile、当前选择、原始配置片段、关联增强项、备份漂移状态、脱敏日志尾部，以及实时规则、代理组、连接和控制器状态；支持**进程内只读自动发现本地 Pipe / Unix Socket / Loopback 控制器与密钥**（免手动开启 9097 TCP 端口）。
+- **只读诊断闭环**：内置 `query_dns`（内核 DNS 分流解析验证）、`test_delay`（单节点与策略组测速验活）、`verify_route`（经本地 `mixed-port` 无状态探针关联 `/connections` 实测真实命中规则与出口链）、`read_logs`（脱敏日志筛选）与 `list_backups`（备份漂移审计与过期预览自动 GC）。
 - **校验**：检查 YAML 语法与规则语义；配置同版本 `mihomo` 后，对每个候选配置执行真实 `-t` 校验。
 - **预览**：生成候选文件、备份和脱敏 diff，支持**跨 `groups` / `rules` / `merge` 多文件原子事务（Bundle）**、面向远程订阅配套层的结构化动作（`upsert_group`、`prepend_rules`、`remove_rules`、`configure_dns`）、单域名指定节点/直连、进程分流、局域网守护、受限字段 patch、完整 YAML 和基于备份的候选，内置 Clash Verge 渲染管线模拟与 UI DNS 覆写/Script 冲突预警。
 - **确认后应用**：只写入 App 清单登记的本地 profile 及其 `rules` / `proxies` / `groups` / `merge` 配套文件；支持单文件或多文件 Bundle 原子写入、冲突检测、备份日志和受保护一键回滚。
@@ -18,22 +19,22 @@
 
 ## 安全边界
 
-| 层面 | 0.2.0 的行为 |
+| 层面 | 0.3.0 的行为 |
 |---|---|
 | 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile 和限定配套项（`rules` / `proxies` / `groups` / `merge`）；不改订阅 URL、不直接写 App 生成的运行时 `config.yaml`。 |
 | 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
-| 文件安全 | 校验原文件哈希、加锁、原子替换、维护 journal；回滚要求当前文件仍匹配已应用版本，避免覆盖后来的手工编辑。 |
-| 生效与写盘分离 | 默认没有可信适配器，`apply_change` 写文件后返回 `applied:false`。随后由用户在 Clash Verge UI 重载，或自行配置可信适配器；写盘成功不等于网络已经改变。 |
-| 运行时变更 | `set_proxy` 改变整个共享 Selector，可能影响同组其他流量；`set_mode` 不接受 `global`；不批量关闭连接，不自动重启内核。 |
-| 数据暴露 | 工具输出对密码、token、订阅 URL 等字段脱敏；控制器只允许本机回环或 Unix socket。 |
+| 文件安全 | 校验原文件哈希、加锁（含僵尸锁 PID 自愈）、原子替换、维护 journal 并自动 GC 过期未应用预览；回滚要求当前文件仍匹配已应用版本，避免覆盖后来的手工编辑。 |
+| 生效与写盘分离 | 默认（`none`）`apply_change` 写文件后返回 `applied:false`，由用户在 UI 重载；用户也可显式启用内置 `CLASH_VERGE_ADAPTER_MODE=mihomo-reload`（保留控制面字段后通过本地控制器 `PUT /configs?force=true` 平滑热重载）或外部 `app-confirm` 适配器。 |
+| 运行时变更 | `set_proxy` 改变整个共享 Selector，可能影响同组其他流量；`set_mode` 不接受 `global`；不批量关闭连接，不强杀外部进程。 |
+| 数据暴露 | 工具输出与日志读取对密码、token、订阅 URL 等字段全量脱敏；控制器只允许本机回环、Unix socket 或 Windows Named Pipe（`\\.\pipe\*`），自动发现的密钥仅驻留进程内存。 |
 | 人工确认 | 破坏性工具要求显式 `confirm` 参数，但这只是调用协议的一部分，**不能替代用户的真实授权**。 |
 
 仍存在以下限制：
 
 - **TUN / 系统代理**：`set_network_switch` 只保存 App 配置位，不证明系统捕获已生效；TUN 还需要满足进程规则和显式范围条件，实际开启仍应由用户在 App 中确认。
-- **重新加载**：没有内置 Tauri / Clash Verge 原生重载实现。`CLASH_VERGE_ADAPTER_MODE=app-confirm` 依赖用户自行安装并核准的外部适配器；仓库中的 `tiny-switch.mjs` 只是测试夹具。
+- **重新加载**：内置可选的 `CLASH_VERGE_ADAPTER_MODE=mihomo-reload` 可通过本地控制器热推送合成配置使内核立即生效（免重启 App），但它不是 Tauri UI 进程本身的 IPC 通知；`app-confirm` 则依赖用户自行安装的外部适配器。
 - **订阅**：`update_subscription` 仅刷新控制器中已存在的本地 provider，不下载、创建或重写远程订阅。
-- **平台**：已验证的主要路径是 Node + `mihomo -t` + 本机 fixture；Windows named pipe 的 Node transport 尚未提供，macOS / Linux 的 App 路径与 service IPC 也需要按目标机器复核。
+- **平台**：已验证 Node + `mihomo -t` + Windows Named Pipe / Loopback fixture；macOS / Linux 的 Unix socket 与 App 路径仍建议按目标机器复核。
 - **效果验证**：控制面读写、规则匹配和真实出口是不同层次的证据。固定 DNS、IPv6、QUIC、WebRTC 与连接复用都可能影响最终结果，本服务不保证匿名、不保证绝对不中断，也不修改设备或浏览器指纹。
 
 ## 快速开始
@@ -75,7 +76,7 @@ corepack pnpm test
 
 未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
 
-**发布前验证结果（2026-12-28）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）上运行，12/12 通过。覆盖真实 `-t` 接受/拒绝、MCP `initialize` / `tools/list` / `tools/call`、两阶段确认、跨 `groups` + `rules` + `merge` 多文件原子事务（Bundle）预览/应用/一键回滚、配套层高层 action（含正则筛节点与订阅 DNS 解析器自动保护）、Clash Verge 渲染管线冲突预警（`DNS_OVERRIDE_SHADOWED` / `SCRIPT_LAYER_UNVERIFIED`）、`geosite.dat` 零依赖解析与 `GEOSITE` 首条规则命中推演、空注释模板解析、僵尸锁自动回收、失败适配器恢复、回滚冲突、单连接关闭、无 `GLOBAL`、provider 刷新与脱敏。它不是 Clash Verge GUI、真实 OS 路由或用户网络出口的端到端测试。
+**发布前验证结果（2026-12-28）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）上运行，13/13 通过。覆盖真实 `-t` 接受/拒绝、MCP `initialize` / `tools/list` / `tools/call`（全部 20 个工具）、Windows Named Pipe 传输与本地配置零配置自动发现、`query_dns` / `test_delay` / `verify_route` / `read_logs` 只读诊断工具、`list_backups` 文件漂移检测与过期预览自动 GC、`mihomo-reload` 平滑热重载与回滚热恢复、跨 `groups` + `rules` + `merge` 多文件原子事务（Bundle）、Clash Verge 渲染管线冲突预警、`geosite.dat` 解析与 `GEOSITE` 首条规则命中推演、僵尸锁自动回收及敏感字段全量脱敏。它不是 Clash Verge GUI、真实 OS 路由或用户网络出口的端到端测试。
 
 ## 接入 MCP 客户端
 
@@ -105,12 +106,13 @@ corepack pnpm test
 |---|---|
 | `CLASH_VERGE_DIR` | Clash Verge 的 App 数据目录；省略时按系统默认路径解析。 |
 | `CLASH_VERGE_MIHOMO_BIN` | 兼容的 `mihomo` 绝对路径。省略时校验会报告 `CORE_NOT_CONFIGURED`；写入前不应绕过真实内核深测。 |
-| `CLASH_VERGE_SECRET` | 本机控制器密钥。控制器未设置密钥时可省略；一旦设置，只通过受保护的环境变量注入。 |
-| `CLASH_VERGE_CONTROLLER` | 控制器地址，默认 `127.0.0.1:9097`；只接受回环 HTTP(S) 地址。端口应以 App 实际运行配置为准。 |
+| `CLASH_VERGE_SECRET` | 可选，本机控制器密钥。省略时从 `CLASH_VERGE_DIR` 的运行时配置进程内只读自动发现（永不回显）。 |
+| `CLASH_VERGE_CONTROLLER` | 可选，控制器回环地址；省略时自动发现本地 Pipe / Unix Socket / 回环端口，兜底 `127.0.0.1:9097`。 |
+| `CLASH_VERGE_NAMED_PIPE` | 可选，Windows Named Pipe 路径（如 `\\.\pipe\verge-mihomo`）。 |
 | `CLASH_VERGE_UNIX_SOCKET` | 可选，Unix socket 的绝对路径；用于支持该控制方式的系统。 |
-| `CLASH_VERGE_ADAPTER_MODE` / `CLASH_VERGE_ADAPTER_BIN` | 可选的可信应用适配器。当前适配器契约不是上游稳定 API，使用前必须自行核对目标 Clash Verge 版本；详见[安装说明](docs/INSTALL.md#已配置适配器可选未实装平台绑定)。 |
+| `CLASH_VERGE_ADAPTER_MODE` / `CLASH_VERGE_ADAPTER_BIN` | 可选重载模式：默认 `none`（仅写盘）；设为 `mihomo-reload` 启用内置控制器平滑热重载；设为 `app-confirm` 调用 `CLASH_VERGE_ADAPTER_BIN` 外部适配器。 |
 
-Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入，并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 15 个工具，且只读调用 `get_status` / `list_profiles` 能成功。
+Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入，并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 20 个工具，且只读调用 `get_status` / `list_profiles` 能成功。
 
 ## 推荐工作流
 
@@ -129,25 +131,30 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 
 ## 工具一览
 
-共 15 个工具。完整参数、返回字段、错误码与边界见[工具契约](docs/TOOLS.md)。
+共 20 个工具。完整参数、返回字段、错误码与边界见[工具契约](docs/TOOLS.md)。
 
 | 工具 | 作用 | 性质 |
 |---|---|---|
-| `get_status` | 控制器可用性、版本、模式、TUN / 端口、文件开关 | 只读 |
+| `get_status` | 控制器可用性、传输方式（http/unix/pipe）、版本、模式、TUN / 端口、文件开关 | 只读 |
 | `list_profiles` | 列出 profile、当前项和关联信息 | 只读 |
 | `read_config` | 读取原始片段、关联增强项或已渲染的运行时规则/组 | 只读、脱敏 |
 | `validate_config` | YAML、策略检查与真实内核深测 | 只读 |
 | `preview_change` | 生成单文件或多文件 Bundle 候选、全渲染管线校验与 diff | 写预审文件，不激活 |
-| `apply_change` | 用一次性票据原子应用已预览的 profile 或配套 Bundle | 破坏性、需确认 |
-| `rollback_change` | 原子恢复指定已应用的单文件或 Bundle 备份 | 破坏性、需确认 |
+| `apply_change` | 用一次性票据原子应用已预览的 profile 或配套 Bundle（可选平滑热重载） | 破坏性、需确认 |
+| `rollback_change` | 原子恢复指定已应用的单文件或 Bundle 备份（可选同步热恢复） | 破坏性、需确认 |
 | `set_proxy` | 切换一个已有显式 Selector | 影响共享选择器、需确认 |
 | `set_mode` | 临时切换 `rule` / `direct` | 影响运行时路由、需确认 |
 | `set_network_switch` | 备份并写入 `system_proxy` / `tun` 开关 | 仅写 App 开关、需确认 |
 | `inspect_connections` | 分页检查连接；可按单个 ID 关闭 | 关闭单条时为破坏性 |
 | `inspect_rules` | 分页读取运行时规则并结合 `geosite.dat` 推演 `firstMatch` | 只读 |
 | `inspect_geodata` | 查询本机 `geosite.dat` 类目、条目明细与域名反查 | 只读 |
+| `query_dns` | 通过本地控制器 `/dns/query` 验证内核 DNS 解析与防污染分流 | 只读 |
+| `test_delay` | 测量单个代理节点或整个代理组的实时延迟与存活状态 | 只读 |
+| `verify_route` | 经本地 `mixed-port` 发起无状态探针并关联 `/connections` 验证真实命中链路 | 只读 |
+| `read_logs` | 读取 `logs/` 最新日志尾部（支持级别/关键词过滤，全量脱敏） | 只读、脱敏 |
+| `list_backups` | 审计待确认预览、可回滚备份及磁盘文件漂移状态（自动清理过期预览） | 只读 |
 | `update_subscription` | 更新或健康检查已存在的本地 provider | 会改变节点可用性、需确认 |
-| `adapter_status` | 报告可选应用适配器的配置状态 | 只读 |
+| `adapter_status` | 报告重载适配器模式（`none` / `mihomo-reload` / `app-confirm`） | 只读 |
 
 说明：
 
