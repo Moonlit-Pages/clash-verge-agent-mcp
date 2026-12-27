@@ -4,7 +4,23 @@ import { serializeConfig, validateConfig, parseConfig, object, type Finding } fr
 import { ControllerError, MihomoClient } from "./client.js";
 import { redact, redactText } from "./redact.js";
 import { readFile } from "node:fs/promises";
-import { findMatchingGeoCategories, geoSiteMatchesDomain, loadGeoSite, parseGeoSiteSelector, type GeoSiteIndex } from "./geodata.js";
+import {
+  findMatchingGeoCategories,
+  findMatchingGeoIpCategories,
+  geoIpCategoryMatchesIp,
+  geoSiteMatchesDomain,
+  ipMatchesCidrString,
+  ipToBytes,
+  listGeoIpCidrs,
+  loadGeoIp,
+  loadGeoSite,
+  parseGeoSiteSelector,
+  resolveSafeSubpath,
+  ruleSetEntryMatchesDomain,
+  ruleSetEntryMatchesIp,
+  type GeoIpIndex,
+  type GeoSiteIndex,
+} from "./geodata.js";
 import { handleListBackups, handleQueryDns, handleReadLogs, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
 
 export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "list_backups" | "update_subscription" | "adapter_status";
@@ -104,16 +120,65 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     return await out.validateCandidate(v.raw_yaml, false, signal);
   }
   if (name === "inspect_geodata") {
-    const geo = await loadGeoSite(out.paths.root);
-    if (!geo) return { available: false, totalCategories: 0, note: "No local geosite.dat found in CLASH_VERGE_DIR or agent-mcp-core." };
     const limit = clamp(v.limit, 50, 200);
     const offset = Math.max(0, Math.trunc(v.offset || 0));
+    const kind = v.kind === "geoip" || (v.kind === undefined && typeof v.ip === "string" && v.ip.trim().length > 0) ? "geoip" : "geosite";
+    if (kind === "geoip") {
+      const geoip = await loadGeoIp(out.paths.root);
+      if (!geoip) return { available: false, kind: "geoip", totalCategories: 0, note: "No local geoip.dat found in CLASH_VERGE_DIR or agent-mcp-core." };
+      if (typeof v.ip === "string" && v.ip.trim()) {
+        const ipStr = v.ip.trim();
+        const matches = findMatchingGeoIpCategories(geoip, ipStr, 200);
+        return {
+          available: true,
+          kind: "geoip",
+          totalCategories: geoip.categories.size,
+          ip: ipStr,
+          matchedCount: matches.length,
+          truncated: offset + limit < matches.length,
+          categories: matches.slice(offset, offset + limit),
+        };
+      }
+      if (typeof v.category === "string" && v.category.trim()) {
+        const code = v.category.trim().toLowerCase();
+        const meta = geoip.categories.get(code);
+        if (!meta) return { available: true, kind: "geoip", totalCategories: geoip.categories.size, category: code, exists: false, count: 0, cidrs: [] };
+        const cidrs = listGeoIpCidrs(geoip, code, offset, limit);
+        return {
+          available: true,
+          kind: "geoip",
+          totalCategories: geoip.categories.size,
+          category: meta.code.toLowerCase(),
+          exists: true,
+          count: meta.count,
+          truncated: offset + limit < meta.count,
+          cidrs,
+        };
+      }
+      const q = typeof v.query === "string" ? v.query.trim().toLowerCase() : "";
+      const all = [...geoip.categories.values()]
+        .filter((c) => !q || c.code.toLowerCase().includes(q))
+        .sort((a, b) => a.code.localeCompare(b.code))
+        .map((c) => ({ category: c.code.toLowerCase(), count: c.count }));
+      return {
+        available: true,
+        kind: "geoip",
+        totalCategories: geoip.categories.size,
+        matchedCount: all.length,
+        truncated: offset + limit < all.length,
+        categories: all.slice(offset, offset + limit),
+      };
+    }
+
+    const geo = await loadGeoSite(out.paths.root);
+    if (!geo) return { available: false, kind: "geosite", totalCategories: 0, note: "No local geosite.dat found in CLASH_VERGE_DIR or agent-mcp-core." };
     if (typeof v.domain === "string" && v.domain.trim()) {
       const dom = ensureDomain(v.domain.trim());
       if (!dom) throw new Error("Invalid domain.");
       const matches = findMatchingGeoCategories(geo, dom, 200);
       return {
         available: true,
+        kind: "geosite",
         totalCategories: geo.categories.size,
         domain: dom,
         matchedCount: matches.length,
@@ -124,7 +189,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     if (typeof v.category === "string" && v.category.trim()) {
       const sel = parseGeoSiteSelector(v.category);
       const entry = geo.categories.get(sel.category);
-      if (!entry) return { available: true, totalCategories: geo.categories.size, category: sel.category, exists: false, count: 0, entries: [] };
+      if (!entry) return { available: true, kind: "geosite", totalCategories: geo.categories.size, category: sel.category, exists: false, count: 0, entries: [] };
       const filtered = sel.attr
         ? entry.entries.filter((e) => {
             const has = Boolean(e.attrs?.includes(sel.attr!));
@@ -133,6 +198,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
         : entry.entries;
       return {
         available: true,
+        kind: "geosite",
         totalCategories: geo.categories.size,
         category: entry.code.toLowerCase(),
         selector: v.category.trim(),
@@ -149,6 +215,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       .map((c) => ({ category: c.code.toLowerCase(), count: c.entries.length }));
     return {
       available: true,
+      kind: "geosite",
       totalCategories: geo.categories.size,
       matchedCount: all.length,
       truncated: offset + limit < all.length,
@@ -508,6 +575,9 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   }
   if (name === "inspect_connections") {
     const c = await client(out, v, signal); const limit = clamp(v.limit);
+    if (v.close_id !== undefined && v.drain_domains !== undefined) {
+      throw new Error("Choose either close_id or drain_domains, not both.");
+    }
     if (v.close_id !== undefined) {
       confirmation(v.confirm);
       if (typeof v.close_id !== "string" || !/^[a-zA-Z0-9_-]{4,160}$/.test(v.close_id)) throw new Error("Invalid connection ID.");
@@ -515,6 +585,43 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       if (!target) throw new Error("Connection is no longer active.");
       await c.delete(`/connections/${enc(v.close_id)}`);
       return { closedId: v.close_id, scope: "single_connection_only", liveApplied: true };
+    }
+    if (v.drain_domains !== undefined) {
+      confirmation(v.confirm);
+      if (!Array.isArray(v.drain_domains) || v.drain_domains.length < 1 || v.drain_domains.length > 5) {
+        throw new Error("SCOPED_DRAIN_LIMIT: drain_domains requires 1..5 explicit domain suffixes; bulk-all drain is prohibited.");
+      }
+      const suffixes = v.drain_domains.map((d: unknown) => {
+        const clean = typeof d === "string" ? ensureDomain(d.trim().replace(/^\+\./, "").replace(/^\./, "")) : null;
+        if (!clean || !clean.includes(".")) throw new Error(`Invalid drain domain '${String(d)}'; wildcards, TLD-only, or IP literals are rejected.`);
+        return clean;
+      });
+      const maxClose = Math.max(1, Math.min(50, Math.trunc(v.max_close ?? 25)));
+      const snapshot = await c.get("/connections");
+      const allConns: any[] = Array.isArray(snapshot.connections) ? snapshot.connections : [];
+      const matching = allConns.filter((x) => {
+        const h = String(x?.metadata?.host || x?.metadata?.sniffHost || "").toLowerCase().replace(/\.$/, "");
+        if (!h) return false;
+        return suffixes.some((suf) => h === suf || h.endsWith(`.${suf}`));
+      });
+      const toClose = matching.slice(0, maxClose);
+      const closedIds: string[] = [];
+      for (const conn of toClose) {
+        if (typeof conn?.id === "string" && /^[a-zA-Z0-9_-]{4,160}$/.test(conn.id)) {
+          await c.delete(`/connections/${enc(conn.id)}`).catch(() => null);
+          closedIds.push(conn.id);
+        }
+      }
+      return {
+        scope: "scoped_domain_drain",
+        domains: suffixes,
+        matchedCount: matching.length,
+        closedCount: closedIds.length,
+        capped: matching.length > maxClose,
+        closedIds,
+        liveApplied: true,
+        note: "Closed only connections matching the requested domain suffixes; unrelated connections were untouched.",
+      };
     }
     const snapshot = await c.get("/connections"); const host = v.host?.replace(/\.$/i, "").toLowerCase();
     if (v.host !== undefined && !ensureDomain(v.host)) throw new Error("Invalid host filter.");
@@ -528,21 +635,28 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     const result = await c.get("/rules"); const rules = result.rules ?? [];
     if (!Array.isArray(rules) || rules.some((r: any) => typeof r.type !== "string" || typeof r.proxy !== "string")) throw new Error("Unexpected rules response.");
     const query = typeof v.domain === "string" ? v.domain.toLowerCase().replace(/\.$/, "") : undefined; if (v.domain && !ensureDomain(v.domain)) throw new Error("Invalid domain.");
+    const ipQuery = typeof v.ip === "string" && v.ip.trim() ? v.ip.trim() : undefined;
+    if (ipQuery && !ipToBytes(ipQuery)) throw new Error("Invalid IP literal.");
     const offset = Math.max(0, Math.trunc(v.offset || 0));
-    const useGeo = v.include_geosite !== false;
-    const geo = query && useGeo ? await loadGeoSite(out.paths.root) : undefined;
-    const matched = query ? rules.filter((r: any) => runtimeRuleMatchesDomain(r, query, geo)) : rules;
+    const hasFilter = Boolean(query || ipQuery);
+    const geo = query && v.include_geosite !== false ? await loadGeoSite(out.paths.root) : undefined;
+    const geoip = ipQuery && v.include_geoip !== false ? await loadGeoIp(out.paths.root) : undefined;
+    const ruleSets = hasFilter && v.include_ruleset !== false ? await loadProfileRuleSets(out, v.profile) : undefined;
+    const matched = hasFilter ? rules.filter((r: any) => runtimeRuleMatchesTarget(r, query, ipQuery, geo, geoip, ruleSets?.sets)) : rules;
     const formatRule = (r: any) => ({ index: r.index, type: r.type, payload: r.payload, proxy: r.proxy, extra: r.extra ? { hitCount: r.extra.hitCount, disabled: r.extra.disabled, hitAt: r.extra.hitAt } : null });
-    const firstActive = query ? matched.find((r: any) => !r.extra?.disabled) : undefined;
+    const firstActive = hasFilter ? matched.find((r: any) => !r.extra?.disabled) : undefined;
     return {
       passive: true,
       matched: matched.length,
       total: rules.length,
       geositeEvaluated: Boolean(query && geo),
-      ...(query ? { firstMatch: firstActive ? formatRule(firstActive) : null } : {}),
+      geoipEvaluated: Boolean(ipQuery && geoip),
+      rulesetEvaluated: Boolean(hasFilter && ruleSets && ruleSets.loadedCount > 0),
+      ...(ruleSets && ruleSets.unverifiedBinary.length ? { binaryRuleSetsSkipped: ruleSets.unverifiedBinary } : {}),
+      ...(hasFilter ? { firstMatch: firstActive ? formatRule(firstActive) : null } : {}),
       truncated: matched.slice(offset, offset + limit).length < matched.length && offset + limit < matched.length,
       rules: clip(matched.slice(offset, offset + limit).map(formatRule), limit),
-      note: "Rule index/order comes from runtime where available. Domain evaluation covers explicit domain rules, GEOSITE (when local geosite.dat is available), and final MATCH; IP/ASN/PROCESS/RULE-SET rules still depend on live connection metadata.",
+      note: "Rule index/order comes from runtime where available. Evaluation covers explicit domain/CIDR rules, GEOSITE (geosite.dat), GEOIP (geoip.dat), cached YAML/text RULE-SET files, and final MATCH.",
     };
   }
   if (name === "query_dns") return await handleQueryDns(out, v, signal);
@@ -664,7 +778,9 @@ async function applyCompanionAction(
     const proxiesLayer = typeof proxiesCid === "string"
       ? (stagedOverrides.get(proxiesCid) ?? await out.relatedProfile(proxiesCid).then((r) => r.data).catch(() => undefined))
       : undefined;
-    const availableProxies: string[] = [
+    const providerCatalog = await loadCachedProviderCatalog(out.paths.root, hostData["proxy-providers"]);
+    const declaredProviders = new Set<string>(Object.keys(object(hostData["proxy-providers"])));
+    const inlineProxies: string[] = [
       ...(Array.isArray(hostData.proxies) ? hostData.proxies.map((p: any) => p?.name) : []),
       ...(Array.isArray(proxiesLayer?.prepend) ? proxiesLayer.prepend.map((p: any) => p?.name) : []),
       ...(Array.isArray(proxiesLayer?.append) ? proxiesLayer.append.map((p: any) => p?.name) : []),
@@ -674,25 +790,59 @@ async function applyCompanionAction(
       ...(Array.isArray(currentData.prepend) ? currentData.prepend.map((g: any) => g?.name) : []),
       ...(Array.isArray(currentData.append) ? currentData.append.map((g: any) => g?.name) : []),
     ].filter((n): n is string => typeof n === "string" && n.length > 0 && n !== name);
-    const validTargets = new Set<string>(["DIRECT", "REJECT", "PASS", ...availableProxies, ...availableGroups]);
+    const validInlineTargets = new Set<string>(["DIRECT", "REJECT", "PASS", ...inlineProxies, ...availableGroups]);
+
+    const useProviders: string[] = [];
+    if (Array.isArray(spec.use)) {
+      for (const prov of spec.use) {
+        if (!declaredProviders.has(prov)) throw new Error(`Proxy provider '${prov}' is not declared in host profile proxy-providers.`);
+        if (!useProviders.includes(prov)) useProviders.push(prov);
+      }
+    }
 
     const members: string[] = [];
     const seen = new Set<string>();
     const pushMember = (m: string) => { if (!seen.has(m)) { seen.add(m); members.push(m); } };
     if (Array.isArray(spec.proxies)) {
       for (const m of spec.proxies) {
-        if (!validTargets.has(m)) throw new Error(`Group member '${m}' does not exist in host profile or companion proxies/groups.`);
+        if (!validInlineTargets.has(m)) {
+          const inProvider = [...providerCatalog.entries()].find(([, list]) => list.includes(m));
+          if (inProvider) throw new Error(`Proxy '${m}' belongs to proxy-provider '${inProvider[0]}'; reference it via use:['${inProvider[0]}'] + filter rather than static proxies[].`);
+          throw new Error(`Group member '${m}' does not exist in host profile or companion proxies/groups.`);
+        }
         pushMember(m);
       }
     }
+    let autoFilterFromRegex: string | undefined;
     if (typeof spec.filter_regex === "string" && spec.filter_regex.length > 0) {
       let re: RegExp;
       try { re = new RegExp(spec.filter_regex); } catch { throw new Error("Invalid filter_regex in group_spec."); }
-      for (const pName of availableProxies) if (re.test(pName)) pushMember(pName);
+      for (const pName of inlineProxies) if (re.test(pName)) pushMember(pName);
+      for (const [provName, pList] of providerCatalog.entries()) {
+        if (pList.some((pName) => re.test(pName))) {
+          if (!useProviders.includes(provName)) useProviders.push(provName);
+          autoFilterFromRegex = spec.filter_regex;
+        }
+      }
     }
-    if (!members.length) throw new Error("upsert_group resolved zero members; check proxies or filter_regex.");
+    const includeAll = spec.include_all === true;
+    if (!members.length && !useProviders.length && !includeAll) {
+      throw new Error("upsert_group resolved zero members; check proxies, filter_regex, use, or include_all.");
+    }
 
-    const groupObj: Record<string, any> = { name, type: spec.type, proxies: members };
+    const groupObj: Record<string, any> = { name, type: spec.type };
+    if (members.length) groupObj.proxies = members;
+    if (useProviders.length) groupObj.use = useProviders;
+    if (includeAll) groupObj["include-all"] = true;
+    const effectiveFilter = typeof spec.filter === "string" && spec.filter.length > 0 ? spec.filter : autoFilterFromRegex;
+    if (effectiveFilter) {
+      try { new RegExp(effectiveFilter); } catch { throw new Error("Invalid filter regex in group_spec."); }
+      groupObj.filter = effectiveFilter;
+    }
+    if (typeof spec.exclude_filter === "string" && spec.exclude_filter.length > 0) {
+      try { new RegExp(spec.exclude_filter); } catch { throw new Error("Invalid exclude_filter regex in group_spec."); }
+      groupObj["exclude-filter"] = spec.exclude_filter;
+    }
     if (["url-test", "fallback", "load-balance"].includes(spec.type)) {
       groupObj.url = spec.url || "https://www.gstatic.com/generate_204";
       groupObj.interval = spec.interval ?? 300;
@@ -740,12 +890,18 @@ async function applyCompanionAction(
     }
 
     const geo = await loadGeoSite(out.paths.root);
+    const geoip = await loadGeoIp(out.paths.root);
     for (const r of inputRules) {
       const parts = r.split(/\s*,\s*/);
       if (parts.length < 3 || parts[0].toUpperCase() === "MATCH") throw new Error(`prepend_rules rejects malformed or MATCH rule: ${r}`);
       if (parts[0].toUpperCase() === "GEOSITE" && geo) {
         const sel = parseGeoSiteSelector(parts[1]);
         if (!geo.categories.has(sel.category)) throw new Error(`GEOSITE category '${sel.category}' does not exist in local geosite.dat.`);
+      }
+      if (parts[0].toUpperCase() === "GEOIP" && geoip) {
+        const code = parts[1].trim().toLowerCase();
+        const normalized = code === "lan" && !geoip.categories.has("lan") && geoip.categories.has("private") ? "private" : code;
+        if (!geoip.categories.has(normalized)) throw new Error(`GEOIP category '${code}' does not exist in local geoip.dat.`);
       }
     }
     const existingSet = new Set(curPrepend);
@@ -827,11 +983,134 @@ function jsonRuleMatches(r: any, q: string): boolean {
   if (t === "DOMAIN-WILDCARD" || t === "DOMAINWILDCARD") return new RegExp("^" + p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$").test(q);
   return false;
 }
-function runtimeRuleMatchesDomain(r: any, q: string, geo?: GeoSiteIndex): boolean {
-  if (jsonRuleMatches(r, q)) return true;
-  const t = String(r.type).toUpperCase().replace(/\s+/g, "");
-  if (t === "GEOSITE" && geo && typeof r.payload === "string") {
-    return geoSiteMatchesDomain(geo, r.payload, q);
+interface LoadedRuleSet { behavior: string; entries: string[]; format: string; }
+
+async function loadCachedProviderCatalog(rootDir: string, rawProviders: unknown): Promise<Map<string, string[]>> {
+  const providers = object(rawProviders);
+  const catalog = new Map<string, string[]>();
+  for (const [provName, spec] of Object.entries(providers)) {
+    const p = object(spec);
+    const candidates: string[] = [];
+    if (typeof p.path === "string" && p.path.trim()) {
+      const s1 = resolveSafeSubpath(rootDir, p.path.trim());
+      const s2 = resolveSafeSubpath(path.join(rootDir, "agent-mcp-core"), p.path.trim());
+      if (s1) candidates.push(s1);
+      if (s2) candidates.push(s2);
+    }
+    for (const ext of [".yaml", ".yml"]) {
+      const fb1 = resolveSafeSubpath(rootDir, path.join("proxies", `${provName}${ext}`));
+      const fb2 = resolveSafeSubpath(rootDir, path.join("proxy_providers", `${provName}${ext}`));
+      if (fb1) candidates.push(fb1);
+      if (fb2) candidates.push(fb2);
+    }
+    for (const file of candidates) {
+      const text = await readFile(file, "utf8").catch(() => "");
+      if (!text) continue;
+      try {
+        const parsed = parseConfig(text).data;
+        if (Array.isArray(parsed.proxies)) {
+          const names: string[] = [];
+          const seen = new Set<string>();
+          for (const item of parsed.proxies) {
+            if (typeof item?.name === "string" && item.name.trim() && !seen.has(item.name)) {
+              seen.add(item.name);
+              names.push(item.name);
+            }
+          }
+          catalog.set(provName, names);
+          break;
+        }
+      } catch { /* ignore unreadable cache */ }
+    }
+  }
+  return catalog;
+}
+
+async function loadProfileRuleSets(out: Vault, requestedProfile?: string): Promise<{ sets: Map<string, LoadedRuleSet>; loadedCount: number; unverifiedBinary: string[] }> {
+  const sets = new Map<string, LoadedRuleSet>();
+  const unverifiedBinary: string[] = [];
+  let hostData: Record<string, any> = {};
+  try {
+    const idx = await out.profileIndex();
+    const sel = pid(requestedProfile) || idx.current;
+    if (sel) {
+      const rendered = await synthesizeVergeRender(out, idx, sel, new Map());
+      hostData = rendered ? parseConfig(rendered.yaml).data : (await out.readProject(sel)).data;
+    }
+  } catch { /* best-effort */ }
+  const providers = object(hostData["rule-providers"]);
+  for (const [name, rawSpec] of Object.entries(providers)) {
+    const spec = object(rawSpec);
+    const behavior = typeof spec.behavior === "string" ? spec.behavior.toLowerCase() : "classical";
+    const format = typeof spec.format === "string" ? spec.format.toLowerCase() : (typeof spec.path === "string" && spec.path.toLowerCase().endsWith(".mrs") ? "mrs" : "yaml");
+    if (format === "mrs") {
+      unverifiedBinary.push(name);
+      continue;
+    }
+    const candidates: string[] = [];
+    if (typeof spec.path === "string" && spec.path.trim()) {
+      const s1 = resolveSafeSubpath(out.paths.root, spec.path.trim());
+      const s2 = resolveSafeSubpath(path.join(out.paths.root, "agent-mcp-core"), spec.path.trim());
+      if (s1) candidates.push(s1);
+      if (s2) candidates.push(s2);
+    }
+    for (const ext of [".yaml", ".yml", ".txt", ".list"]) {
+      const fb = resolveSafeSubpath(out.paths.root, path.join("ruleset", `${name}${ext}`));
+      if (fb) candidates.push(fb);
+    }
+    for (const file of candidates) {
+      const raw = await readFile(file, "utf8").catch(() => "");
+      if (!raw) continue;
+      if (format === "text" || file.endsWith(".txt") || file.endsWith(".list")) {
+        const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 0 && !l.startsWith("#") && !l.startsWith("//"));
+        sets.set(name.toLowerCase(), { behavior, entries: lines, format: "text" });
+        break;
+      }
+      try {
+        const parsed = parseConfig(raw).data;
+        if (Array.isArray(parsed.payload)) {
+          sets.set(name.toLowerCase(), { behavior, entries: parsed.payload.filter((x: unknown): x is string => typeof x === "string"), format: "yaml" });
+          break;
+        }
+      } catch {
+        const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 0 && !l.startsWith("#"));
+        if (lines.length) {
+          sets.set(name.toLowerCase(), { behavior, entries: lines, format: "text" });
+          break;
+        }
+      }
+    }
+  }
+  return { sets, loadedCount: sets.size, unverifiedBinary };
+}
+
+function runtimeRuleMatchesTarget(
+  r: any,
+  domain: string | undefined,
+  ipStr: string | undefined,
+  geo?: GeoSiteIndex,
+  geoip?: GeoIpIndex,
+  ruleSets?: Map<string, LoadedRuleSet>,
+): boolean {
+  const t = String(r.type).toUpperCase().replace(/[\s-]+/g, "");
+  const payload = String(r.payload ?? "").trim();
+  if (domain && jsonRuleMatches(r, domain)) return true;
+  if (domain && t === "GEOSITE" && geo && payload) {
+    if (geoSiteMatchesDomain(geo, payload, domain)) return true;
+  }
+  if (ipStr && (t === "IPCIDR" || t === "IPCIDR6")) {
+    if (ipMatchesCidrString(ipStr, payload)) return true;
+  }
+  if (ipStr && t === "GEOIP" && geoip && payload) {
+    const targetBytes = ipToBytes(ipStr);
+    if (targetBytes && geoIpCategoryMatchesIp(geoip, payload, targetBytes)) return true;
+  }
+  if (t === "RULESET" && ruleSets && payload) {
+    const rs = ruleSets.get(payload.toLowerCase());
+    if (rs) {
+      if (domain && rs.entries.some((e) => ruleSetEntryMatchesDomain(rs.behavior, e, domain))) return true;
+      if (ipStr && rs.entries.some((e) => ruleSetEntryMatchesIp(rs.behavior, e, ipStr))) return true;
+    }
   }
   if (t === "MATCH") return true;
   return false;

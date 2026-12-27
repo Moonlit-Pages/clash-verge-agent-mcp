@@ -566,3 +566,128 @@ test("v0.3.0: Windows named pipe / local auto-discovery, diagnostics (query_dns,
     await rm(f.root,{recursive:true,force:true});
   }
 });
+function makeGeoIpFixture(cats){
+  const entries=[];
+  for(const [code,cidrs] of Object.entries(cats)){
+    const cidrBufs=cidrs.map(([ipBytes,prefix])=>pbBytes(2,Buffer.concat([pbBytes(1,Buffer.from(ipBytes)),pbUint(2,prefix)])));
+    entries.push(pbBytes(1,Buffer.concat([pbBytes(1,Buffer.from(code,"utf8")),...cidrBufs])));
+  }
+  return Buffer.concat(entries);
+}
+test("v0.4.0: geoip.dat lookup, local YAML/text rule-providers evaluation, proxy-providers cache + use groups, and scoped domain connection drain",async()=>{
+  const m=await mock(),f=await fixture("127.0.0.1:"+m.port); process.env.CLASH_VERGE_SECRET="mock-local-secret";
+  try {
+    // Seed synthetic geoip.dat (CN: 223.5.5.0/24, US: 104.18.0.0/16 + 2606:4700::/32, PRIVATE: 192.168.0.0/16)
+    const v6Cf=Buffer.from([0x26,0x06,0x47,0x00,0,0,0,0,0,0,0,0,0,0,0,0]);
+    const geoIpBuf=makeGeoIpFixture({
+      CN:[[[223,5,5,0],24]],
+      US:[[[104,18,0,0],16],[v6Cf,32]],
+      PRIVATE:[[[192,168,0,0],16]],
+    });
+    await writeFile(path.join(f.root,"geoip.dat"),geoIpBuf);
+
+    // 1. inspect_geodata kind='geoip' (category listing, CIDR pagination, IPv4 & IPv6 reverse lookup)
+    const giCats=await tool(f.v,"inspect_geodata",{kind:"geoip"});
+    assert.equal(giCats.available,true,JSON.stringify(giCats));
+    assert.equal(giCats.totalCategories,3);
+
+    const giDetail=await tool(f.v,"inspect_geodata",{kind:"geoip",category:"us"});
+    assert.equal(giDetail.exists,true);
+    assert.equal(giDetail.count,2);
+    assert.ok(giDetail.cidrs.includes("104.18.0.0/16"));
+
+    const giV4=await tool(f.v,"inspect_geodata",{ip:"223.5.5.5"});
+    assert.equal(giV4.kind,"geoip");
+    assert.equal(giV4.categories[0].category,"cn");
+    assert.equal(giV4.categories[0].matchedCidr,"223.5.5.0/24");
+
+    const giV6=await tool(f.v,"inspect_geodata",{ip:"2606:4700::1111"});
+    assert.equal(giV6.categories[0].category,"us");
+
+    // 2. Cached proxy-providers + rule-providers in host profile + agent-mcp-core provider copy for mihomo -t
+    await mkdir(path.join(f.root,"proxies"),{recursive:true});
+    await mkdir(path.join(f.root,"ruleset"),{recursive:true});
+    await mkdir(path.join(f.root,"agent-mcp-core","proxies"),{recursive:true});
+    await mkdir(path.join(f.root,"agent-mcp-core","ruleset"),{recursive:true});
+    const providerNodesYaml=`proxies:\n  - { name: US-Prov-01, type: socks5, server: localhost, port: 12080 }\n  - { name: US-Prov-02, type: socks5, server: localhost, port: 12081 }\n  - { name: JP-Prov-01, type: socks5, server: localhost, port: 12082 }\n`;
+    const aiRuleSetYaml=`payload:\n  - '+.ai-ruleset.example.test'\n  - 'exact.ruleset.example.test'\n`;
+    const ipRuleSetTxt=`# classical text ruleset\nIP-CIDR,198.51.100.0/24\nDOMAIN-SUFFIX,classical.example.test\n`;
+    for(const baseDir of [f.root,path.join(f.root,"agent-mcp-core")]){
+      await writeFile(path.join(baseDir,"proxies","us-pool.yaml"),providerNodesYaml);
+      await writeFile(path.join(baseDir,"ruleset","ai-domains.yaml"),aiRuleSetYaml);
+      await writeFile(path.join(baseDir,"ruleset","custom-classical.txt"),ipRuleSetTxt);
+    }
+
+    const groupsCompanion="prepend: []\nappend: []\ndelete: []\n";
+    await writeFile(path.join(f.root,"profiles","M-groups.yaml"),groupsCompanion);
+    const mainWithProviders=config(
+      `proxy-providers:\n  us-pool:\n    type: file\n    path: ./proxies/us-pool.yaml\nrule-providers:\n  ai-domains:\n    type: file\n    behavior: domain\n    format: yaml\n    path: ./ruleset/ai-domains.yaml\n  custom-classical:\n    type: file\n    behavior: classical\n    format: text\n    path: ./ruleset/custom-classical.txt\n`
+    );
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),mainWithProviders);
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: ProviderSub\n    file: L-main.yaml\n    option:\n      rules: M-rules\n      groups: M-groups\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-groups\n    type: groups\n    file: M-groups.yaml\n`);
+
+    // Reject unknown GEOIP category in prepend_rules
+    const badGeoIp=await tool(f.v,"preview_change",{action:"prepend_rules",rules:["GEOIP,zz_unknown,DIRECT"]});
+    assert.equal(badGeoIp.error,true);
+    assert.match(badGeoIp.message,/GEOIP category 'zz_unknown' does not exist/);
+
+    // upsert_group filters cached proxy-provider nodes via filter_regex AND supports native provider `use: ["us-pool"]`
+    const provPrev=await tool(f.v,"preview_change",{
+      changes:[
+        {action:"upsert_group",group_spec:{name:"US-CachedPick",type:"fallback",filter_regex:"^US-Prov-"}},
+        {action:"upsert_group",group_spec:{name:"US-ProviderUse",type:"url-test",use:["us-pool"],filter:"US-Prov"}},
+      ],
+    });
+    assert.equal(provPrev.valid,true,JSON.stringify(provPrev));
+    const provApp=await tool(f.v,"apply_change",{preview_id:provPrev.preview_id,confirm_preview:provPrev.confirm_preview});
+    assert.equal(provApp.ok,true,JSON.stringify(provApp));
+    const savedGrp=parseConfig(await readFile(path.join(f.root,"profiles","M-groups.yaml"),"utf8")).data;
+    assert.deepEqual(savedGrp.prepend[0].use,["us-pool"]);
+    assert.equal(savedGrp.prepend[0].filter,"^US-Prov-");
+    assert.deepEqual(savedGrp.prepend[1].use,["us-pool"]);
+
+    // 3. inspect_rules penetrates RULE-SET (domain & classical) and GEOIP
+    const rsServer=http.createServer((_req,res)=>{
+      res.writeHead(200,{"content-type":"application/json"});
+      res.end(JSON.stringify({rules:[
+        {index:0,type:"RuleSet",payload:"ai-domains",proxy:"US-CachedPick",extra:{hitCount:2,disabled:false,hitAt:"2026-12-28T00:00:00Z"}},
+        {index:1,type:"RuleSet",payload:"custom-classical",proxy:"US-ProviderUse",extra:{hitCount:1,disabled:false,hitAt:"2026-12-28T00:00:00Z"}},
+        {index:2,type:"GeoIP",payload:"cn",proxy:"DIRECT",extra:{hitCount:10,disabled:false,hitAt:"2026-12-28T00:00:00Z"}},
+        {index:3,type:"Match",payload:"",proxy:"Proxy",extra:{hitCount:5,disabled:false,hitAt:"2026-12-28T00:00:00Z"}},
+      ]}));
+    });
+    await new Promise(r=>rsServer.listen(0,"127.0.0.1",r));
+    try {
+      const rsPort=rsServer.address().port;
+      const hitDomainRs=await tool(f.v,"inspect_rules",{controller:`127.0.0.1:${rsPort}`,domain:"app.ai-ruleset.example.test"});
+      assert.equal(hitDomainRs.rulesetEvaluated,true,JSON.stringify(hitDomainRs));
+      assert.equal(hitDomainRs.firstMatch.type,"RuleSet");
+      assert.equal(hitDomainRs.firstMatch.payload,"ai-domains");
+
+      const hitClassicalIp=await tool(f.v,"inspect_rules",{controller:`127.0.0.1:${rsPort}`,ip:"198.51.100.88"});
+      assert.equal(hitClassicalIp.firstMatch.type,"RuleSet");
+      assert.equal(hitClassicalIp.firstMatch.payload,"custom-classical");
+
+      const hitGeoIp=await tool(f.v,"inspect_rules",{controller:`127.0.0.1:${rsPort}`,ip:"223.5.5.5"});
+      assert.equal(hitGeoIp.geoipEvaluated,true,JSON.stringify(hitGeoIp));
+      assert.equal(hitGeoIp.firstMatch.type,"GeoIP");
+      assert.equal(hitGeoIp.firstMatch.proxy,"DIRECT");
+    } finally { await new Promise(r=>rsServer.close(r)); }
+
+    // 4. Scoped connection drain by domain suffixes (drains target service pool while preserving unrelated traffic)
+    m.state.connections=[
+      {id:"conn-oai-1",metadata:{host:"chatgpt.example.test"},chains:["Node-A"],rule:"Domain"},
+      {id:"conn-oai-2",metadata:{host:"api.chatgpt.example.test"},chains:["Node-A"],rule:"DomainSuffix"},
+      {id:"conn-keep-1",metadata:{host:"bank.unrelated.test"},chains:["DIRECT"],rule:"Match"},
+    ];
+    // Confirmation required & wildcard/TLD-only rejected
+    assert.equal((await tool(f.v,"inspect_connections",{drain_domains:["chatgpt.example.test"]})).error,true);
+    assert.equal((await tool(f.v,"inspect_connections",{drain_domains:["com"],confirm:"no tld"})).error,true);
+
+    const drained=await tool(f.v,"inspect_connections",{drain_domains:["chatgpt.example.test"],confirm:"drain stale chatgpt pool"});
+    assert.equal(drained.scope,"scoped_domain_drain",JSON.stringify(drained));
+    assert.equal(drained.closedCount,2);
+    assert.equal(m.state.connections.length,1);
+    assert.equal(m.state.connections[0].id,"conn-keep-1");
+  } finally {delete process.env.CLASH_VERGE_SECRET;await m.close();await rm(f.root,{recursive:true,force:true});}
+});

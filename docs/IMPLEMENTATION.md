@@ -2,7 +2,7 @@
 
 ## 运行层
 
-`src/index.ts` 给 MCP SDK 注册 20 个工具、区分 readOnly/destructive annotations；`intent.ts` 是强类型分派器、Clash Verge 渲染管线模拟器、单文件/多文件 Bundle 事务编排、内置 `mihomo-reload` 平滑热重载和事件报告；`diagnostics.ts` 实现零配置本地控制器/Named Pipe/Unix Socket 自动发现以及 `query_dns` / `test_delay` / `verify_route` / `read_logs` / `list_backups` 只读诊断工具；`geodata.ts` 提供零外部依赖的 `geosite.dat` protobuf 解析与规则匹配；`client.ts` 是本地 loopback / Unix socket / Windows Named Pipe（`\\.\pipe\*`）mihomo 客户端；`safety.ts` 实现 profile location、持锁变更（含僵尸锁 PID 自愈与过期预览 TTL GC）、内核测试、单文件及 Bundle 备份/原子替换/逆序回滚；`redact.ts` 实现输入/输出/错误/日志脱敏；`schema.ts` 实现 YAML 编辑、允许的策略模型；`adapters/tiny-switch.mjs` 是可选外部 adapter 契约 **fixture**。
+`src/index.ts` 给 MCP SDK 注册 20 个工具、区分 readOnly/destructive annotations；`intent.ts` 是强类型分派器、Clash Verge 渲染管线模拟器、单文件/多文件 Bundle 事务编排、`proxy-providers` / `rule-providers` 缓存感知、受控域名连接池排空、内置 `mihomo-reload` 平滑热重载和事件报告；`diagnostics.ts` 实现零配置本地控制器/Named Pipe/Unix Socket 自动发现以及 `query_dns` / `test_delay` / `verify_route` / `read_logs` / `list_backups` 只读诊断工具；`geodata.ts` 提供零外部依赖的 `geosite.dat` 与 `geoip.dat` 双 protobuf 解析、IPv4/IPv6 CIDR 匹配及本地 `RULE-SET` 规则匹配；`client.ts` 是本地 loopback / Unix socket / Windows Named Pipe（`\\.\pipe\*`）mihomo 客户端；`safety.ts` 实现 profile location、持锁变更（含僵尸锁 PID 自愈与过期预览 TTL GC）、内核测试、单文件及 Bundle 备份/原子替换/逆序回滚；`redact.ts` 实现输入/输出/错误/日志脱敏；`schema.ts` 实现 YAML 编辑、支持 `use`/`include-all` 的策略组静态模型；`adapters/tiny-switch.mjs` 是可选外部 adapter 契约 **fixture**。
 
 文件布局：`profiles.yaml` 的 manifest 由 App 管理；只操作它在 `profiles/` 中登记的当前本地 profile 或相应预定义配套 `rules|proxies|groups` 文件。正文的 `original` 视图与完整运行时 `full` API 数据不是同一种对象。`get_status` 的 mixed port/mode/TUN 从 `/configs` 来；verge 开关从文件读，不把 UI 开关当已生效的 OS 设置。`config.yaml` 是 App 生成物；不直接写它。代理密码/用户名在返回 JSON 也会遮蔽（用户表示需要明文节点时，通过本地编辑器自行核对，不应经对话传 secret）。
 

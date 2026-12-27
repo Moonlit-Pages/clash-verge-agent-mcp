@@ -96,38 +96,48 @@ export function validateConfig(data: Record<string, any>): Finding[] {
 
   let policy: string[] = [];
   for (const [name] of eligible) policy.push(name);
+  const declaredProviders = new Set<string>();
+  if (data["proxy-providers"] !== undefined) {
+    if (typeof data["proxy-providers"] === "object" && data["proxy-providers"] && !Array.isArray(data["proxy-providers"])) {
+      for (const [n, p] of Object.entries(data["proxy-providers"])) {
+        if (!n || !p) fail("INVALID_PROVIDER", "Invalid provider entry.", "proxy-providers");
+        else { declaredProviders.add(n); add(n, ["GROUP"], (p as any).weight); policy.push(n); }
+        if ((p as any)?.path || (p as any)?.url) warning("PROVIDER_NEEDS_CORE", "Provider-backed candidates need pre-fetched provider files and core validation; static model does not prove membership.", `proxy-providers.${n}`);
+      }
+    } else fail("INVALID_PROVIDER", "proxy-providers must be a mapping.", "proxy-providers");
+  }
   const groupMap = new Map<string, any>();
   const groups = data["proxy-groups"] ?? [];
   if (!Array.isArray(groups)) fail("INVALID_GROUPS", "proxy-groups must be a list.", "proxy-groups");
   if (Array.isArray(groups)) for (const [i, group] of groups.entries()) {
-    if (!group || typeof group !== "object" || Array.isArray(group) || typeof group.name !== "string" || !group.name.trim() || typeof group.type !== "string" || !Array.isArray(group.proxies)) {
-      fail("INVALID_GROUP", "Each proxy-group needs name, type, and proxies list.", `proxy-groups[${i}]`); continue;
+    const hasProxies = Array.isArray(group?.proxies);
+    const hasUse = Array.isArray(group?.use);
+    const includeAll = group?.["include-all"] === true || group?.["include-all-proxies"] === true || group?.["include-all-providers"] === true;
+    if (!group || typeof group !== "object" || Array.isArray(group) || typeof group.name !== "string" || !group.name.trim() || typeof group.type !== "string" || (!hasProxies && !hasUse && !includeAll)) {
+      fail("INVALID_GROUP", "Each proxy-group needs name, type, and proxies or use/include-all.", `proxy-groups[${i}]`); continue;
     }
     if (groupMap.has(group.name) || (Array.isArray(proxies) && proxies.some((p: any) => p.name === group.name)) || ["DIRECT", "REJECT", "PASS"].includes(group.name)) {
       fail("DUPLICATE_NAME", "Names must be unique between proxies and proxy-groups.", `proxy-groups[${i}]`); continue;
     }
     if (!groupTypes.has(group.type.toLowerCase())) { fail("INVALID_GROUP_TYPE", "Only select, url-test, fallback, load-balance and relay groups are accepted.", `proxy-groups[${i}].type`); continue; }
-    if (!group.proxies.length || !group.proxies.every((x: unknown) => typeof x === "string")) { fail("INVALID_GROUP_MEMBERS", "Group members must be a nonempty string list.", `proxy-groups[${i}].proxies`); continue; }
+    if (hasProxies && !group.proxies.every((x: unknown) => typeof x === "string")) { fail("INVALID_GROUP_MEMBERS", "Group proxies must be strings.", `proxy-groups[${i}].proxies`); continue; }
+    if (hasUse && !group.use.every((x: unknown) => typeof x === "string")) { fail("INVALID_GROUP_MEMBERS", "Group use providers must be strings.", `proxy-groups[${i}].use`); continue; }
+    const totalSources = (hasProxies ? group.proxies.length : 0) + (hasUse ? group.use.length : 0) + (includeAll ? 1 : 0);
+    if (totalSources === 0) { fail("INVALID_GROUP_MEMBERS", "Group members must be nonempty via proxies, use, or include-all.", `proxy-groups[${i}]`); continue; }
     groupMap.set(group.name, group);
     add(group.name, ["GROUP"], group.weight);
     if (typeof group["dialer-proxy"] === "string") add(group.name, ["GROUP"], group.weight);
     policy.push(group.name);
   }
   for (const [name, group] of groupMap) {
-    for (const [i, member] of group.proxies.entries()) {
+    for (const [i, member] of (Array.isArray(group.proxies) ? group.proxies : []).entries()) {
       if (!eligible.has(member)) fail("UNKNOWN_MEMBER", "Group member is not a declared proxy or group.", `proxy-groups[${name}].proxies[${i}]`);
     }
+    for (const [i, provName] of (Array.isArray(group.use) ? group.use : []).entries()) {
+      if (!declaredProviders.has(provName)) fail("UNKNOWN_PROVIDER", "Group 'use' references an undeclared proxy-provider.", `proxy-groups[${name}].use[${i}]`);
+    }
     if (group["dialer-proxy"] !== undefined && (typeof group["dialer-proxy"] !== "string" || !eligible.has(group["dialer-proxy"]) || group["dialer-proxy"] === name)) fail("INVALID_DIALER", "dialer-proxy must reference another declared proxy/group.", `proxy-groups[${name}].dialer-proxy`);
-    if (group.type.toLowerCase() === "relay" && group.proxies.length < 2) warning("SHORT_RELAY", "A relay requires at least a first hop and a last hop.");
-  }
-  if (data["proxy-providers"] !== undefined) {
-    if (typeof data["proxy-providers"] === "object" && data["proxy-providers"] && !Array.isArray(data["proxy-providers"])) {
-      for (const [n, p] of Object.entries(data["proxy-providers"])) {
-        if (!n || !p) fail("INVALID_PROVIDER", "Invalid provider entry.", "proxy-providers");
-        else { add(n, ["GROUP"], (p as any).weight); policy.push(n); }
-        if ((p as any)?.path || (p as any)?.url) warning("PROVIDER_NEEDS_CORE", "Provider-backed candidates need pre-fetched provider files and core validation; static model does not prove membership.", `proxy-providers.${n}`);
-      }
-    } else fail("INVALID_PROVIDER", "proxy-providers must be a mapping.", "proxy-providers");
+    if (group.type.toLowerCase() === "relay" && (Array.isArray(group.proxies) ? group.proxies.length : 0) < 2 && !Array.isArray(group.use)) warning("SHORT_RELAY", "A relay requires at least a first hop and a last hop.");
   }
   if (proxies.length + groupMap.size > 5000) fail("CONFIG_TOO_LARGE", "More than 5000 outbound/group entries is outside this editor's supported size.");
 

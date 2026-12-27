@@ -4,7 +4,7 @@
 
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
-> **适用版本：0.3.0（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面和 MCP stdio 协议；部署前请先阅读[安全边界](#安全边界)。
+> **适用版本：0.4.0（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面和 MCP stdio 协议；部署前请先阅读[安全边界](#安全边界)。
 
 ## 它能做什么
 
@@ -13,19 +13,19 @@
 - **校验**：检查 YAML 语法与规则语义；配置同版本 `mihomo` 后，对每个候选配置执行真实 `-t` 校验。
 - **预览**：生成候选文件、备份和脱敏 diff，支持**跨 `groups` / `rules` / `merge` 多文件原子事务（Bundle）**、面向远程订阅配套层的结构化动作（`upsert_group`、`prepend_rules`、`remove_rules`、`configure_dns`）、单域名指定节点/直连、进程分流、局域网守护、受限字段 patch、完整 YAML 和基于备份的候选，内置 Clash Verge 渲染管线模拟与 UI DNS 覆写/Script 冲突预警。
 - **确认后应用**：只写入 App 清单登记的本地 profile 及其 `rules` / `proxies` / `groups` / `merge` 配套文件；支持单文件或多文件 Bundle 原子写入、冲突检测、备份日志和受保护一键回滚。
-- **运行时控制**：切换已有显式 Selector、临时切换 `rule` / `direct` 模式、检查连接和规则、关闭单条连接、刷新已存在的本地 provider。
+- **运行时控制**：切换已有显式 Selector、临时切换 `rule` / `direct` 模式、检查连接和规则（穿透 `GEOSITE` / `GEOIP` / 本地 `RULE-SET`）、关闭单条连接或按明确域名后缀受控排空旧连接池（`drain_domains`）、刷新已存在的本地 provider。
 - **开关意图**：备份并写入 `verge.yaml` 中的系统代理 / TUN 开关；**不会**代替 App 或操作系统实际创建 TUN、安装系统代理或提权。
 - **附带 Skill**：[`clash-verge-config`](skills/clash-verge-config/SKILL.md) 约束 Agent 的调用顺序、确认流程与“不影响日常上网”的检查方法。
 
 ## 安全边界
 
-| 层面 | 0.3.0 的行为 |
+| 层面 | 0.4.0 的行为 |
 |---|---|
 | 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile 和限定配套项（`rules` / `proxies` / `groups` / `merge`）；不改订阅 URL、不直接写 App 生成的运行时 `config.yaml`。 |
 | 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
 | 文件安全 | 校验原文件哈希、加锁（含僵尸锁 PID 自愈）、原子替换、维护 journal 并自动 GC 过期未应用预览；回滚要求当前文件仍匹配已应用版本，避免覆盖后来的手工编辑。 |
 | 生效与写盘分离 | 默认（`none`）`apply_change` 写文件后返回 `applied:false`，由用户在 UI 重载；用户也可显式启用内置 `CLASH_VERGE_ADAPTER_MODE=mihomo-reload`（保留控制面字段后通过本地控制器 `PUT /configs?force=true` 平滑热重载）或外部 `app-confirm` 适配器。 |
-| 运行时变更 | `set_proxy` 改变整个共享 Selector，可能影响同组其他流量；`set_mode` 不接受 `global`；不批量关闭连接，不强杀外部进程。 |
+| 运行时变更 | `set_proxy` 改变整个共享 Selector，可能影响同组其他流量；`set_mode` 不接受 `global`；禁止无条件批量断流（仅允许按单个 `close_id` 或最多 5 个明确域名后缀 `drain_domains` 且上限 ≤50 条受控排空），不强杀外部进程。 |
 | 数据暴露 | 工具输出与日志读取对密码、token、订阅 URL 等字段全量脱敏；控制器只允许本机回环、Unix socket 或 Windows Named Pipe（`\\.\pipe\*`），自动发现的密钥仅驻留进程内存。 |
 | 人工确认 | 破坏性工具要求显式 `confirm` 参数，但这只是调用协议的一部分，**不能替代用户的真实授权**。 |
 
@@ -76,7 +76,7 @@ corepack pnpm test
 
 未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
 
-**发布前验证结果（2026-12-28）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）上运行，13/13 通过。覆盖真实 `-t` 接受/拒绝、MCP `initialize` / `tools/list` / `tools/call`（全部 20 个工具）、Windows Named Pipe 传输与本地配置零配置自动发现、`query_dns` / `test_delay` / `verify_route` / `read_logs` 只读诊断工具、`list_backups` 文件漂移检测与过期预览自动 GC、`mihomo-reload` 平滑热重载与回滚热恢复、跨 `groups` + `rules` + `merge` 多文件原子事务（Bundle）、Clash Verge 渲染管线冲突预警、`geosite.dat` 解析与 `GEOSITE` 首条规则命中推演、僵尸锁自动回收及敏感字段全量脱敏。它不是 Clash Verge GUI、真实 OS 路由或用户网络出口的端到端测试。
+**发布前验证结果（2026-12-28）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）上运行，14/14 通过。覆盖真实 `-t` 接受/拒绝、MCP `initialize` / `tools/list` / `tools/call`（全部 20 个工具）、`geosite.dat` + `geoip.dat` 双地理库解析与 IPv4/IPv6 反查、本地 YAML/text `rule-providers`（`RULE-SET`）穿透推演、`proxy-providers` 节点缓存识别与 `use` + `filter` 建组、按明确域名后缀受控排空旧连接池（`drain_domains`）、Windows Named Pipe 传输与零配置自动发现、`query_dns` / `test_delay` / `verify_route` / `read_logs` / `list_backups` 诊断审计、`mihomo-reload` 平滑热重载、跨层原子 Bundle 事务、僵尸锁回收及全量脱敏。它不是 Clash Verge GUI、真实 OS 路由或用户网络出口的端到端测试。
 
 ## 接入 MCP 客户端
 
@@ -145,9 +145,9 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 | `set_proxy` | 切换一个已有显式 Selector | 影响共享选择器、需确认 |
 | `set_mode` | 临时切换 `rule` / `direct` | 影响运行时路由、需确认 |
 | `set_network_switch` | 备份并写入 `system_proxy` / `tun` 开关 | 仅写 App 开关、需确认 |
-| `inspect_connections` | 分页检查连接；可按单个 ID 关闭 | 关闭单条时为破坏性 |
-| `inspect_rules` | 分页读取运行时规则并结合 `geosite.dat` 推演 `firstMatch` | 只读 |
-| `inspect_geodata` | 查询本机 `geosite.dat` 类目、条目明细与域名反查 | 只读 |
+| `inspect_connections` | 分页检查连接；可按单个 `close_id` 或明确域名后缀 `drain_domains` 受控排空 | 关闭/排空时为破坏性 |
+| `inspect_rules` | 分页读取运行时规则并穿透 `GEOSITE` / `GEOIP` / 本地 `RULE-SET` 推演 `firstMatch` | 只读 |
+| `inspect_geodata` | 查询本机 `geosite.dat` 与 `geoip.dat` 类目、CIDR/域名明细与域名/IP 反查 | 只读 |
 | `query_dns` | 通过本地控制器 `/dns/query` 验证内核 DNS 解析与防污染分流 | 只读 |
 | `test_delay` | 测量单个代理节点或整个代理组的实时延迟与存活状态 | 只读 |
 | `verify_route` | 经本地 `mixed-port` 发起无状态探针并关联 `/connections` 验证真实命中链路 | 只读 |

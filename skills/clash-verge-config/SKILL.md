@@ -27,9 +27,9 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `set_proxy` | **可能影响共享选择器的其他流量**；只切明确 Selector，检查旧连接 |
 | `set_mode` | **临时影响全部规则**；仅 rule/direct，global 被拒绝 |
 | `set_network_switch` | **系统级捕获、用户确认**；只保存 verge 开关，不能代用户点 UI接管理权限 |
-| `inspect_connections` | **关闭单个连接时破坏性**；分页、只返回白名单字段，不批量关 |
-| `inspect_rules` | 只读；结合 `geosite.dat` 评估显式域名与 `GEOSITE` 规则并返回 `firstMatch`，仍需用实时连接核验 IP/进程分支 |
-| `inspect_geodata` | 只读；查询本机 `geosite.dat` 类目是否存在、展开条目或反查域名命中哪些 `GEOSITE` 类目（避免盲写不存在的类目） |
+| `inspect_connections` | **关闭单条或按明确域名后缀受控排空时破坏性**；支持 `close_id` 或最多 5 个明确域名后缀 `drain_domains`（上限 ≤50 条），严禁全量断流 |
+| `inspect_rules` | 只读；同时穿透显式域名/CIDR、`GEOSITE`（`geosite.dat`）、`GEOIP`（`geoip.dat`）与本地缓存 YAML/text `RULE-SET` 返回 `firstMatch` |
+| `inspect_geodata` | 只读；查询本机 `geosite.dat` 与 `geoip.dat` 类目、展开条目/CIDR 或按域名/IP 反查命中类目 |
 | `query_dns` `test_delay` | 只读；验证内核 DNS 解析分流结果、测量单节点或策略组实时延迟与存活状态 |
 | `verify_route` | 只读；经本地 `mixed-port` 发起无状态探针并关联 `/connections`，一键验证真实命中规则与代理出口链 |
 | `read_logs` `list_backups` | 只读；读取脱敏日志尾部排查内核报错、审计待确认预览与已应用文件的磁盘漂移状态 |
