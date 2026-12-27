@@ -23,9 +23,11 @@ import {
 } from "./geodata.js";
 import { handleListBackups, handleQueryDns, handleReadLogs, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
 import { computeRuntimeDiff, expandPolicyRecipe } from "./recipes.js";
+import { extractMmdbSummary, loadMmdb, loadMrsFile, lookupMmdbIp, mrsDomainSetMatches, mrsIpCidrSetMatches, type MmdbDatabase, type MrsRuleSet } from "./mmdb_mrs.js";
+import { handleAuditCompanions } from "./audit.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "list_backups" | "diff_runtime" | "update_subscription" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "list_backups", "diff_runtime", "update_subscription", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "list_backups" | "diff_runtime" | "audit_companions" | "update_subscription" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "list_backups", "diff_runtime", "audit_companions", "update_subscription", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -123,23 +125,56 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   if (name === "inspect_geodata") {
     const limit = clamp(v.limit, 50, 200);
     const offset = Math.max(0, Math.trunc(v.offset || 0));
-    const kind = v.kind === "geoip" || (v.kind === undefined && typeof v.ip === "string" && v.ip.trim().length > 0) ? "geoip" : "geosite";
-    if (kind === "geoip") {
-      const geoip = await loadGeoIp(out.paths.root);
-      if (!geoip) return { available: false, kind: "geoip", totalCategories: 0, note: "No local geoip.dat found in CLASH_VERGE_DIR or agent-mcp-core." };
+    if (v.kind === "mmdb") {
+      const [countryDb, asnDb] = await Promise.all([loadMmdb(out.paths.root, "country"), loadMmdb(out.paths.root, "asn")]);
+      if (!countryDb && !asnDb) return { available: false, kind: "mmdb", note: "No Country.mmdb or ASN.mmdb found in CLASH_VERGE_DIR or agent-mcp-core." };
       if (typeof v.ip === "string" && v.ip.trim()) {
         const ipStr = v.ip.trim();
-        const matches = findMatchingGeoIpCategories(geoip, ipStr, 200);
+        const cRec = countryDb ? lookupMmdbIp(countryDb, ipStr) : null;
+        const aRec = asnDb ? lookupMmdbIp(asnDb, ipStr) : null;
+        return {
+          available: true,
+          kind: "mmdb",
+          ip: ipStr,
+          databases: { country: Boolean(countryDb), asn: Boolean(asnDb) },
+          ...extractMmdbSummary(cRec, aRec),
+        };
+      }
+      return {
+        available: true,
+        kind: "mmdb",
+        databases: {
+          country: countryDb ? { databaseType: countryDb.databaseType, ipVersion: countryDb.ipVersion, nodeCount: countryDb.nodeCount } : null,
+          asn: asnDb ? { databaseType: asnDb.databaseType, ipVersion: asnDb.ipVersion, nodeCount: asnDb.nodeCount } : null,
+        },
+      };
+    }
+    const kind = v.kind === "geoip" || (v.kind === undefined && typeof v.ip === "string" && v.ip.trim().length > 0) ? "geoip" : "geosite";
+    if (kind === "geoip") {
+      const [geoip, countryDb, asnDb] = await Promise.all([
+        loadGeoIp(out.paths.root),
+        typeof v.ip === "string" && v.ip.trim() ? loadMmdb(out.paths.root, "country") : Promise.resolve(undefined),
+        typeof v.ip === "string" && v.ip.trim() ? loadMmdb(out.paths.root, "asn") : Promise.resolve(undefined),
+      ]);
+      if (!geoip && !countryDb && !asnDb) return { available: false, kind: "geoip", totalCategories: 0, note: "No local geoip.dat or Country/ASN.mmdb found in CLASH_VERGE_DIR or agent-mcp-core." };
+      if (typeof v.ip === "string" && v.ip.trim()) {
+        const ipStr = v.ip.trim();
+        const matches = geoip ? findMatchingGeoIpCategories(geoip, ipStr, 200) : [];
+        const mmdbSummary = (countryDb || asnDb)
+          ? extractMmdbSummary(countryDb ? lookupMmdbIp(countryDb, ipStr) : null, asnDb ? lookupMmdbIp(asnDb, ipStr) : null)
+          : undefined;
         return {
           available: true,
           kind: "geoip",
-          totalCategories: geoip.categories.size,
+          totalCategories: geoip?.categories.size ?? 0,
           ip: ipStr,
           matchedCount: matches.length,
           truncated: offset + limit < matches.length,
           categories: matches.slice(offset, offset + limit),
+          ...(mmdbSummary ? { mmdb: mmdbSummary } : {}),
         };
       }
+      if (!geoip) return { available: false, kind: "geoip", totalCategories: 0, note: "No local geoip.dat found for category enumeration; pass ip or kind:'mmdb' to query MMDB." };
       if (typeof v.category === "string" && v.category.trim()) {
         const code = v.category.trim().toLowerCase();
         const meta = geoip.categories.get(code);
@@ -656,8 +691,10 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     const hasFilter = Boolean(query || ipQuery);
     const geo = query && v.include_geosite !== false ? await loadGeoSite(out.paths.root) : undefined;
     const geoip = ipQuery && v.include_geoip !== false ? await loadGeoIp(out.paths.root) : undefined;
+    const countryMmdb = ipQuery && v.include_geoip !== false ? await loadMmdb(out.paths.root, "country") : undefined;
+    const asnMmdb = ipQuery && v.include_geoip !== false ? await loadMmdb(out.paths.root, "asn") : undefined;
     const ruleSets = hasFilter && v.include_ruleset !== false ? await loadProfileRuleSets(out, v.profile) : undefined;
-    const matched = hasFilter ? rules.filter((r: any) => runtimeRuleMatchesTarget(r, query, ipQuery, geo, geoip, ruleSets?.sets)) : rules;
+    const matched = hasFilter ? rules.filter((r: any) => runtimeRuleMatchesTarget(r, query, ipQuery, geo, geoip, countryMmdb, asnMmdb, ruleSets?.sets)) : rules;
     const formatRule = (r: any) => ({ index: r.index, type: r.type, payload: r.payload, proxy: r.proxy, extra: r.extra ? { hitCount: r.extra.hitCount, disabled: r.extra.disabled, hitAt: r.extra.hitAt } : null });
     const firstActive = hasFilter ? matched.find((r: any) => !r.extra?.disabled) : undefined;
     return {
@@ -665,13 +702,14 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       matched: matched.length,
       total: rules.length,
       geositeEvaluated: Boolean(query && geo),
-      geoipEvaluated: Boolean(ipQuery && geoip),
+      geoipEvaluated: Boolean(ipQuery && (geoip || countryMmdb)),
+      asnEvaluated: Boolean(ipQuery && asnMmdb),
       rulesetEvaluated: Boolean(hasFilter && ruleSets && ruleSets.loadedCount > 0),
       ...(ruleSets && ruleSets.unverifiedBinary.length ? { binaryRuleSetsSkipped: ruleSets.unverifiedBinary } : {}),
       ...(hasFilter ? { firstMatch: firstActive ? formatRule(firstActive) : null } : {}),
       truncated: matched.slice(offset, offset + limit).length < matched.length && offset + limit < matched.length,
       rules: clip(matched.slice(offset, offset + limit).map(formatRule), limit),
-      note: "Rule index/order comes from runtime where available. Evaluation covers explicit domain/CIDR rules, GEOSITE (geosite.dat), GEOIP (geoip.dat), cached YAML/text RULE-SET files, and final MATCH.",
+      note: "Rule index/order comes from runtime where available. Evaluation covers explicit domain/CIDR rules, GEOSITE (geosite.dat), GEOIP (geoip.dat & Country.mmdb), IP-ASN (ASN.mmdb), cached YAML/text/.mrs RULE-SET files, and final MATCH.",
     };
   }
   if (name === "query_dns") return await handleQueryDns(out, v, signal);
@@ -702,6 +740,9 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       ...report,
       renderWarnings: rendered?.findings ?? [],
     };
+  }
+  if (name === "audit_companions") {
+    return await handleAuditCompanions(out, pid(v.profile), loadCachedProviderCatalog);
   }
   if (name === "update_subscription") {
     confirmation(v.confirm);
@@ -1022,7 +1063,7 @@ function jsonRuleMatches(r: any, q: string): boolean {
   if (t === "DOMAIN-WILDCARD" || t === "DOMAINWILDCARD") return new RegExp("^" + p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$").test(q);
   return false;
 }
-interface LoadedRuleSet { behavior: string; entries: string[]; format: string; }
+interface LoadedRuleSet { behavior: string; entries: string[]; format: string; mrs?: MrsRuleSet; }
 
 async function loadCachedProviderCatalog(rootDir: string, rawProviders: unknown): Promise<Map<string, string[]>> {
   const providers = object(rawProviders);
@@ -1082,16 +1123,27 @@ async function loadProfileRuleSets(out: Vault, requestedProfile?: string): Promi
     const spec = object(rawSpec);
     const behavior = typeof spec.behavior === "string" ? spec.behavior.toLowerCase() : "classical";
     const format = typeof spec.format === "string" ? spec.format.toLowerCase() : (typeof spec.path === "string" && spec.path.toLowerCase().endsWith(".mrs") ? "mrs" : "yaml");
-    if (format === "mrs") {
-      unverifiedBinary.push(name);
-      continue;
-    }
     const candidates: string[] = [];
     if (typeof spec.path === "string" && spec.path.trim()) {
       const s1 = resolveSafeSubpath(out.paths.root, spec.path.trim());
       const s2 = resolveSafeSubpath(path.join(out.paths.root, "agent-mcp-core"), spec.path.trim());
       if (s1) candidates.push(s1);
       if (s2) candidates.push(s2);
+    }
+    if (format === "mrs") {
+      const fbMrs = resolveSafeSubpath(out.paths.root, path.join("ruleset", `${name}.mrs`));
+      if (fbMrs) candidates.push(fbMrs);
+      let loadedMrs: MrsRuleSet | undefined;
+      for (const file of candidates) {
+        loadedMrs = await loadMrsFile(file);
+        if (loadedMrs) break;
+      }
+      if (loadedMrs) {
+        sets.set(name.toLowerCase(), { behavior: loadedMrs.behavior, entries: [], format: "mrs", mrs: loadedMrs });
+      } else {
+        unverifiedBinary.push(name);
+      }
+      continue;
     }
     for (const ext of [".yaml", ".yml", ".txt", ".list"]) {
       const fb = resolveSafeSubpath(out.paths.root, path.join("ruleset", `${name}${ext}`));
@@ -1129,6 +1181,8 @@ function runtimeRuleMatchesTarget(
   ipStr: string | undefined,
   geo?: GeoSiteIndex,
   geoip?: GeoIpIndex,
+  countryMmdb?: MmdbDatabase,
+  asnMmdb?: MmdbDatabase,
   ruleSets?: Map<string, LoadedRuleSet>,
 ): boolean {
   const t = String(r.type).toUpperCase().replace(/[\s-]+/g, "");
@@ -1140,15 +1194,32 @@ function runtimeRuleMatchesTarget(
   if (ipStr && (t === "IPCIDR" || t === "IPCIDR6")) {
     if (ipMatchesCidrString(ipStr, payload)) return true;
   }
-  if (ipStr && t === "GEOIP" && geoip && payload) {
-    const targetBytes = ipToBytes(ipStr);
-    if (targetBytes && geoIpCategoryMatchesIp(geoip, payload, targetBytes)) return true;
+  if (ipStr && t === "GEOIP" && payload) {
+    if (geoip) {
+      const targetBytes = ipToBytes(ipStr);
+      if (targetBytes && geoIpCategoryMatchesIp(geoip, payload, targetBytes)) return true;
+    }
+    if (countryMmdb) {
+      const rec = lookupMmdbIp(countryMmdb, ipStr);
+      const iso = extractMmdbSummary(rec, null).countryCode;
+      if (iso && iso.toLowerCase() === payload.toLowerCase()) return true;
+    }
+  }
+  if (ipStr && t === "IPASN" && asnMmdb && payload) {
+    const rec = lookupMmdbIp(asnMmdb, ipStr);
+    const asn = extractMmdbSummary(null, rec).asn;
+    if (asn !== null && String(asn) === payload.replace(/^AS/i, "")) return true;
   }
   if (t === "RULESET" && ruleSets && payload) {
     const rs = ruleSets.get(payload.toLowerCase());
     if (rs) {
-      if (domain && rs.entries.some((e) => ruleSetEntryMatchesDomain(rs.behavior, e, domain))) return true;
-      if (ipStr && rs.entries.some((e) => ruleSetEntryMatchesIp(rs.behavior, e, ipStr))) return true;
+      if (rs.mrs) {
+        if (domain && rs.mrs.behavior === "domain" && mrsDomainSetMatches(rs.mrs, domain)) return true;
+        if (ipStr && rs.mrs.behavior === "ipcidr" && mrsIpCidrSetMatches(rs.mrs, ipStr)) return true;
+      } else {
+        if (domain && rs.entries.some((e) => ruleSetEntryMatchesDomain(rs.behavior, e, domain))) return true;
+        if (ipStr && rs.entries.some((e) => ruleSetEntryMatchesIp(rs.behavior, e, ipStr))) return true;
+      }
     }
   }
   if (t === "MATCH") return true;

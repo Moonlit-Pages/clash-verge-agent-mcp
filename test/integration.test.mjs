@@ -782,3 +782,144 @@ test("v0.5.0: declarative policy recipes (service_egress & tun_safe_guard) and d
     assert.ok(tunRules.prepend.includes("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"));
   } finally {delete process.env.CLASH_VERGE_SECRET;await m.close();await rm(f.root,{recursive:true,force:true});}
 });
+function mmdbStr(s){
+  const b=Buffer.from(s,"utf8");
+  if(b.length<29) return Buffer.concat([Buffer.from([(2<<5)|b.length]),b]);
+  return Buffer.concat([Buffer.from([(2<<5)|29,b.length-29]),b]);
+}
+function mmdbUint32(n){
+  const b=Buffer.alloc(4); b.writeUInt32BE(n,0);
+  return Buffer.concat([Buffer.from([(6<<5)|4]),b]);
+}
+function mmdbUint16(n){
+  const b=Buffer.alloc(2); b.writeUInt16BE(n,0);
+  return Buffer.concat([Buffer.from([(5<<5)|2]),b]);
+}
+function mmdbMap(entries){
+  const parts=[Buffer.from([(7<<5)|entries.length])];
+  for(const [k,v] of entries) parts.push(mmdbStr(k),v);
+  return Buffer.concat(parts);
+}
+function makeIpv4MmdbFixture(databaseType,prefixByte,recordBuf){
+  // IPv4-only MMDB (ip_version=4, record_size=24): 8 nodes matching first octet == prefixByte
+  const nodeCount=9;
+  const tree=Buffer.alloc(nodeCount*6);
+  const setRec=(node,bit,val)=>{
+    const off=node*6+(bit*3);
+    tree[off]=(val>>16)&0xff; tree[off+1]=(val>>8)&0xff; tree[off+2]=val&0xff;
+  };
+  for(let i=0;i<8;i++){
+    const bit=(prefixByte>>(7-i))&1;
+    const next=i===7?(nodeCount+16):(i+1);
+    setRec(i,bit,next);
+    setRec(i,1-bit,nodeCount); // empty sentinel
+  }
+  setRec(8,0,nodeCount); setRec(8,1,nodeCount);
+  const sep=Buffer.alloc(16,0);
+  const marker=Buffer.from([0xab,0xcd,0xef,...Buffer.from("MaxMind.com","ascii")]);
+  const meta=mmdbMap([
+    ["node_count",mmdbUint32(nodeCount)],
+    ["record_size",mmdbUint16(24)],
+    ["ip_version",mmdbUint16(4)],
+    ["database_type",mmdbStr(databaseType)],
+  ]);
+  return Buffer.concat([tree,sep,recordBuf,marker,meta]);
+}
+test("v0.6.0: audit_companions self-healing after subscription node rename, MMDB (Country + ASN) lookup & IP-ASN rules, and real .mrs v1 binary ruleset evaluation",async()=>{
+  const m=await mock(),f=await fixture("127.0.0.1:"+m.port); process.env.CLASH_VERGE_SECRET="mock-local-secret";
+  try {
+    // 1. Seed synthetic Country.mmdb (104.x.x.x -> US) and ASN.mmdb (104.x.x.x -> AS13335 Cloudflare)
+    const countryRec=mmdbMap([["country",mmdbMap([["iso_code",mmdbStr("US")],["names",mmdbMap([["en",mmdbStr("United States")]])]])]]);
+    const asnRec=mmdbMap([["autonomous_system_number",mmdbUint32(13335)],["autonomous_system_organization",mmdbStr("CLOUDFLARENET")]]);
+    await writeFile(path.join(f.root,"Country.mmdb"),makeIpv4MmdbFixture("GeoLite2-Country",104,countryRec));
+    await writeFile(path.join(f.root,"ASN.mmdb"),makeIpv4MmdbFixture("GeoLite2-ASN",104,asnRec));
+
+    const mmdbLookup=await tool(f.v,"inspect_geodata",{kind:"mmdb",ip:"104.18.32.47"});
+    assert.equal(mmdbLookup.available,true,JSON.stringify(mmdbLookup));
+    assert.equal(mmdbLookup.countryCode,"US");
+    assert.equal(mmdbLookup.asn,13335);
+    assert.equal(mmdbLookup.asnOrg,"CLOUDFLARENET");
+
+    // 2. Compile real .mrs v1 domain & ipcidr binary rule-sets using verge-mihomo convert-ruleset (when coreAvailable)
+    await mkdir(path.join(f.root,"ruleset"),{recursive:true});
+    if(coreAvailable){
+      const domSrc=path.join(f.root,"ruleset","mrs-dom-src.txt");
+      const domMrs=path.join(f.root,"ruleset","mrs-domains.mrs");
+      const ipSrc=path.join(f.root,"ruleset","mrs-ip-src.txt");
+      const ipMrs=path.join(f.root,"ruleset","mrs-ips.mrs");
+      await writeFile(domSrc,"+.mrs-ai.example.test\nexact-mrs.example.test\n*.wild-mrs.example.test\n");
+      await writeFile(ipSrc,"203.0.113.0/24\n2001:db8:abcd::/48\n");
+      await new Promise((res,rej)=>{
+        const p=spawn(core,["convert-ruleset","domain","text",domSrc,domMrs]);
+        p.on("exit",code=>code===0?res():rej(new Error("convert domain mrs exit "+code)));
+      });
+      await new Promise((res,rej)=>{
+        const p=spawn(core,["convert-ruleset","ipcidr","text",ipSrc,ipMrs]);
+        p.on("exit",code=>code===0?res():rej(new Error("convert ipcidr mrs exit "+code)));
+      });
+
+      const mainWithMrs=config(
+        `rule-providers:\n  mrs-domains:\n    type: file\n    behavior: domain\n    format: mrs\n    path: ./ruleset/mrs-domains.mrs\n  mrs-ips:\n    type: file\n    behavior: ipcidr\n    format: mrs\n    path: ./ruleset/mrs-ips.mrs\n`
+      );
+      await writeFile(path.join(f.root,"profiles","L-main.yaml"),mainWithMrs);
+
+      const mrsServer=http.createServer((_req,res)=>{
+        res.writeHead(200,{"content-type":"application/json"});
+        res.end(JSON.stringify({rules:[
+          {index:0,type:"RuleSet",payload:"mrs-domains",proxy:"Proxy",extra:{hitCount:1,disabled:false,hitAt:"2026-12-28T00:00:00Z"}},
+          {index:1,type:"RuleSet",payload:"mrs-ips",proxy:"Auto",extra:{hitCount:1,disabled:false,hitAt:"2026-12-28T00:00:00Z"}},
+          {index:2,type:"IP-ASN",payload:"13335",proxy:"Proxy",extra:{hitCount:4,disabled:false,hitAt:"2026-12-28T00:00:00Z"}},
+          {index:3,type:"Match",payload:"",proxy:"DIRECT",extra:{hitCount:9,disabled:false,hitAt:"2026-12-28T00:00:00Z"}},
+        ]}));
+      });
+      await new Promise(r=>mrsServer.listen(0,"127.0.0.1",r));
+      try {
+        const mp=mrsServer.address().port;
+        const rDom=await tool(f.v,"inspect_rules",{controller:`127.0.0.1:${mp}`,domain:"api.mrs-ai.example.test"});
+        assert.equal(rDom.rulesetEvaluated,true,JSON.stringify(rDom));
+        assert.equal(rDom.binaryRuleSetsSkipped,undefined,"no binary rulesets should be skipped");
+        assert.equal(rDom.firstMatch.payload,"mrs-domains");
+
+        const rWild=await tool(f.v,"inspect_rules",{controller:`127.0.0.1:${mp}`,domain:"sub.wild-mrs.example.test"});
+        assert.equal(rWild.firstMatch.payload,"mrs-domains");
+
+        const rIp=await tool(f.v,"inspect_rules",{controller:`127.0.0.1:${mp}`,ip:"203.0.113.77"});
+        assert.equal(rIp.firstMatch.payload,"mrs-ips");
+
+        const rAsn=await tool(f.v,"inspect_rules",{controller:`127.0.0.1:${mp}`,ip:"104.18.1.1"});
+        assert.equal(rAsn.asnEvaluated,true,JSON.stringify(rAsn));
+        assert.equal(rAsn.firstMatch.type,"IP-ASN");
+        assert.equal(rAsn.firstMatch.payload,"13335");
+      } finally { await new Promise(r=>mrsServer.close(r)); }
+    }
+
+    // 3. audit_companions: simulate remote subscription node rename ("US-OpenAI-01" -> "US-OpenAI-v2-01") + shadowed dead rule + dropped provider DNS
+    const subRenamed=`mode: rule\nmixed-port: 18997\nallow-lan: false\nipv6: false\ndns:\n  enable: true\n  nameserver:\n    - 223.5.5.5\n  nameserver-policy:\n    entry.provider.test: https://dns.provider.test/dns-query\nproxies:\n  - { name: US-OpenAI-v2-01, type: socks5, server: localhost, port: 11080 }\n  - { name: US-OpenAI-v2-02, type: socks5, server: localhost, port: 11081 }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [US-OpenAI-v2-01, US-OpenAI-v2-02, DIRECT] }\nrules:\n  - 'MATCH,DIRECT'\n`;
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),subRenamed);
+    await writeFile(path.join(f.root,"profiles","M-groups.yaml"),`prepend:\n  - name: US-Fallback\n    type: fallback\n    proxies:\n      - US-OpenAI-01\n      - US-OpenAI-v2-02\n    url: https://www.gstatic.com/generate_204\n    interval: 300\nappend: []\ndelete: []\n`);
+    await writeFile(path.join(f.root,"profiles","M-rules.yaml"),`prepend:\n  - 'DOMAIN-SUFFIX,openai.example.test,US-Fallback'\n  - 'DOMAIN,api.openai.example.test,US-Fallback'\nappend: []\ndelete: []\n`);
+    await writeFile(path.join(f.root,"profiles","M-merge.yaml"),`dns:\n  nameserver-policy:\n    other.test: 223.5.5.5\n  fallback:\n    - https://1.1.1.1/dns-query#GhostGroup\n`);
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: Sub\n    file: L-main.yaml\n    option:\n      rules: M-rules\n      groups: M-groups\n      merge: M-merge\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-groups\n    type: groups\n    file: M-groups.yaml\n  - uid: M-merge\n    type: merge\n    file: M-merge.yaml\n`);
+
+    const audit=await tool(f.v,"audit_companions",{});
+    assert.equal(audit.healthy,false,JSON.stringify(audit));
+    assert.equal(audit.issues.danglingGroupMembers.length,1);
+    assert.equal(audit.issues.danglingGroupMembers[0].missingMember,"US-OpenAI-01");
+    assert.equal(audit.issues.danglingGroupMembers[0].suggestions[0],"US-OpenAI-v2-01");
+    assert.equal(audit.issues.shadowedRules.length,1);
+    assert.equal(audit.issues.danglingDnsRefs.length,1);
+    assert.equal(audit.issues.danglingDnsRefs[0].target,"GhostGroup");
+    assert.deepEqual(audit.issues.droppedProviderPolicies,["entry.provider.test"]);
+    assert.ok(audit.suggestedPreviewArgs,"self-heal preview args generated");
+
+    // Fix merge GhostGroup -> US-Fallback and apply suggested self-heal bundle -> verifies clean mihomo -t & healthy audit!
+    await writeFile(path.join(f.root,"profiles","M-merge.yaml"),`dns:\n  fallback:\n    - https://1.1.1.1/dns-query#US-Fallback\n`);
+    const healPrev=await tool(f.v,"preview_change",audit.suggestedPreviewArgs);
+    assert.equal(healPrev.valid,true,JSON.stringify(healPrev));
+    const healApp=await tool(f.v,"apply_change",{preview_id:healPrev.preview_id,confirm_preview:healPrev.confirm_preview});
+    assert.equal(healApp.ok,true);
+
+    const auditAfter=await tool(f.v,"audit_companions",{});
+    assert.equal(auditAfter.healthy,true,JSON.stringify(auditAfter));
+  } finally {delete process.env.CLASH_VERGE_SECRET;await m.close();await rm(f.root,{recursive:true,force:true});}
+});
