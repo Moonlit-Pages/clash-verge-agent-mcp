@@ -1,0 +1,37 @@
+# MCP 工具契约
+
+统一返回：MCP `content[0].text` 是一份 **已脱敏的 JSON**（错误为 `isError:true` 的文本）。写操作拒绝时运行时不变；`TIMEOUT` 可能已写但未确认，先查 journal。下表所有“live”指 mihomo API，不等同操作系统网络生效。具体 adapter、使用建议与缺口在 [实现说明](IMPLEMENTATION.md)。
+
+工具都有 `annotation`，但 annotations 不是权限控制。破坏性操作**单独调用**，必须获得用户同意，工具再要求 `confirm` 文本（不把凭证填进 confirm，不被日志化）。`profile` 是 manifest 的 `uid`，不是文件名/显示名称。`controller` 只允许 loopback，服务不调用公网 API；`unix_socket` 是绝对路径。secret 只从进程 env 取。
+
+| Tool | 输入（必填 ★） | 成功返回（摘要） | 主要错误 |
+|---|---|---|---|
+| `get_status` | 可选 `profile,controller,unix_socket`（前两个参数实际上仅控制器覆盖） | `controllerAvailable`；`version, meta, mode, ipv6, tunActive, mixedPort, ruleCount`、文件开关（不含秘密）。控制器离线返回 `controllerAvailable:false` | `UNAVAILABLE`, `CONTROLLER_401/403`; **不返回联网明文密码**；离线不可当已断开 |
+| `list_profiles` | 无 | `current` + `profiles[uid,name,type,current,selected,autoUpdate]` | `ENOENT`(未安装)，YAML 出错，manifest 非映射 |
+| `read_config` | ``source=original`` 或 `full`；可选 `profile,sections,companion` | original：选段的 YAML 值、digest；full：经白名单的已渲染运行时 mode/rules/groups、nodes 名；companion 以 `rules` 等形式给当前 profile 的关联项。secret 遮蔽 | `UNKNOWN_PROFILE`, `YAML_SYNTAX`, `REMOTE...`/404 控制器；full 规则可能含快照陈旧时点 |
+| `validate_config` | `profile`（检查原文件）或 `raw_yaml` | `valid,semantic findings,summary`；配置内核时 `CORE_VALIDATED`；无内核则 blocking `CORE_NOT_CONFIGURED` | `YAML_SYNTAX`, `CORE_REJECTED`, `CORE_UNAVAILABLE`, `TIMEOUT`；静态检查不等值完整语义 |
+| `preview_change` | `profile` 可省；action 或 patch 或 raw_yaml 或 profile_based_on；可选 `companion,label,validateApply` | dry-run、候选/源 SHA、`preview_id,confirm_preview,validation,diff`；无 `runtimeChanged` 写侧效应。写备份预审文件 | invalid YAML → `YAML_SYNTAX`；拦截 `GLOBAL`,`UNKNOWN_MEMBER`; core 失败；模板/差异被截断时按 finding 取舍。仅返回候选，不激活 |
+| `apply_change` ★ | `preview_id,confirm_preview`，可选 `profile` | 文件级 `ok:true, applied:true|false, preview_id, rollback_ticket, source digest, application`；默认 `applied:false,reason:no_adapter` | `APPLY_REQUIRES_CONFIRMATION`, `PREVIEW_INVALID/CHANGED`, `CONFLICT`, `SAFE_EXIT`, `TIMEOUT`; 不可复用票据 |
+| `rollback_change` ★破坏性 | `backup_id,txn,confirm`，可选 `profile` | `rolledBack:true,backup_id,liveReload`（`true` 仅 adapter 确认；否则只写回文件） | 未发行票据、`Rollback_CONFLICT`、`Original ... mismatch`、重新验证失败、adapter 失败；会尝试原运行时兜底 |
+| `set_proxy` ★破坏性 | `group,target,confirm`；`domain` 为可选但有特殊代价（见边界），`selector_only` 默认 true | `group,previous,selected,liveApplied:true,closedConnections:false` | 自动组/不存在成员/无效组拒绝；`CONTROLLER_401` 等；**不关闭旧连接**。`confirm` 只证明调用传了字串，不是用户意图的证明 |
+| `set_mode` ★破坏性 | `mode: rule|direct|global`, `temporary:true`, `confirm` | 临时 `mode,previous,liveApplied` | `GLOBAL` → `POLICY_REJECTED`，缺 temporary，控制器失败；会改变大量连接所走的路由，非持久化 |
+| `set_network_switch` ★破坏性 | `switch: system_proxy|tun`, `enable`, `confirm`；启用需 `scope:explicit_offload`（TUN 还 `processes`） | `saved, requested, previous, runtimeVerified(on TUN), backup_id`，并警告不代做 OS 设置 | global/规则条件不足/为空、无 live 控制读取、“写入失败”；`runtimeVerified:false` 是可能的成功文件写状态，不是设置已生效 |
+| `inspect_connections` | 可选 host,resolvedIp,ip,rule,limit,profile,controller；`close_id` 破坏性需 `confirm` | 只读：matched,连接白名单字段/链/rule，truncated；close：`closedId,liveApplied` | 不存在连接/非法 ID、未确认关闭。**没有 bulk close**；连接表会泄露本地进程等，勿公开报告 |
+| `inspect_rules` | `domain,limit,offset,profile,controller,unix_socket` 可选 | total/matched、规则有序分页、hit 摘要；`passive:true` | 控制器错误和 domain 非法；域名预览只匹配明确 DOMAIN/DOMAIN-SUFFIX/KEYWORD/REGEX/WILDCARD 规则，不把 A/AAAA/IP/GEOSITE/嵌套规则或 RuleSet 猜成命中 |
+| `update_subscription` ★破坏性 | `type:"remote", provider, confirm`，可选 `action:"update"|"healthcheck"` | `updated, healthcheck, provider, restoredGroups, missingSelections` 与 selection 快照 | 未关联 profile、provider 不存在、缺确认、控制器失败；仅已存在的本地 provider。刷新可能换 endpoints，不对任意订阅 URL 发网络请求 |
+| `adapter_status` | 无 | `mode,configured,contract` | 无；当前默认 `none`，不是可应用状态的保证 |
+
+## 参数细化与边界
+
+- `preview_change.action`：`domain_direct`（需 domain,target=DIRECT），`domain_node`（需 domain，target 为实际代理名且非组；同名 node 可以）、`offload_process`（target=精确进程名，添加 DIRECT 规则）、`lan_guard`（ips=显式私网 CIDR，仅放行规则）。所有 action 还受 profile 的 `MATCH`、已有上游匹配、代理成员和实际 DNS 影响。规则为了最接近 preserve 本地，被放在广域 direct 区块最前（除私有块放最前），可能超过用户设的 business whitelist；必须看 diff。
+- `preview_change.patch`：仅 top-level `set`/`unset`；禁止设置/删除 `mode,secret,external-controller*,proxy-providers,rules,proxies,proxy-groups,dns,tun`；需要更改规则/组/DNS 时用结构 action 或有完整审核的 raw YAML；raw 改规则建议引号可解析。`companion:"rules|proxies|groups"` 只接受根键 patch，不能改其他层；要求保留预存 delete 数组，append 插入规则在 MATCH 前。Companion JS、merge 结构覆盖、非普通规则集需人工处理。`profile_based_on` 是本地备份 ID；单独使用限定库内文件。
+- `set_proxy`：先校验显式 Selector、目标成员和配置，再调用本机 API；拒绝 `domain` 参数（`DOMAIN_VERIFICATION_DISABLED`），不会用未确认的直连基线或外部 IP 判断账号归属。不自动回退，不更改 profile 文件。不带 domain 的整个 Selector 切换是已有能力；服务不会证明指定域跟着该组。
+- `set_network_switch` profile/file 条件不允许编辑。TUN 需 service 运行时能看到至少一个同名 `ProcessName` 的 DIRECT 规则，这条规则并不排除其他应用，也不证明 TUN 就是部分捕获；若不能排除其他流量，应拆开路由策略并单独审核后使用。这里只读 `/configs`，仅写 App 配置位，绝非内部 OS toggle；实际改 **native OS** 必须 UI。若 App 自动从 runtime 写回原值，备份 journal 不保证 Native mode。
+- `apply_change` prepend 使用本地 YAML 写入备份，不自动写新的规则到 runtime；未配置 adapter 只检查 source/post write，因此调用者在 UI reload 前不应宣传网络变更。`applied:true` 也只能证明由 adapter 回报的明确业务约定，不等于能对任意系统状态作承诺。`validateApply` 为客户端保留字段，不是完全独立的 mandatory preflight；服务总是深测配置。
+- `update_subscription` 先匹配 controller providers；检查 profile 是 remote 且关联 groups/proxies/rules 的本地映射，从 controller 快照保存原 Selector 映射。更新/健康检查后，仅尝试把仍存在、且之前非自动组的选择恢复；缺失名单在 `missingSelections`。**不恢复原 provider URL，不持久化全部节点/健康检查结果**。输入不接收 URL/密码。订阅源刷新或健康检查过程中断重启，用户需比对控制套件及原 App 备份；存在已有连接可能仍旧端点。
+
+## 错误与防御性约定
+
+- `TIMEOUT`: `AbortSignal` + SDK `extra.signal`；内部 abort 不能撤销已发送的 TCP 请求和已发的 write，但驱动终止，超时不继续重试。读默认请求 5s、工具 deadline 55s、内核测试 15s（环境可调）且套件 timeout 有上限。子进程输出超过 1 MiB/被杀视为截断失败。无无限等待承诺。
+- 错误码主要文本：`CONFIRMATION_REQUIRED`, `APPLY_REQUIRES_CONFIRMATION`, `PREVIEW_CHANGED`, `PREVIEW_INVALID`, `CONFLICT`, `SAFE_EXIT`, `CORE_REJECTED`, `TIMEOUT`, `POLICY_REJECTED`, `TUN_REQUIRES_SCOPE`, `TUN_REQUIRES_DIRECT`, `INVALID_CONTROLLER`, `CONTROLLER_401`。若中途失败则先 `get_status`、读 journal（仅 operator 本地）再重试；不把失败错误当已成功。
+- 敏感：`password/passwd/secret/token/authorization/uuid/auth-str/username/...` 等结构字段去敏；承载类型等推断的 proxy 对象每个值遮蔽；错误/子进程字符串经正则脱敏；用户擅自通过 `raw_yaml` 把 secret 用非识别键塞入，未做保证，别这样传。不要把预览/完整 YAML 或进程表原样发送给公共服务。源含订阅 URL 的配置返回时有限白名单，URL 不在普通列表；compressed body/file 读取未作为工具开放。

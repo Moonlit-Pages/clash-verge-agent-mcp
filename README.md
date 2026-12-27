@@ -1,0 +1,179 @@
+# Clash Verge Agent MCP
+
+让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
+
+> **适用版本：0.1.0（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验和 MCP stdio 协议；尚未完成 Clash Verge 真 GUI 的跨平台端到端验证。部署前请先阅读[安全边界](#安全边界)。
+
+## 它能做什么
+
+- **读取**：查看 Clash Verge Rev 的 profile、当前选择、原始配置片段、关联增强项，以及实时规则、代理组、连接和控制器状态。
+- **校验**：检查 YAML 语法与规则语义；配置同版本 `mihomo` 后，对每个候选配置执行真实 `-t` 校验。
+- **预览**：生成候选文件、备份和脱敏 diff，支持单域名指定节点/直连、进程分流、局域网守护、受限字段 patch、完整 YAML 和基于备份的候选。
+- **确认后应用**：只写入 App 清单登记的本地 profile 及其 `rules` / `proxies` / `groups` 配套文件；支持冲突检测、备份日志和受保护回滚。
+- **运行时控制**：切换已有显式 Selector、临时切换 `rule` / `direct` 模式、检查连接和规则、关闭单条连接、刷新已存在的本地 provider。
+- **开关意图**：备份并写入 `verge.yaml` 中的系统代理 / TUN 开关；**不会**代替 App 或操作系统实际创建 TUN、安装系统代理或提权。
+- **附带 Skill**：[`clash-verge-config`](skills/clash-verge-config/SKILL.md) 约束 Agent 的调用顺序、确认流程与“不影响日常上网”的检查方法。
+
+## 安全边界
+
+| 层面 | 0.1.0 的行为 |
+|---|---|
+| 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile 和限定配套项；不改订阅 URL、不直接写 App 生成的运行时 `config.yaml`。 |
+| 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
+| 文件安全 | 校验原文件哈希、加锁、原子替换、维护 journal；回滚要求当前文件仍匹配已应用版本，避免覆盖后来的手工编辑。 |
+| 生效与写盘分离 | 默认没有可信适配器，`apply_change` 写文件后返回 `applied:false`。随后由用户在 Clash Verge UI 重载，或自行配置可信适配器；写盘成功不等于网络已经改变。 |
+| 运行时变更 | `set_proxy` 改变整个共享 Selector，可能影响同组其他流量；`set_mode` 不接受 `global`；不批量关闭连接，不自动重启内核。 |
+| 数据暴露 | 工具输出对密码、token、订阅 URL 等字段脱敏；控制器只允许本机回环或 Unix socket。 |
+| 人工确认 | 破坏性工具要求显式 `confirm` 参数，但这只是调用协议的一部分，**不能替代用户的真实授权**。 |
+
+仍存在以下限制：
+
+- **TUN / 系统代理**：`set_network_switch` 只保存 App 配置位，不证明系统捕获已生效；TUN 还需要满足进程规则和显式范围条件，实际开启仍应由用户在 App 中确认。
+- **重新加载**：没有内置 Tauri / Clash Verge 原生重载实现。`CLASH_VERGE_ADAPTER_MODE=app-confirm` 依赖用户自行安装并核准的外部适配器；仓库中的 `tiny-switch.mjs` 只是测试夹具。
+- **订阅**：`update_subscription` 仅刷新控制器中已存在的本地 provider，不下载、创建或重写远程订阅。
+- **平台**：已验证的主要路径是 Node + `mihomo -t` + 本机 fixture；Windows named pipe 的 Node transport 尚未提供，macOS / Linux 的 App 路径与 service IPC 也需要按目标机器复核。
+- **效果验证**：控制面读写、规则匹配和真实出口是不同层次的证据。固定 DNS、IPv6、QUIC、WebRTC 与连接复用都可能影响最终结果，本服务不保证匿名、不保证绝对不中断，也不修改设备或浏览器指纹。
+
+## 快速开始
+
+### 要求
+
+- Node.js **22 或更高版本**（本次发布验证使用 24.13.1）
+- [pnpm](https://pnpm.io/)（可用 Node 自带的 Corepack：`corepack pnpm`）
+- Clash Verge Rev 与一个和它兼容的 `mihomo` 可执行文件；校验与写回使用真实内核，不建议用不兼容版本代替
+- 按系统准备 App 数据目录和本机控制器。默认按以下路径解析，也可以用 `CLASH_VERGE_DIR` 覆盖：
+  - Windows：`%APPDATA%\io.github.clash-verge-rev.clash-verge-rev`
+  - macOS：`~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev`
+  - Linux：`${XDG_DATA_HOME:-~/.local/share}/io.github.clash-verge-rev.clash-verge-rev`
+
+### 构建
+
+```bash
+git clone https://github.com/Moonlit-Pages/clash-verge-agent-mcp.git
+cd clash-verge-agent-mcp
+corepack pnpm install --frozen-lockfile
+corepack pnpm build
+node dist/cli.js --help
+```
+
+若本机已安装 pnpm，可将 `corepack pnpm` 替换为 `pnpm`。构建产物 `dist/` 已被 Git 忽略，无需提交。
+
+### 运行测试
+
+测试使用本地临时目录与 loopback fixture，不读取真实 profile。需要兼容的 mihomo 对候选配置执行 `-t`。
+
+```bash
+# Linux / macOS
+CLASH_VERGE_TEST_MIHOMO=/absolute/path/to/mihomo corepack pnpm test
+
+# Windows PowerShell
+$env:CLASH_VERGE_TEST_MIHOMO = 'C:\Program Files\Clash Verge\verge-mihomo.exe'
+corepack pnpm test
+```
+
+未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
+
+**发布前验证结果（2026-12-28）**：在 Windows、Node v24.13.1、mihomo v1.19.35（windows amd64）上运行，10/10 通过。覆盖真实 `-t` 接受/拒绝、MCP `initialize` / `tools/list` / `tools/call`、两阶段确认、失败适配器恢复、回滚冲突、单连接关闭、无 `GLOBAL`、provider 刷新与脱敏。它不是 Clash Verge GUI、真实 OS 路由或用户网络出口的端到端测试。
+
+## 接入 MCP 客户端
+
+将构建后的 `dist/cli.js` 配置为标准输入输出 MCP 服务器。以下是通用 JSON 示例；路径替换为本机绝对路径，Windows 路径中的反斜杠需按 JSON 规则转义：
+
+```json
+{
+  "mcpServers": {
+    "clash-verge": {
+      "command": "node",
+      "args": ["/ABSOLUTE/PATH/clash-verge-agent-mcp/dist/cli.js"],
+      "env": {
+        "CLASH_VERGE_DIR": "/ABSOLUTE/PATH/clash-verge-app-data",
+        "CLASH_VERGE_MIHOMO_BIN": "/ABSOLUTE/PATH/mihomo",
+        "CLASH_VERGE_SECRET": "<local-controller-secret>"
+      }
+    }
+  }
+}
+```
+
+同样的结构位于 [`examples/mcp.stdio.json`](examples/mcp.stdio.json)。部分宿主会展开 `${VAR}`，部分不会；请优先使用客户端的密钥或环境注入功能，不要把真实密钥提交到仓库、issue 或聊天记录。
+
+主要环境变量：
+
+| 变量 | 说明 |
+|---|---|
+| `CLASH_VERGE_DIR` | Clash Verge 的 App 数据目录；省略时按系统默认路径解析。 |
+| `CLASH_VERGE_MIHOMO_BIN` | 兼容的 `mihomo` 绝对路径。省略时校验会报告 `CORE_NOT_CONFIGURED`；写入前不应绕过真实内核深测。 |
+| `CLASH_VERGE_SECRET` | 本机控制器密钥。控制器未设置密钥时可省略；一旦设置，只通过受保护的环境变量注入。 |
+| `CLASH_VERGE_CONTROLLER` | 控制器地址，默认 `127.0.0.1:9097`；只接受回环 HTTP(S) 地址。端口应以 App 实际运行配置为准。 |
+| `CLASH_VERGE_UNIX_SOCKET` | 可选，Unix socket 的绝对路径；用于支持该控制方式的系统。 |
+| `CLASH_VERGE_ADAPTER_MODE` / `CLASH_VERGE_ADAPTER_BIN` | 可选的可信应用适配器。当前适配器契约不是上游稳定 API，使用前必须自行核对目标 Clash Verge 版本；详见[安装说明](docs/INSTALL.md#已配置适配器可选未实装平台绑定)。 |
+
+Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入，并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 14 个工具，且只读调用 `get_status` / `list_profiles` 能成功。
+
+## 推荐工作流
+
+1. **只读盘点**：先调用 `get_status` 与 `list_profiles`，确认当前 profile、控制器版本、模式和系统捕获状态。
+2. **读懂配置**：用 `read_config` 查看原配置或当前关联项；必要时用 `inspect_rules` 和 `inspect_connections` 核对运行时路径。不要假设静态规则与实际出口一致。
+3. **校验与预览**：对候选运行 `validate_config`。结构化修改优先用 `preview_change` 的 action；检查 diff、警告、顺序与将被备份的文件。
+4. **明确同意后应用**：向用户呈现改动及可能影响，再单独调用 `apply_change` 并传入预览返回的两个票据。不要把 `preview_change` 当成立即生效。
+5. **生效与验证**：若结果返回 `applied:false`，请用户在 UI 重载后再用 `get_status` / `read_config` 核对；涉及运行时选择的修改，还应检查实际规则命中、连接链与新连接。
+6. **失败处理**：遇到 `TIMEOUT` 或文件变化先重新读取状态，不盲目重试；只有确属本次已应用的备份才能用 `rollback_change`。
+
+可以这样向 Agent 下达只读任务：
+
+> 用 `get_status`、`list_profiles` 和 `read_config` 说明当前配置，再为 `www.example.test` 生成走指定节点的最小修改预览；先不要写入或重载。
+
+只有在审阅预览后，才进一步授权应用。真实设备上的网络变更、开启 TUN / 系统代理、刷新 provider、关闭连接等操作，都应按[验证指南](docs/VALIDATION.md)保留恢复点和对照证据。
+
+## 工具一览
+
+共 14 个工具。完整参数、返回字段、错误码与边界见[工具契约](docs/TOOLS.md)。
+
+| 工具 | 作用 | 性质 |
+|---|---|---|
+| `get_status` | 控制器可用性、版本、模式、TUN / 端口、文件开关 | 只读 |
+| `list_profiles` | 列出 profile、当前项和关联信息 | 只读 |
+| `read_config` | 读取原始片段、关联增强项或已渲染的运行时规则/组 | 只读、脱敏 |
+| `validate_config` | YAML、策略检查与真实内核深测 | 只读 |
+| `preview_change` | 生成候选、备份、校验结果与 diff | 写预审文件，不激活 |
+| `apply_change` | 用一次性票据应用已预览的本地 profile | 破坏性、需确认 |
+| `rollback_change` | 恢复指定已应用备份 | 破坏性、需确认 |
+| `set_proxy` | 切换一个已有显式 Selector | 影响共享选择器、需确认 |
+| `set_mode` | 临时切换 `rule` / `direct` | 影响运行时路由、需确认 |
+| `set_network_switch` | 备份并写入 `system_proxy` / `tun` 开关 | 仅写 App 开关、需确认 |
+| `inspect_connections` | 分页检查连接；可按单个 ID 关闭 | 关闭单条时为破坏性 |
+| `inspect_rules` | 分页读取运行时规则并辅助域名匹配 | 只读 |
+| `update_subscription` | 更新或健康检查已存在的本地 provider | 会改变节点可用性、需确认 |
+| `adapter_status` | 报告可选应用适配器的配置状态 | 只读 |
+
+说明：
+
+- `profile` 参数使用 `profiles.yaml` 中的 `uid`，不是文件名或显示名称。
+- `preview_change` 支持的结构化 action：`domain_direct`、`domain_node`、`offload_process`、`lan_guard`；也支持受限顶层 `patch`、完整 `raw_yaml` 和 `profile_based_on`。
+- `apply_change` 的 `applied:true` 仅在可信适配器明确确认时出现；默认只完成受校验的文件写入。
+- `set_proxy` 当前拒绝 `domain` 参数，**不会**承诺只影响某一个域名；它只切换整个 Selector，且不关闭旧连接。
+- 完整规则、DNS、IPv6、QUIC 与 WebRTC 的影响需要独立验证，任何单个“查 IP”结果都不足以证明日常上网零影响。
+
+## 项目结构
+
+```text
+src/                    MCP 注册、工具分派、mihomo 客户端、校验/备份/回滚与脱敏
+skills/                 供 Agent 使用的 Clash Verge 配置 Skill
+docs/                   安装、工具契约、实现边界和验证方法
+examples/               MCP 配置与无凭据 YAML 示例
+scripts/verifier.py     本地 TLS / DNS 对照记录脚本
+adapters/               可选适配器契约的测试夹具
+test/                   本地 fixture 与内核校验测试
+```
+
+进一步阅读：
+
+- [安装与接入](docs/INSTALL.md)
+- [MCP 工具契约](docs/TOOLS.md)
+- [架构实现、边界与待核实项](docs/IMPLEMENTATION.md)
+- [自测、回滚与真实网络验证](docs/VALIDATION.md)
+- [Agent Skill](skills/clash-verge-config/SKILL.md)
+
+## 许可
+
+本项目代码采用 [MIT License](LICENSE)。文档中引用的 Clash Verge Rev、mihomo 及相关项目归各自权利人所有；本仓库不收集遥测，不包含真实订阅、节点凭据或控制器密钥。代理节点、账户访问与服务条款由使用者自行负责。

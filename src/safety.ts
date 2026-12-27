@@ -1,0 +1,229 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { execFile } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
+import { access, chmod, lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir, platform, tmpdir } from "node:os";
+import path from "node:path";
+import { redactText } from "./redact.js";
+import { parseConfig, serializeConfig, validateConfig, type Finding } from "./schema.js";
+
+export const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+export const safeStringEqual = (a: string, b: string) => {
+  const aa = Buffer.from(a), bb = Buffer.from(b);
+  return aa.length === bb.length && timingSafeEqual(aa, bb);
+};
+export const clip = <T>(arr: T[], n: number) => arr.slice(0, n);
+const stamp = (d: Date) => d.toISOString().replace(/[-:.]/g, "");
+const message = (e: unknown) => redactText(e instanceof Error ? e.message : e, 800);
+
+export interface Paths { root: string; profiles: string; cli: string; config: string; verge: string; backups: string; }
+export function resolvePaths(input?: string): Paths {
+  const home = homedir();
+  const root = path.resolve(input || process.env.CLASH_VERGE_DIR || (
+    platform() === "win32" ? path.join(process.env.APPDATA || home, "io.github.clash-verge-rev.clash-verge-rev") :
+    platform() === "darwin" ? path.join(home, "Library", "Application Support", "io.github.clash-verge-rev.clash-verge-rev") :
+    path.join(process.env.XDG_DATA_HOME || path.join(home, ".local", "share"), "io.github.clash-verge-rev.clash-verge-rev")
+  ));
+  return { root, profiles: path.join(root, "profiles"), cli: path.join(root, "config.yaml"), config: path.join(root, "config.yaml"), verge: path.join(root, "verge.yaml"), backups: path.join(root, "agent-backups") };
+}
+
+async function exists(p: string) { try { await access(p, fsConstants.R_OK); return true; } catch { return false; } }
+async function isPlainFileOrMissing(p: string) {
+  try { const s = await lstat(p); return s.isFile(); } catch (e: any) { return e.code === "ENOENT"; }
+}
+
+export class Vault {
+  readonly paths: Paths;
+  readonly journalFile: string;
+  constructor(paths: Paths = resolvePaths()) {
+    this.paths = paths;
+    this.journalFile = path.join(paths.root, "agent-mcp.json");
+  }
+  async ensureDir() {
+    await mkdir(this.paths.backups, { recursive: true, mode: 0o700 });
+    const rp = await realpath(this.paths.backups), root = await realpath(this.paths.root);
+    if (!rp.startsWith(root + path.sep)) throw new Error("Backup directory escapes app root.");
+    await chmod(this.paths.backups, 0o700).catch(() => {});
+  }
+  async atomic(file: string, bytes: string | Buffer, mode = 0o600) {
+    const tmp = `${file}.agent-${process.pid}-${randomBytes(6).toString("hex")}.tmp`;
+    const handle = await open(tmp, "wx", mode);
+    try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
+    try { await rename(tmp, file); } catch (e) { await unlink(tmp).catch(() => {}); throw e; }
+  }
+  async readProject(pid: string): Promise<{ data: Record<string, any>; text: string; sha: string; doc?: unknown }> {
+    const manifestPath = path.join(this.paths.root, "profiles.yaml");
+    if (!await isPlainFileOrMissing(manifestPath)) throw new Error("profiles.yaml is not a regular file.");
+    const manifest = parseYaml(await readFile(manifestPath, "utf8"));
+    const item = (manifest.data.items ?? []).find((i: any) => i.uid === pid);
+    if (!item || !item.file || /[\\/]|(^|[.]{2})($|[.]{2})/.test(item.file) || (!item.file.endsWith(".yaml") && !item.file.endsWith(".yml"))) throw new Error("Project is not a regular YAML profile.");
+    const file = path.resolve(this.paths.profiles, item.file);
+    if (path.dirname(file) !== path.resolve(this.paths.profiles) || !await isPlainFileOrMissing(file)) throw new Error("Profile source is not a regular file in profiles directory.");
+    const bytes = await readFile(file);
+    const parsed = parseConfig(bytes.toString("utf8"));
+    return { data: parsed.data, sha: hash(bytes), text: bytes.toString("utf8") };
+  }
+  async relatedProfile(companionId: string): Promise<{ id: string; item: any; data: Record<string, any>; text: string; sha: string }> {
+    const manifest = await this.profileIndex();
+    const item = manifest.items.find((i: any) => i.uid === companionId);
+    if (!item || !item.file || /[\\/]/.test(item.file) || (!item.file.endsWith(".yaml") && !item.file.endsWith(".yml"))) throw new Error("Unknown or unsafe companion profile.");
+    const file = path.resolve(this.paths.profiles, item.file);
+    if (path.dirname(file) !== path.resolve(this.paths.profiles) || !await isPlainFileOrMissing(file)) throw new Error("Companion profile is not a regular file.");
+    const text = await readFile(file, "utf8");
+    return { id: companionId, item, text, data: parseConfig(text).data, sha: hash(text) };
+  }
+  async profileIndex(): Promise<{ items: any[]; current?: string; raw: string }> {
+    const p = path.join(this.paths.root, "profiles.yaml");
+    if (!await exists(p)) throw new Error("profiles.yaml does not exist; install and start Clash Verge Rev first.");
+    const text = await readFile(p, "utf8");
+    const { data } = parseConfig(text);
+    return { items: Array.isArray(data.items) ? data.items : [], current: data.current, raw: text };
+  }
+  async withLock<T>(work: () => Promise<T>): Promise<T> {
+    await this.lock();
+    try { return await work(); } finally { await this.unlock(); }
+  }
+  async lock() {
+    await this.ensureDir();
+    const f = path.join(this.paths.backups, "mcp.lock");
+    let handle;
+    try { handle = await open(f, "wx", 0o600); } catch (e: any) { throw new Error(e.code === "EEXIST" ? "Another configuration operation is active. If the owner is dead, inspect mcp.lock before removing it." : message(e)); }
+    try { await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now(), host: "local-operation" })); } finally { await handle.close(); }
+  }
+  async unlock() { await unlink(path.join(this.paths.backups, "mcp.lock")).catch(() => {}); }
+  async withState<T>(work: () => Promise<T>): Promise<T> {
+    return this.exclusive(work);
+  }
+  async readJournal() {
+    try { return JSON.parse(await readFile(this.journalFile, "utf8")); }
+    catch (e: any) { if (e.code === "ENOENT") return { version: 1, pending: null, backups: [], applied: null }; throw e; }
+  }
+  async writeJournal(fn: (j: any) => void) {
+    const j = await this.readJournal();
+    fn(j);
+    await this.atomic(this.journalFile, JSON.stringify(j, null, 2) + "\n");
+  }
+  async exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    await this.lock();
+    try {
+      const j = await this.readJournal();
+      if (j.pending) throw new Error("An interrupted apply was found. Inspect and recover it before another mutation.");
+      return await fn();
+    } finally { await this.unlock(); }
+  }
+
+  async validateCandidate(text: string, allowSourceChanges = false, signal?: AbortSignal) {
+    let data: Record<string, any>;
+    try { data = parseConfig(text).data; } catch (e) { throw new Error(`YAML_SYNTAX: ${message(e)}`); }
+    const findings: Finding[] = validateConfig(data);
+    const core = await this.coreCheck(data, signal);
+    if (core !== "not_configured") findings.push({ code: "CORE_VALIDATED", level: "info", message: "The configured local mihomo executable accepted this complete candidate." });
+    else if (process.env.CLASH_VERGE_ALLOW_STATIC_VALIDATION !== "1") findings.push({ code: "CORE_NOT_CONFIGURED", level: "error", message: "Configure CLASH_VERGE_MIHOMO_BIN for a real core deep-test. --no-core is only for offline development, not admission." });
+    if (data["proxy-providers"]) findings.push({ code: "CORE_PROVIDER_CHECK", level: "warning", message: "Provider membership is resolved by the core at runtime; an offline deep-test alone is insufficient." });
+    return { valid: !findings.some((f) => f.level === "error"), findings, summary: { mode: data.mode ?? "rule", proxies: data.proxies?.length ?? 0, groups: data["proxy-groups"]?.length ?? 0, rules: data.rules?.length ?? 0, ipv6: data.ipv6, tun: Boolean(data.tun?.enable) } };
+  }
+  async coreCheck(data: any, signal?: AbortSignal, name = `candidate-${process.pid}-${randomBytes(7).toString("hex")}.yaml`): Promise<string> {
+    const bin = process.env.CLASH_VERGE_MIHOMO_BIN;
+    if (!bin) return "not_configured";
+    if (!path.isAbsolute(bin)) throw new Error("CLASH_VERGE_MIHOMO_BIN must be an absolute executable path.");
+    // Deep-test needs real geo lookups. Never pass provider credentials through stdout/stderr.
+    const dir = path.join(this.paths.root, "agent-mcp-core");
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, name);
+    try {
+      const serialized = serializeConfig(data);
+      await this.atomic(file, serialized);
+      const env: NodeJS.ProcessEnv = { ...process.env, NO_PROXY: "*", no_proxy: "*", HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", http_proxy: "", https_proxy: "", all_proxy: "" };
+      delete env.CLASH_VERGE_MIHOMO_BIN;
+      const out = await runProcess(bin, ["-t", "-d", dir, "-f", file], Number(process.env.CLASH_VERGE_CORE_TIMEOUT_MS || 15000), env, signal).catch((e) => {
+        if (e.name === "AbortError") throw new Error("TIMEOUT: core validation exceeded its deadline.");
+        throw new Error(`CORE_UNAVAILABLE: executable could not validate the candidate (${message(e).slice(0, 240)}).`);
+      });
+      if (!out.ok) throw new Error(`CORE_REJECTED: ${redactText(out.stderr || out.stdout, 1800)}`);
+      return "passed";
+    } finally { await unlink(file).catch(() => {}); await unlink(`${file}.bak`).catch(() => {}); }
+  }
+  async candidateSnapshot(text: string, label: string, pid: string, meta: Record<string, unknown> = {}) {
+    await this.ensureDir();
+    const id = `b-${stamp(new Date())}-${randomBytes(3).toString("hex")}`;
+    if (meta.kind === "selection-snapshot") await this.atomic(path.join(this.paths.backups, `${id}.json`), text);
+    const result = meta.kind === "selection-snapshot" ? { valid: true, findings: [], summary: { kind: "selection-snapshot" } } : await this.validateCandidate(text);
+    if (meta.kind !== "selection-snapshot") await this.atomic(path.join(this.paths.backups, `${id}.yaml`), text);
+    await this.writeJournal((j) => { j.backups = [({ id, label, pid, sha: hash(text), at: Date.now(), validated: result.valid, ...meta, originalBackup: meta.originalBackup || null, active: false }), ...(j.backups ?? [])].slice(0, 40); });
+    return { id, sha: hash(text), validation: result };
+  }
+  async writeApplied(pid: string, text: string, backupId: string, record: Record<string, any> = {}) {
+    const manifestPath = path.join(this.paths.root, "profiles.yaml");
+    const manifestBefore = await readFile(manifestPath, "utf8");
+    const item = parseConfig(manifestBefore).data.items?.find((i: any) => i.uid === pid);
+    const relative = item?.file;
+    if (typeof relative !== "string" || relative.includes("/") || relative.includes("\\") || relative.startsWith(".") || !/\.ya?ml$/.test(relative)) throw new Error("Profile filename is unsafe.");
+    const old = await readFile(path.join(this.paths.profiles, relative));
+    const oldHash = hash(old);
+    await this.atomic(path.join(this.paths.backups, `${backupId}.original`), old);
+    const previous = await this.readJournal();
+    const tx = { pid, file: path.join(this.paths.profiles, relative), manifest: manifestPath, expectedSha: oldHash, manifestSha: hash(manifestBefore), backupId, at: Date.now(), ...record };
+    await this.writeJournal((j) => { j.active = backupId; j.pending = tx; });
+    try {
+      if (hash(await readFile(path.join(this.paths.profiles, relative))) !== oldHash || hash(await readFile(manifestPath)) !== hash(manifestBefore)) throw new Error("CONFLICT: source changed while preview was being prepared. Generate a new preview.");
+      await this.atomic(path.join(this.paths.profiles, relative), text);
+      const check = await this.readProject(pid);
+      if (check.sha !== hash(text)) throw new Error("WRITE_VERIFY_FAILED");
+      await this.writeJournal((j) => { j.pending = null; j.applied = { backupId, pid, sha: check.sha, at: Date.now() }; });
+      return { backupId, pid, sha: check.sha };
+    } catch (e) {
+      try {
+        const now = await readFile(path.join(this.paths.profiles, relative));
+        if (hash(now) === oldHash) { await this.writeJournal((j) => { j.pending = null; }); }
+        else if (hash(now) === hash(text)) { await this.atomic(path.join(this.paths.profiles, relative), old); await this.writeJournal((j) => { j.pending = null; j.applied = previous.applied; }); }
+        else throw new Error("Recovery conflict: profile changed again.");
+      } catch (rollback) { throw new Error(`${message(e)}; rollback failed: ${message(rollback)}. Retain app-data copy; see pending journal.`); }
+      throw new Error(`SAFE_EXIT: ${message(e)}; previous file restored. Runtime was not reloaded.`);
+    }
+  }
+  async rollbackConfig(id: string, txn: string, apply: (text: string) => Promise<void>) {
+    if (!/^b-[a-zA-Z0-9-]+$/.test(id) || !/^[a-zA-Z0-9_-]{8,}$/.test(txn)) throw new Error("Invalid rollback ticket.");
+    await this.exclusive(async () => {
+      const j = await this.readJournal();
+      const entry = j.backups.find((b: any) => b.id === id);
+      const issuedHere = j.applied?.backupId === id && j.applied?.sha === entry?.appliedSha;
+      if (!entry || !entry.validated || !entry.originalBackup || entry.txn !== txn || !issuedHere || j.active !== id) throw new Error("Rollback requires an applied, issued transaction ID for this backup.");
+      const activeFile = path.join(this.paths.profiles, path.basename(await this.profileFilename(entry.pid)));
+      const current = await readFile(activeFile);
+      const currentHash = hash(current);
+      if (!entry.appliedSha || currentHash !== entry.appliedSha) throw new Error("Rollback_CONFLICT: profile changed since apply; restore the full app backup instead.");
+      const original = await readFile(path.join(this.paths.backups, `${id}.original`));
+      if (hash(original) !== entry.originalSha) throw new Error("Original artifact digest mismatch.");
+      const candidate = await this.validateCandidate(original.toString("utf8"));
+      if (!candidate.valid) throw new Error("Original backup no longer passes validation.");
+      await this.atomic(activeFile, original);
+      if (hash(await readFile(activeFile)) !== hash(original)) {
+        await this.atomic(activeFile, current); throw new Error("Rollback write verification failed; safety copy restored.");
+      }
+      try { await apply(original.toString("utf8")); }
+      catch (e) {
+        await this.atomic(activeFile, current);
+        try { await apply(current.toString("utf8")); } catch (inner) { throw new Error(`Rollback apply failed; files restored, runtime reapply failed: ${message(inner)}`); }
+        throw new Error(`Rollback core rejected; previous runtime configuration restored: ${message(e)}`);
+      }
+      await this.writeJournal((j) => { const b = j.backups.find((x: any) => x.id === id); b.applied = false; b.rollbackTxn = txn; b.rolledBackAt = Date.now(); j.active = null; });
+    });
+  }
+  async profileFilename(pid: string): Promise<string> { const manifest = parseConfig(await readFile(path.join(this.paths.root, "profiles.yaml"), "utf8")); return manifest.data.items.find((i: any) => i.uid === pid)?.file; }
+}
+
+function parseYaml(raw: string) { return parseConfig(raw); }
+export interface ProcessResult { ok: boolean; stdout: string; stderr: string; code: number | null; }
+export function runProcess(command: string, args: string[], timeout: number, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<ProcessResult> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new DOMException("Aborted", "AbortError"));
+    execFile(command, args, { timeout, env, maxBuffer: 1024 * 1024, windowsHide: true, shell: false }, (error, stdout, stderr) => {
+      if ((error as any)?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || (error as any)?.killed) return reject(new Error("Core test terminated: timeout or output limit."));
+      if ((error as any)?.code === "ENOENT" || (error as any)?.code === "EACCES") return reject(error);
+      resolve({ ok: !error, code: error?.code as number ?? 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+    }).on("error", reject);
+    if (signal) signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+  });
+}
+
+export async function pathIsSafeForTest(): Promise<boolean> { return isPlainFileOrMissing(tmpdir()); }

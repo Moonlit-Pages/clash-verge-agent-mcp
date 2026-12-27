@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "clash-verge": {
+      "command": "node",
+      "args": ["/ABSOLUTE/PATH/clash-verge-agent-mcp/dist/cli.js"],
+      "env": {
+        "CLASH_VERGE_DIR": "/ABSOLUTE/PATH/clash-verge-app-data",
+        "CLASH_VERGE_MIHOMO_BIN": "/ABSOLUTE/PATH/mihomo",
+        "CLASH_VERGE_SECRET": "${CLASH_VERGE_SECRET}"
+      }
+    }
+  }
+}

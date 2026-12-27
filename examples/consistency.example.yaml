@@ -1,0 +1,40 @@
+# Non-secret structural baseline. This alone does NOT prove DNS exits through
+# Stable-Research; replace `system` after verifying the resolver with the user.
+mode: rule
+allow-lan: false
+ipv6: false
+mixed-port: 7897
+proxies:
+  - { name: Node-A, type: socks5, server: documentation_a.invalid, port: 1080, udp: true }
+proxy-groups:
+  - { name: Stable-Research, type: select, proxies: [Node-A] }
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - 'IP-CIDR6,fc00::/7,DIRECT,no-resolve'
+  - 'IP-CIDR6,fe80::/10,DIRECT,no-resolve'
+  - DOMAIN-SUFFIX,account.example.test,Stable-Research
+  - DOMAIN-SUFFIX,auth.example.test,Stable-Research
+  - DOMAIN-SUFFIX,cdn.example.test,Stable-Research
+  - DOMAIN-SUFFIX,mirror.example.test,Stable-Research
+  - MATCH,DIRECT
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  listen: 127.0.0.1:1053
+  ipv6: false
+  default-nameserver:
+    - 192.0.2.53
+  nameserver:
+    - system
+  direct-nameserver:
+    - system
+  respect-rules: false
+tun:
+  enable: false
+  auto-route: false
+  strict-route: false

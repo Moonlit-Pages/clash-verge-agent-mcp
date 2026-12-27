@@ -1,0 +1,71 @@
+---
+name: clash-verge-config
+description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代理选择与网络开关。用于单域名指定节点、临时直连诊断、排查没走代理、会话出口稳定性，先 dry-run 后按用户确认应用。
+---
+
+# Clash Verge 配置管家
+
+## 触发与边界
+
+用户指定 Clash Verge Rev 的本地配置、规则、策略组、DNS/IPv6、订阅、TUN、系统代理或回滚时触发。仅讨论网络配置时无需任何写入。请求涉及互联网服务的账号时只操作网络层，不做设备或浏览器指纹伪造、反检测、自动登录、绕过账户限制。指出可能不合法的服务条款风险，不把它变成保证匿名的承诺。
+
+先读本文件；针对当前内核不确定的字段用目标版本官方文档核对。运行时信息优先于静态 YAML，但运行时页面看不到 app 的 Merge/Script/系统代理。原生 `profiles.yaml`、订阅文件、config.yaml、verge.yaml 都不能混为同一个源。
+
+## 工具与顺序
+
+使用 `clash-verge-agent-mcp` 的工具：
+
+| 工具 | 用途 / 破坏性 |
+|---|---|
+| `get_status` `list_profiles` | 控制器、版本、模式、开关和配置 ID；只读 |
+| `read_config` {source:"original"} | 读取单一 profile；{source:"full"} 是运行时规则/组，不等于持久化 |
+| `read_config` {companion:"..."} | 看当前 profile 关联的 Merge/Script/Rules/Proxies/Groups；脚本不会被本服务执行 |
+| `validate_config` | YAML 语法、语义、日上网约束、内核深测；只读 |
+| `preview_change` | 生成不可直接生效的候选文件、备份、校验与 diff，返回两个票据 |
+| `apply_change` | **破坏性、用户确认**；用上一步隔离生成的 `preview_id`/`confirm_preview`；不自动关闭连接 |
+| `rollback_change` | **破坏性、用户确认**；已应用备份及票据，保护之后的手改 |
+| `set_proxy` | **可能影响共享选择器的其他流量**；只切明确 Selector，检查旧连接 |
+| `set_mode` | **临时影响全部规则**；仅 rule/direct，global 被拒绝 |
+| `set_network_switch` | **系统级捕获、用户确认**；只保存 verge 开关，不能代用户点 UI接管理权限 |
+| `inspect_connections` | **关闭单个连接时破坏性**；分页、只返回白名单字段，不批量关 |
+| `inspect_rules` | 只读；命中需实际按顺序判断，UI.match 预览不等于运行判定 |
+| `update_subscription` | **节点和出口会变、用户确认**；已配置本地 provider 刷新，不给订阅 URL |
+| `adapter_status` | 只读；Opt-in app adapter，无配置时不能声称自动 reload |
+
+每次开始取 `get_status`、`list_profiles`，读相关配置和当前规则。确认谁是当前 profile、merge 是否覆盖、有无自动更新。先建立 `scripts/verifier.py baseline` 所记录的无代理对照与实际应用链路、时区和 DNS 观察；不在无证据下报告"不会影响日常上网"。超时/错误先读状态再决定是否重试。绝不留半写的 `.tmp` 或把临时 lock 强行删。
+
+## 三个标准流程
+
+### 一个域名走指定节点
+
+确认是节点而非组；target 是组时需要在组的 Selector 上切并检查同组其他域名。先在 `read_config source=full` 和 `inspect_connections` 找更早的 DNS/IP/GEOIP/REJECT 规则以及旧连接。用 `preview_change {profile, action:"domain_node",domain:"www.example.test",target:"Node-A"}`。看 diff、警告及是否保留私有网段/本地直连、IPv6/TUN 状态。给用户看新增的一条 `DOMAIN` 和同账号的域名族；确认后 `apply_change`。若返回 `applied:false`，等用户允许在 UI 重载或配置可靠的 adapter，再验证；不能当热更新。新会话用同域名测试，旧连接可能还在旧节点；只有确切 ID 且用户同意时才关该单条。DNS/IPv4 路径与服务其他子域可能不走该节点：继续查域名族、IPv6、CDN、IP 直连与 QUIC，不编造成功结论。
+
+### 临时直连/全局诊断
+
+用户说临时直连，首选 `preview_change action:"domain_direct",target:"DIRECT"` 仅影响该域名。确要临时全局直连用 `set_mode {mode:"direct",temporary:true,confirm}`，明确它不持久且不保证 app 下次重载保留。服务刻意拒绝 GLOBAL；建议替代方案是明确命名的 Selector 加一个受控域名族规则，而不是打开全局。恢复 `set_mode {mode:"rule",temporary:true,confirm}`，检查 configs、规则与样本，必要时再在 UI 应用持久化候选。切换到 direct 只改变内核选路，系统代理和 TUN 仍可能捕获；不能说只影响某个进程。
+
+### 为什么不走代理
+
+从工具读：实际 mode；按顺序过滤 `inspect_rules`；组 `now` 与实际链路；随后 `inspect_connections`，选择真实相关连接的 `rule/rulePayload/chains/destination/metadata`。DNS 路径、IPv6、UDP/QUIC、浏览器连接池/代理插件、系统代理 vs TUN 是候选项。用服务自己可见的 IP/出口、新开连接及不启用代理的对照核对，不能只看一个公共 IP 探测网站。解析域可能得到不同 IP；仅按同一时间的 DNS 映射与目的 IP 关联，不能广搜无关账号或系统历史。若规则被 Merge/Script 改后，读 companion 而非无限加更细规则。先最小修复，再复测；输出证据和不确定性，不承诺所有浏览器完全一致。
+
+## 日上网安全与出口稳定性
+
+默认 `mode:rule`，`MATCH,DIRECT`；国内、直连、域名族优先，非国内才明确转出。显式私有 IPv4/IPv6 与 localhost/local 规则排最前，防止内网和本地模型/代理被捕获。禁用不必要 TUN，若要开 TUN，需要用户目的、单进程放行、内核配置和退出条件；TUN/系统代理变更会失去已有直连语义。更新配置不自动 `DELETE /connections`、不杀进程；原生 Reload 可能有短暂抖动且会重建连接。持久化规则修改只在需时应用；更多选择器修改用运行时 API，少 reload。避免把 LAN 或所有国内流量导入未知出口。
+
+为某服务固定域名族走特定节点；DNS 匹配同族，不走另一出口，保留业务所需正确解析。统一 IPv4/IPv6（是否关闭 `ipv6` 和 `dns.ipv6`，TUN `route-exclude-address`/IPv6 捕获），处理 QUIC/UDP、WebRTC 及浏览器既有连接。检查 IP、ASN、时区、语言证据与出口实际一致；语言时区不应凭空改成推断的地区，更不应伪造设备标识。固定节点可以影响会话期间的出口稳定性；节点池轮换、订阅刷新和健康检查自动换节点会打破约束。每次变更需用户确认，并接受延迟、单点故障、地区 CDN、规则复杂性和服务条款风险。边界：只做授权网络配置，不做指纹伪造。
+
+## 硬性禁止
+
+- 不直接写运行时 `config.yaml`（它由 App 生成）、不盲改 `profiles.yaml` 或订阅 `url`、不写写进仓库的 secret、不把完整 YAML 或异常栈未经脱敏发出去。
+- 不默认开 GLOBAL；不绕过用户确认调用破坏性工具，不自动选节点/关 TUN/停防火墙、不关闭所有连接、不运行 companion 的任意 JavaScript。
+- 不用错误工具的默认参数当作语义验证，不将 `preview_change` 成功视为 live applied、不将旧回滚票据用于新编辑、不在检测到文件竞争后删 lock 强写。
+- 不承诺永久出口一致、永远不中断或不留 DNS/WebRTC 泄漏。不要把观测单个测速端点当作通用于所有协议和服务。
+
+## 典型失败案例
+
+1. **旧连接仍用旧出口**：切换成功但第一个 HTTP 测试仍是旧 IP；旧 TLS 连接仍在池里。查该域名的连接时间/链，不关闭所有连接。必要时用户确认仅关已知 ID，并重新测试；不影响其他直连。
+2. **DNS 没改**：规则命中节点但系统或浏览器 DoH 走了另一个出口；检查 DNS 生效路径与 DNS 类别，分别记录证据；仅设 nameserver 不自动覆盖 Firefox 私有 DNS 或系统 DoH。
+3. **订阅合并压过自定义**：规则没生效，因为 Merge append 或 Script 重排；对比 live rules 与原规则，修改正确层并预览，不在顶层越插越多规则。
+4. **票据无效/超时**：预览后订阅刷新改了 profile，返回 `PREVIEW_CHANGED`；重新读、预览，不复用上一步票据。`TIMEOUT` 后先查日志/哈希，可能已写。
+5. **操作系统仍直连**：选择器和规则正确而实际出口没变；检查当前 app 的 `get_status`、系统代理是否真正安装、扩展/环境变量、TUN 与进程，而不是猜 port。
+6. **固定 IP 很难恢复**：绑死节点后宕机，用户指定允许备选和切换条件；fallback 自动换号不满足出口一致，尤其别用在登录/支付流程。需要明确可用性与一致性取舍。

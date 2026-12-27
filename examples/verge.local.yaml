@@ -1,0 +1,38 @@
+# Replace documentation_* addresses with your own authorized endpoints. No passwords.
+proxies:
+  - { name: Node-A, type: socks5, server: documentation_a.invalid, port: 1080 }
+  - { name: Node-B, type: socks5, server: documentation_b.invalid, port: 1080 }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: [Node-A, Node-B, DIRECT] }
+  - { name: Media, type: select, proxies: [Node-A, Node-B] }
+  - { name: Stable-Research, type: select, proxies: [Node-A] }
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - IP-CIDR6,fc00::/7,DIRECT,no-resolve
+  - IP-CIDR6,fe80::/10,DIRECT,no-resolve
+  - DOMAIN,localhost,DIRECT
+  - DOMAIN-SUFFIX,local,DIRECT
+  - DOMAIN-SUFFIX,lan,DIRECT
+  - DOMAIN,research.example.test,Stable-Research
+  - DOMAIN,www.example.test,DIRECT
+  - DOMAIN,media.example.test,Media
+  - MATCH,DIRECT
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  listen: 127.0.0.1:1053
+  nameserver:
+    - 192.0.2.53
+  direct-nameserver:
+    - 192.0.2.53
+  respect-rules: false
+mode: rule
+ipv6: false
+unified-delay: true
+allow-lan: false
+mixed-port: 7897
