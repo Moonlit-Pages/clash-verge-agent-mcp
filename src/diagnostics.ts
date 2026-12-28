@@ -45,7 +45,7 @@ export async function resolveControllerClient(
     || (process.env.CLASH_VERGE_NAMED_PIPE ? `pipe:${process.env.CLASH_VERGE_NAMED_PIPE}` : undefined)
     || (process.env.CLASH_VERGE_UNIX_SOCKET ? `unix:${process.env.CLASH_VERGE_UNIX_SOCKET}` : undefined);
 
-  let discoveredEndpoint: string | undefined;
+  const discoveredCandidates: string[] = [];
   let discoveredSecret: string | undefined;
   if (!explicitEndpoint || !process.env.CLASH_VERGE_SECRET) {
     for (const fname of ["clash-verge.yaml", "config.yaml"]) {
@@ -56,24 +56,45 @@ export async function resolveControllerClient(
       if (!discoveredSecret && typeof data.secret === "string" && data.secret.length > 0) {
         discoveredSecret = data.secret;
       }
-      if (!discoveredEndpoint) {
+      if (!explicitEndpoint) {
         if (process.platform === "win32" && typeof data["external-controller-pipe"] === "string" && /^\\\\\.\\pipe\\[A-Za-z0-9._-]+$/.test(data["external-controller-pipe"])) {
-          discoveredEndpoint = `pipe:${data["external-controller-pipe"]}`;
-        } else if (process.platform !== "win32" && typeof data["external-controller-unix"] === "string" && data["external-controller-unix"].startsWith("/")) {
-          discoveredEndpoint = `unix:${data["external-controller-unix"]}`;
-        } else if (isSafeLoopbackController(data["external-controller"])) {
-          discoveredEndpoint = data["external-controller"];
+          const ep = `pipe:${data["external-controller-pipe"]}`;
+          if (!discoveredCandidates.includes(ep)) discoveredCandidates.push(ep);
+        }
+        if (process.platform !== "win32" && typeof data["external-controller-unix"] === "string" && data["external-controller-unix"].startsWith("/")) {
+          const ep = `unix:${data["external-controller-unix"]}`;
+          if (!discoveredCandidates.includes(ep)) discoveredCandidates.push(ep);
+        }
+        if (isSafeLoopbackController(data["external-controller"])) {
+          const ep = data["external-controller"];
+          if (!discoveredCandidates.includes(ep)) discoveredCandidates.push(ep);
         }
       }
-      if (discoveredEndpoint && discoveredSecret) break;
     }
   }
 
-  const finalEndpoint = explicitEndpoint || discoveredEndpoint || "127.0.0.1:9097";
   const secret = process.env.CLASH_VERGE_SECRET || discoveredSecret;
+  if (!explicitEndpoint && discoveredCandidates.length > 1) {
+    for (let i = 0; i < discoveredCandidates.length; i++) {
+      const ep = discoveredCandidates[i];
+      const candidateClient = new MihomoClient({ endpoint: ep, secret, timeout: Math.min(timeout, 2500), signal });
+      const transport = candidateClient.namedPipe ? "pipe" : candidateClient.unixSocket ? "unix" : "http";
+      if (i === discoveredCandidates.length - 1) {
+        return { client: new MihomoClient({ endpoint: ep, secret, timeout, signal }), transport, autoDiscovered: true };
+      }
+      try {
+        await candidateClient.get("/version");
+        return { client: new MihomoClient({ endpoint: ep, secret, timeout, signal }), transport, autoDiscovered: true };
+      } catch {
+        // EACCES on SYSTEM-owned pipe or offline primary IPC -> fall back to loopback HTTP candidate
+      }
+    }
+  }
+
+  const finalEndpoint = explicitEndpoint || discoveredCandidates[0] || "127.0.0.1:9097";
   const c = new MihomoClient({ endpoint: finalEndpoint, secret, timeout, signal });
   const transport = c.namedPipe ? "pipe" : c.unixSocket ? "unix" : "http";
-  return { client: c, transport, autoDiscovered: !explicitEndpoint && Boolean(discoveredEndpoint) };
+  return { client: c, transport, autoDiscovered: !explicitEndpoint && discoveredCandidates.length > 0 };
 }
 
 export function ensurePublicHostname(value: string): string {

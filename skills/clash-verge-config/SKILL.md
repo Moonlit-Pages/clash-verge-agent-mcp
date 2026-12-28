@@ -66,6 +66,7 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 - 不默认开 GLOBAL；不绕过用户确认调用破坏性工具，不自动选节点/关 TUN/停防火墙、不关闭所有连接、不运行 companion 的任意 JavaScript。
 - 不用错误工具的默认参数当作语义验证，不将 `preview_change` 成功视为 live applied、不将旧回滚票据用于新编辑、不在检测到文件竞争后删 lock 强写。
 - 不承诺永久出口一致、永远不中断或不留 DNS/WebRTC 泄漏。不要把观测单个测速端点当作通用于所有协议和服务。
+- **Windows Defender 防误报硬性约束（防 `Trojan:Win32/ClickFix` 拦截）**：**严禁**在命令行使用单行 PowerShell 内联脚本（here-string 管道写盘并立即启动 `node` / `python`）去手工读取 `config.yaml` 的 `secret` 或调用 `curl.exe` 探测控制器——这种“命令行内联释放脚本 + 读本地凭据 + 发起网络/子进程请求”的行为模式会直接触发 Windows Defender AMSI 的 `ClickFix` 启发式木马拦截！所有 DNS 查询、节点测速、出口路由验证、日志查看、漂移对比与配套层巡检**必须且只需直接调用内置的只读 MCP 工具**（`query_dns`、`test_delay`、`verify_route`、`read_logs`、`diff_runtime`、`audit_companions`、`inspect_connections`、`inspect_geodata`）或运行 `node dist/cli.js --doctor`。
 
 ## 典型失败案例
 

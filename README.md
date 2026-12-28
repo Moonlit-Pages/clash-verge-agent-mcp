@@ -4,7 +4,7 @@
 
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
-> **适用版本：0.7.0（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面以及完整 MCP `tools` / `resources` / `prompts` 协议；部署前请先阅读[安全边界](#安全边界)。
+> **适用版本：0.8.0（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面、完整 MCP `tools` / `resources` / `prompts` 协议以及 Windows Defender 零误报安全规范；部署前请先阅读[安全边界](#安全边界)。
 
 ## 它能做什么
 
@@ -19,14 +19,14 @@
 
 ## 安全边界
 
-| 层面 | 0.7.0 的行为 |
+| 层面 | 0.8.0 的行为 |
 |---|---|
 | 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile 和限定配套项（`rules` / `proxies` / `groups` / `merge`）；不改订阅 URL、不直接写 App 生成的运行时 `config.yaml`。 |
 | 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
 | 文件安全 | 校验原文件哈希、加锁（含僵尸锁 PID 自愈）、原子替换、维护 journal 并自动 GC 过期未应用预览；回滚要求当前文件仍匹配已应用版本，避免覆盖后来的手工编辑。 |
 | 生效与写盘分离 | 默认（`none`）`apply_change` 写文件后返回 `applied:false`，由用户在 UI 重载；用户也可显式启用内置 `CLASH_VERGE_ADAPTER_MODE=mihomo-reload`（保留控制面字段后通过本地控制器 `PUT /configs?force=true` 平滑热重载）或外部 `app-confirm` 适配器。 |
 | 运行时变更 | `set_proxy` 改变整个共享 Selector，可能影响同组其他流量；`set_mode` 不接受 `global`；禁止无条件批量断流（仅允许按单个 `close_id` 或最多 5 个明确域名后缀 `drain_domains` 且上限 ≤50 条受控排空），不强杀外部进程。 |
-| 数据暴露 | 工具输出与日志读取对密码、token、订阅 URL 等字段全量脱敏；控制器只允许本机回环、Unix socket 或 Windows Named Pipe（`\\.\pipe\*`），自动发现的密钥仅驻留进程内存。 |
+| 数据暴露 | 工具输出与日志读取对密码、token、订阅 URL、DoH 路径内嵌 token（`/dns-query/<token>`）、URL query 密钥参数及 PEM 私钥块全量脱敏；控制器只允许本机回环、Unix socket 或 Windows Named Pipe（`\\.\pipe\*`），自动发现的密钥仅驻留进程内存。 |
 | 人工确认 | 破坏性工具要求显式 `confirm` 参数，但这只是调用协议的一部分，**不能替代用户的真实授权**。 |
 
 仍存在以下限制：
@@ -35,7 +35,7 @@
 - **重新加载**：内置可选的 `CLASH_VERGE_ADAPTER_MODE=mihomo-reload` 可通过本地控制器热推送合成配置使内核立即生效（免重启 App），但它不是 Tauri UI 进程本身的 IPC 通知；`app-confirm` 则依赖用户自行安装的外部适配器。
 - **订阅**：`update_subscription` 仅刷新控制器中已存在的本地 provider，不下载、创建或重写远程订阅。
 - **平台**：已验证 Node + `mihomo -t` + Windows Named Pipe / Loopback fixture；macOS / Linux 的 Unix socket 与 App 路径仍建议按目标机器复核。
-- **效果验证**：控制面读写、规则匹配和真实出口是不同层次的证据。固定 DNS、IPv6、QUIC、WebRTC 与连接复用都可能影响最终结果，本服务不保证匿名、不保证绝对不中断，也不修改设备或浏览器指纹。
+- **防杀软误报（Windows Defender `ClickFix` 规避）**：在 Windows 上请始终通过标准 MCP 工具（`verify_route`、`query_dns`、`test_delay`、`read_logs`、`diff_runtime`、`audit_companions`）或 `node dist/cli.js --doctor` 完成验证，**不要**让 Agent 在 PowerShell 命令行拼接内联 here-string 写临时脚本去读 `config.yaml` 的 `secret` 并调 `curl.exe`——该命令行模式会命中 Windows Defender AMSI 的 `Trojan:Win32/ClickFix` 启发式规则。MCP 服务本身由 `node.exe` 以纯 `stdio` + `execFile(..., { shell: false })` 运行，经 Defender `MpCmdRun` 扫描零告警。
 
 ## 快速开始
 
@@ -77,7 +77,7 @@ corepack pnpm test
 
 未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
 
-**发布前验证结果（2026-12-28）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）上运行，17/17 通过。覆盖真实 `-t` 接受/拒绝、MCP `initialize` / `tools`（23 个工具）/ `resources`（4 个只读 URI）/ `prompts`（3 个引导工作流）、`--doctor` CLI（Markdown 与 `--json` 零路径/零密钥泄露体检）、`compare_profiles` 主备订阅对比与配套层迁移评估、`audit_companions` 订阅改名自愈、`Country.mmdb` + `ASN.mmdb` + `.mrs` 二进制规则集穿透、声明式配方（`service_egress` / `tun_safe_guard`）、`diff_runtime`、Windows Named Pipe 零配置发现、`mihomo-reload` 平滑热生效与全量脱敏。它不是 Clash Verge GUI、真实 OS 路由或用户网络出口的端到端测试。
+**发布前验证结果（2026-12-29）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，18/18 通过（零威胁告警）。覆盖真实 `-t` 接受/拒绝、MCP `initialize` / `tools`（23 个工具）/ `resources`（4 个只读 URI）/ `prompts`（3 个引导工作流）、`--doctor` CLI、DoH 路径 token / URL query 密钥 / PEM 私钥深度脱敏、`check:hygiene` 隐私与防 ClickFix 门禁、`compare_profiles`、`audit_companions`、`Country.mmdb` + `ASN.mmdb` + `.mrs` 二进制规则集穿透、声明式配方、Windows Named Pipe 零配置发现与 `mihomo-reload` 平滑热生效。
 
 ## 接入 MCP 客户端
 

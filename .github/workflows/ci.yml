@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build, Hygiene & Real-Mihomo Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            mihomo_asset: mihomo-linux-amd64-v1.19.20.gz
+            bin_name: mihomo
+          - os: windows-latest
+            mihomo_asset: mihomo-windows-amd64-v1.19.20.zip
+            bin_name: mihomo.exe
+          - os: macos-latest
+            mihomo_asset: mihomo-darwin-arm64-v1.19.20.gz
+            bin_name: mihomo
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable Corepack & install dependencies
+        shell: bash
+        run: |
+          corepack enable
+          corepack pnpm install --frozen-lockfile
+
+      - name: Repository hygiene & anti-ClickFix check
+        shell: bash
+        run: node scripts/check-hygiene.mjs
+
+      - name: Download pinned mihomo core for real -t deep-tests
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/mihomo-bin"
+          URL="https://github.com/MetaCubeX/mihomo/releases/download/v1.19.20/${{ matrix.mihomo_asset }}"
+          curl -fsSL "$URL" -o "$RUNNER_TEMP/mihomo-bin/archive"
+          if [[ "${{ matrix.mihomo_asset }}" == *.zip ]]; then
+            unzip -q "$RUNNER_TEMP/mihomo-bin/archive" -d "$RUNNER_TEMP/mihomo-bin"
+            FOUND="$(find "$RUNNER_TEMP/mihomo-bin" -name '*.exe' | head -n 1)"
+            mv "$FOUND" "$RUNNER_TEMP/mihomo-bin/${{ matrix.bin_name }}"
+          else
+            gunzip -c "$RUNNER_TEMP/mihomo-bin/archive" > "$RUNNER_TEMP/mihomo-bin/${{ matrix.bin_name }}"
+            chmod +x "$RUNNER_TEMP/mihomo-bin/${{ matrix.bin_name }}"
+          fi
+
+      - name: Build & run integration tests with real mihomo core
+        shell: bash
+        env:
+          CLASH_VERGE_TEST_MIHOMO: ${{ runner.temp }}/mihomo-bin/${{ matrix.bin_name }}
+        run: |
+          corepack pnpm build
+          node --test test/*.test.mjs

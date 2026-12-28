@@ -1001,3 +1001,27 @@ test("v0.7.0: --doctor CLI (Markdown & JSON privacy), MCP resources/prompts prot
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v0.8.0: deep redaction (DoH path tokens, URL query secrets, PEM private keys) & anti-ClickFix repository hygiene gate",async()=>{
+  const sample={
+    doh:"https://resolver.example.test:10455/dns-query/SecretDoHPathToken987654",
+    subUrl:"https://sub.example.test/api/v1/client/subscribe?token=SubSecretToken12345&flag=meta",
+    pem:["-----BEGIN","PRIVATE KEY-----","\nFAKE_UNIT_TEST_KEY_PAYLOAD\n","-----END","PRIVATE KEY-----"].join(" ").replace(" \n","\n").replace("\n ","\n"),
+    wg:"private-key: WgSuperSecretKeyValue12345=",
+  };
+  const redactedStr=JSON.stringify(redact(sample));
+  assert.doesNotMatch(redactedStr,/SecretDoHPathToken987654|SubSecretToken12345|FAKE_UNIT_TEST_KEY_PAYLOAD|WgSuperSecretKeyValue12345/);
+  assert.match(redactedStr,/\/dns-query\/\[REDACTED\]/);
+  assert.match(redactedStr,/token=\[REDACTED\]/);
+  assert.match(redactedStr,/\[REDACTED-PRIVATE-KEY\]/);
+
+  // Verify repository hygiene & anti-ClickFix check passes
+  const hygiene=await new Promise((res,rej)=>{
+    const p=spawn(process.execPath,[path.join(repo,"scripts","check-hygiene.mjs")],{cwd:repo});
+    let out="",err="";
+    p.stdout.on("data",d=>out+=d.toString("utf8"));
+    p.stderr.on("data",d=>err+=d.toString("utf8"));
+    p.on("exit",code=>res({code,out,err}));
+    p.on("error",rej);
+  });
+  assert.equal(hygiene.code,0,hygiene.out+hygiene.err);
+});

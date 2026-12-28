@@ -1,13 +1,19 @@
 const secretKey = /^(secret|password|passwd|token|authorization|proxy-authorization|private-key|api[-_]?key|webdav-password|webdav-username|uuid|pre-shared-key|auth-str|auth|psk|username)$/i;
 const credential = /\bBearer\s+[^\s"']+/gi;
-const keyed = /((?:secret|password|passwd|token|uuid|auth[-_](?:str|key)|webdav[-_]password)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi;
+const keyed = /((?:secret|password|passwd|token|uuid|auth[-_](?:str|key)|webdav[-_]password|private[-_]key|pre[-_]shared[-_]key)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi;
+const dohPathToken = /(\bhttps?:\/\/[^\s"'#?]+\/dns-query\/)[A-Za-z0-9._~-]{8,}/gi;
+const urlQuerySecret = /([?&](?:token|access_token|api_key|apikey|key|auth|secret|password|passwd|sign|signature|sig|jwt)=)[^&#\s"']+/gi;
+const pemPrivateKey = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 
 /** Prefer credentials at the parser level. This is the boundary for arbitrary diagnostics. */
 export function redactText(input: unknown, limit = 6000): string {
   const s = (typeof input === "string" ? input : String(input ?? ""))
+    .replace(pemPrivateKey, "[REDACTED-PRIVATE-KEY]")
     .replace(credential, "Bearer [REDACTED]")
     .replace(keyed, "$1[REDACTED]")
-    .replace(/\b(?:https?|socks5?h?):\/\/[^\s/@:]+:[^\s/@]+@/gi, "[REDACTED-URL]");
+    .replace(/\b(?:https?|socks5?h?):\/\/[^\s/@:]+:[^\s/@]+@/gi, "[REDACTED-URL]")
+    .replace(dohPathToken, "$1[REDACTED]")
+    .replace(urlQuerySecret, "$1[REDACTED]");
   return s.length > limit ? s.slice(0, limit) + " [truncated]" : s;
 }
 
