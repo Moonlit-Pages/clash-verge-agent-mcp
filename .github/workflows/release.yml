@@ -21,7 +21,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
 
       - name: Enable Corepack & install dependencies
@@ -47,7 +47,7 @@ jobs:
           node --test test/*.test.mjs
           npm pack --dry-run
 
-      - name: Publish to npm with SLSA Provenance (when NPM_TOKEN or OIDC is active)
+      - name: Publish to npm with SLSA Provenance (OIDC Trusted Publisher or NPM_TOKEN)
         run: |
           PKG_VER="$(node -p "require('./package.json').version")"
           PUBLISHED_VER="$(npm view clash-verge-agent-mcp@"$PKG_VER" version 2>/dev/null || true)"
@@ -56,8 +56,9 @@ jobs:
           elif [ -n "${NODE_AUTH_TOKEN:-}" ]; then
             npm publish --provenance --access public
           else
-            echo "NPM_TOKEN not set; attempting keyless OIDC Trusted Publisher..."
-            npm publish --provenance --access public || echo "Configure NPM_TOKEN or npm Trusted Publisher to publish new versions."
+            rm -f "${NPM_CONFIG_USERCONFIG:-}"
+            unset NPM_CONFIG_USERCONFIG NODE_AUTH_TOKEN
+            npm publish --provenance --access public
           fi
 
       - name: Publish to Official MCP Registry via GitHub OIDC (after npm publish)
