@@ -1,6 +1,6 @@
 {
   "name": "clash-verge-agent-mcp",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Review-first MCP configuration control for Clash Verge Rev, with guarded runtime controls over local mihomo sockets.",
   "type": "module",
   "bin": { "clash-verge-agent-mcp": "dist/cli.js" },

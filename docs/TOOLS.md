@@ -32,6 +32,7 @@
 | `diff_runtime` | 可选 `profile` 及控制器覆盖参数 | `inSync,reloadRecommended,counts,settingDrifts[],groups{onlyOnDisk,onlyInRuntime,memberMismatches,degradedAutomaticGroups},rules{headAligned,pendingOnDiskSample,onlyInRuntimeSample}` | 控制器不可达或 profile 不存在 |
 | `audit_companions` | 可选 `profile` | `healthy,inventory,issues{danglingGroupMembers,danglingGroupProviders,danglingRules,shadowedRules,danglingDnsRefs,droppedProviderPolicies},suggestedPreviewArgs` | profile 不存在或非 local/remote 宿主 |
 | `audit_ip_leak` | 可选 `profile,target_group,extra_domains[]` 及控制器覆盖参数 | `leakDetected,posture{tunEnabled,strictRoute,dnsEnhancedMode},vectors[],leakedSites[],suggestedPreviewArgs` | 控制器离线或非法域名 |
+| `audit_captcha_friction` | 可选 `profile,browsing_group` 及控制器覆盖参数 | `frictionDetected,browsingPosture{activeBrowsingLeaf,dnsIpv6Enabled,availableResidentialNodes[]},vectors[],challengeRoutes[],suggestedPreviewArgs` | 控制器离线或 profile 不存在 |
 | `compare_profiles` | ★ `target_profile`，可选 `base_profile`（默认当前 profile） | `baseProfile,targetProfile`（节点数/地区分布/DNS 摘要）及 `comparison{sharedGroups,groupsMissingInTarget,groupsAddedInTarget,companionMigration}` | 源或目标 profile 不存在、与自身对比 |
 | `update_subscription` ★破坏性 | `type:"remote", provider, confirm`，可选 `action:"update"|"healthcheck"` | `updated, healthcheck, provider, restoredGroups, missingSelections` 与 selection 快照 | 未关联 profile、provider 不存在、缺确认、控制器失败；仅已存在的本地 provider。刷新可能换 endpoints，不对任意订阅 URL 发网络请求 |
 | `adapter_status` | 无 | `mode,configured,contract` | 无；当前默认 `none`，不是可应用状态的保证 |

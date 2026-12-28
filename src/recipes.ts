@@ -63,7 +63,6 @@ const SERVICE_CATALOG: Record<string, ServiceCatalogEntry> = {
       `DOMAIN-SUFFIX,gstatic.com,${g}`,
       `DOMAIN-SUFFIX,googleusercontent.com,${g}`,
       `DOMAIN-SUFFIX,gmail.com,${g}`,
-      `DOMAIN-SUFFIX,recaptcha.net,${g}`,
       `DOMAIN-SUFFIX,ampproject.org,${g}`,
     ],
     fallbackDomains: [
@@ -209,6 +208,21 @@ const SERVICE_CATALOG: Record<string, ServiceCatalogEntry> = {
     ],
   },
 };
+
+export const CAPTCHA_CHALLENGE_PROBES = [
+  "challenges.cloudflare.com",
+  "hagen.challenges.cloudflare.com",
+  "static.cloudflareinsights.com",
+  "client-api.arkoselabs.com",
+  "arkoselabs.com",
+  "funcaptcha.com",
+  "hcaptcha.com",
+  "newassets.hcaptcha.com",
+  "recaptcha.net",
+  "www.recaptcha.net",
+];
+
+export const RESIDENTIAL_NODE_RE = /家宽|home|residential|isp|原生|hinet|hkt/i;
 
 export const DEFAULT_IP_CHECK_PROBES = [
   "whatismyip.com",
@@ -424,7 +438,74 @@ export async function expandPolicyRecipe(
     };
   }
 
-  throw new Error(`Unknown recipe '${recipeName}'. Supported recipes: service_egress, tun_safe_guard.`);
+  if (recipeName === "cloudflare_human_friendly") {
+    const browsingGroup = String(spec.browsing_group ?? "Proxy").trim();
+    if (!browsingGroup || !/^[A-Za-z0-9_\u4e00-\u9fa5 -]{1,80}$/.test(browsingGroup)) {
+      throw new Error("cloudflare_human_friendly requires a valid browsing_group.");
+    }
+    const removeConflictRules: string[] = Array.isArray(spec.remove_conflict_rules)
+      ? spec.remove_conflict_rules.map((r: unknown) => String(r ?? "").trim()).filter(Boolean)
+      : [];
+    const challengeRules = [
+      `DOMAIN-SUFFIX,challenges.cloudflare.com,${browsingGroup}`,
+      `DOMAIN-SUFFIX,cloudflareinsights.com,${browsingGroup}`,
+      `DOMAIN-SUFFIX,arkoselabs.com,${browsingGroup}`,
+      `DOMAIN-SUFFIX,funcaptcha.com,${browsingGroup}`,
+      `DOMAIN-SUFFIX,hcaptcha.com,${browsingGroup}`,
+      `DOMAIN-SUFFIX,recaptcha.net,${browsingGroup}`,
+    ];
+    const changes: Record<string, any>[] = [];
+
+    if (typeof spec.residential_group_name === "string" && spec.residential_group_name.trim()) {
+      const rName = spec.residential_group_name.trim();
+      changes.push({
+        companion: "groups",
+        action: "upsert_group",
+        group_spec: {
+          name: rName,
+          type: spec.group_type ?? "fallback",
+          filter_regex: typeof spec.filter_regex === "string" && spec.filter_regex
+            ? spec.filter_regex
+            : "家宽|home|residential|原生|HKT|HiNet",
+          url: "https://www.gstatic.com/generate_204",
+          interval: 300,
+          timeout: 5000,
+          lazy: false,
+        },
+      });
+    }
+
+    if (removeConflictRules.length > 0) {
+      changes.push({
+        companion: "rules",
+        action: "remove_rules",
+        rules: removeConflictRules,
+      });
+    }
+    changes.push({
+      companion: "rules",
+      action: "prepend_rules",
+      rules: challengeRules,
+    });
+
+    if (spec.prefer_ipv4_dns !== false) {
+      changes.push({
+        companion: "merge",
+        action: "configure_dns",
+        preserve_provider_dns: true,
+        dns: {
+          ipv6: false,
+        },
+      });
+    }
+
+    return {
+      changes,
+      label: `recipe:cloudflare_human_friendly (unify challenge domains -> ${browsingGroup}, dns.ipv6=false)`,
+    };
+  }
+
+  throw new Error(`Unknown recipe '${recipeName}'. Supported recipes: service_egress, tun_safe_guard, cloudflare_human_friendly.`);
 }
 
 function canonicalizeRuleType(rawType: string): string {

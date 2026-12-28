@@ -22,13 +22,13 @@ import {
   type GeoSiteIndex,
 } from "./geodata.js";
 import { handleFlushDnsCache, handleInspectRuntimeMetrics, handleListBackups, handleQueryDns, handleReadLogs, handleSelectorSnapshot, handleSubscriptionQuota, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
-import { computeRuntimeDiff, DEFAULT_IP_CHECK_PROBES, expandPolicyRecipe } from "./recipes.js";
+import { CAPTCHA_CHALLENGE_PROBES, computeRuntimeDiff, DEFAULT_IP_CHECK_PROBES, expandPolicyRecipe, RESIDENTIAL_NODE_RE } from "./recipes.js";
 import { extractMmdbSummary, loadMmdb, loadMrsFile, lookupMmdbIp, mrsDomainSetMatches, mrsIpCidrSetMatches, type MmdbDatabase, type MrsRuleSet } from "./mmdb_mrs.js";
 import { handleAuditCompanions } from "./audit.js";
 import { handleCompareProfiles } from "./doctor.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "compare_profiles" | "update_subscription" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "compare_profiles", "update_subscription", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "compare_profiles" | "update_subscription" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "compare_profiles", "update_subscription", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -1010,6 +1010,138 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
             rules: fixRules,
           }
         : null,
+    };
+  }
+  if (name === "audit_captcha_friction") {
+    const idx = await out.profileIndex();
+    const sel = pid(v.profile) || idx.current;
+    if (!sel) throw new Error("No current profile; call list_profiles.");
+    const hostItem = idx.items.find((i: any) => i.uid === sel);
+    const rendered = await synthesizeVergeRender(out, idx, sel, new Map());
+    const synthData = rendered ? parseConfig(rendered.yaml).data : (await out.readProject(sel)).data;
+    const c = await client(out, v, signal);
+    const [liveConfigs, liveRulesResp, liveProxiesResp] = await Promise.all([
+      c.get("/configs"),
+      c.get("/rules"),
+      c.get("/proxies"),
+    ]);
+    const rules: any[] = Array.isArray(liveRulesResp?.rules) ? liveRulesResp.rules : [];
+    const proxiesMap = object(liveProxiesResp?.proxies);
+    const [geo, ruleSets] = await Promise.all([
+      loadGeoSite(out.paths.root),
+      loadProfileRuleSets(out, sel),
+    ]);
+
+    const resolveChainLeaf = (startTarget: string): { finalOutbound: string; chain: string[] } => {
+      const chain: string[] = [startTarget];
+      let cur = startTarget;
+      for (let depth = 0; depth < 8; depth++) {
+        if (["DIRECT", "REJECT", "REJECT-DROP", "PASS"].includes(cur)) break;
+        const g = proxiesMap[cur];
+        if (!g || typeof g.now !== "string" || !g.now) break;
+        chain.push(g.now);
+        cur = g.now;
+      }
+      return { finalOutbound: cur, chain };
+    };
+
+    const matchRule = [...rules].reverse().find((r) => String(r?.type ?? "").toUpperCase() === "MATCH" && !r.extra?.disabled);
+    const defaultBrowsingTarget = typeof v.browsing_group === "string" && v.browsing_group.trim()
+      ? v.browsing_group.trim()
+      : (proxiesMap["Proxy"] ? "Proxy" : (matchRule?.proxy || "Proxy"));
+    const browsingResolved = resolveChainLeaf(defaultBrowsingTarget);
+    const matchResolved = resolveChainLeaf(matchRule?.proxy || defaultBrowsingTarget);
+
+    const challengeRoutes = CAPTCHA_CHALLENGE_PROBES.map((dom) => {
+      const hit = rules.find((r) => !r.extra?.disabled && runtimeRuleMatchesTarget(r, dom, undefined, geo, undefined, undefined, undefined, ruleSets.sets));
+      const target = hit?.proxy ?? "DIRECT";
+      const resolved = resolveChainLeaf(target);
+      return {
+        domain: dom,
+        ruleIndex: hit?.index ?? null,
+        ruleType: hit?.type ?? null,
+        rulePayload: hit?.payload ?? null,
+        target,
+        finalOutbound: resolved.finalOutbound,
+        matchesBrowsingGroup: target === defaultBrowsingTarget || (target === (matchRule?.proxy ?? "") && resolved.finalOutbound === browsingResolved.finalOutbound),
+        matchesBrowsingLeaf: resolved.finalOutbound === matchResolved.finalOutbound,
+      };
+    });
+
+    const splitDomains = challengeRoutes.filter((r) => r.target !== defaultBrowsingTarget && r.target !== (matchRule?.proxy ?? defaultBrowsingTarget));
+    const leafMismatchDomains = challengeRoutes.filter((r) => !r.matchesBrowsingLeaf);
+
+    const allProxyNames: string[] = [
+      ...(Array.isArray(synthData.proxies) ? synthData.proxies.map((p: any) => p?.name) : []),
+    ].filter((n): n is string => typeof n === "string" && n.length > 0);
+    const residentialNodes = allProxyNames.filter((n) => RESIDENTIAL_NODE_RE.test(n));
+    const currentBrowsingIsResidential = RESIDENTIAL_NODE_RE.test(matchResolved.finalOutbound);
+
+    const dnsObj = object(synthData.dns);
+    const dnsIpv6Enabled = dnsObj.ipv6 === true || (dnsObj.ipv6 === undefined && liveConfigs?.ipv6 === true);
+
+    // Inspect rules companion for hardcoded narrow challenge rules pinned to non-browsing groups
+    let conflictCompanionRules: string[] = [];
+    if (hostItem?.option?.rules) {
+      const rc = await out.relatedProfile(hostItem.option.rules).catch(() => undefined);
+      const prepend: string[] = Array.isArray(rc?.data?.prepend) ? rc!.data.prepend : [];
+      conflictCompanionRules = prepend.filter((r) =>
+        typeof r === "string"
+        && /challenges\.cloudflare\.com|cloudflareinsights\.com|arkoselabs\.com|hcaptcha\.com|recaptcha\.net/i.test(r)
+        && !r.endsWith(`,${defaultBrowsingTarget}`),
+      );
+    }
+
+    const vectors: Array<{ code: string; severity: "high" | "medium" | "info"; detail: string; remediation: string }> = [];
+    if (splitDomains.length > 0) {
+      vectors.push({
+        code: "CHALLENGE_SPLIT_EGRESS",
+        severity: leafMismatchDomains.length > 0 ? "high" : "medium",
+        detail: `${splitDomains.length} CAPTCHA/Turnstile domains (${splitDomains.slice(0, 4).map((x) => `${x.domain}->${x.target}`).join(", ")}) are pinned to a different group than general browsing ('${defaultBrowsingTarget}' -> '${matchResolved.finalOutbound}'). Whenever general browsing uses another node, Cloudflare Turnstile sees two different IPs between the website and the challenge iframe, triggering endless verification loops.`,
+        remediation: `Route all challenge domains (*.challenges.cloudflare.com, arkoselabs, hcaptcha, recaptcha) to '${defaultBrowsingTarget}' via recipe='cloudflare_human_friendly'.`,
+      });
+    }
+    if (dnsIpv6Enabled) {
+      vectors.push({
+        code: "DUAL_STACK_IPV6_CHALLENGE_DRIFT",
+        severity: "medium",
+        detail: "dns.ipv6 is enabled. Proxy nodes often egress IPv4 and IPv6 on different datacenter ASNs/colos; Happy Eyeballs switching between v4 and v6 invalidates Cloudflare cf_clearance IP bindings.",
+        remediation: "Set dns.ipv6: false in merge companion so proxied HTTPS traffic consistently uses IPv4.",
+      });
+    }
+    if (!currentBrowsingIsResidential && residentialNodes.length > 0) {
+      vectors.push({
+        code: "DATACENTER_DEFAULT_EGRESS",
+        severity: "medium",
+        detail: `General browsing currently exits via datacenter node '${matchResolved.finalOutbound}', while your subscription includes ${residentialNodes.length} residential/ISP nodes (${residentialNodes.join(", ")}) with much higher Cloudflare trust scores.`,
+        remediation: "Create a Residential-Home fallback group (or select a residential node on 'Proxy') for daily web browsing while keeping ChatGPT/Google on US-Fallback.",
+      });
+    }
+
+    return {
+      profile: sel,
+      frictionDetected: vectors.length > 0,
+      browsingPosture: {
+        browsingGroup: defaultBrowsingTarget,
+        matchTarget: matchRule?.proxy ?? null,
+        activeBrowsingLeaf: matchResolved.finalOutbound,
+        activeLeafIsResidential: currentBrowsingIsResidential,
+        dnsIpv6Enabled,
+        availableResidentialNodes: residentialNodes,
+      },
+      vectors,
+      challengeRoutes,
+      conflictCompanionRules,
+      suggestedPreviewArgs: {
+        profile: sel,
+        recipe: "cloudflare_human_friendly",
+        recipe_spec: {
+          browsing_group: defaultBrowsingTarget,
+          ...(residentialNodes.length > 0 ? { residential_group_name: "Residential-Auto" } : {}),
+          ...(conflictCompanionRules.length > 0 ? { remove_conflict_rules: conflictCompanionRules } : {}),
+          prefer_ipv4_dns: true,
+        },
+      },
     };
   }
   if (name === "compare_profiles") {

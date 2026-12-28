@@ -37,7 +37,7 @@ export class MihomoClient {
     }
   }
   async request(method: string, endpoint: string, payload?: unknown): Promise<any> {
-    if (!/^\/[a-zA-Z0-9._\/%~-]*(?:\?[a-zA-Z0-9._&=%+:~-]*)?$/.test(endpoint) || endpoint.includes("..") || endpoint.startsWith("//")) throw new ControllerError("INVALID_ENDPOINT", "Refusing malformed controller endpoint.");
+    if (!/^\/[a-zA-Z0-9._\/%~!$'()*+,;=:@-]*(?:\?[a-zA-Z0-9._&=%+:~!$'()*+,;=@-]*)?$/.test(endpoint) || endpoint.includes("..") || endpoint.startsWith("//")) throw new ControllerError("INVALID_ENDPOINT", "Refusing malformed controller endpoint.");
     if (this.unixSocket) {
       const stat = await lstat(this.unixSocket).catch(() => null);
       if (!stat?.isSocket() && !stat?.isSymbolicLink()) throw new ControllerError("IPC_UNAVAILABLE", "Configured Unix controller socket is absent.");

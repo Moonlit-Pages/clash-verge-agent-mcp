@@ -4,15 +4,19 @@ import { callTool, runSummary, toolNames, type ToolName } from "./intent.js";
 import { resolvePaths, Vault } from "./safety.js";
 
 export function createServer(vault = new Vault(resolvePaths())) {
-  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "1.1.0" });
+  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "1.2.0" });
   const readConfig = z.object({
     profile: z.string().optional(), controller: z.string().optional(), unix_socket: z.string().optional(), named_pipe: z.string().optional(),
   });
   const actionEnum = z.enum(["domain_direct", "domain_node", "offload_process", "lan_guard", "upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
-  const recipeEnum = z.enum(["service_egress", "tun_safe_guard"]);
+  const recipeEnum = z.enum(["service_egress", "tun_safe_guard", "cloudflare_human_friendly"]);
   const recipeSpecSchema = z.object({
     services: z.array(z.string().min(1).max(64)).min(1).max(12).optional(),
     group_name: z.string().min(1).max(80).optional(),
+    browsing_group: z.string().min(1).max(80).optional(),
+    residential_group_name: z.string().min(1).max(80).optional(),
+    remove_conflict_rules: z.array(z.string().min(1).max(200)).max(30).optional(),
+    prefer_ipv4_dns: z.boolean().optional(),
     group_type: z.enum(["fallback", "url-test", "select", "load-balance"]).optional(),
     proxies: z.array(z.string().min(1)).optional(),
     use: z.array(z.string().min(1)).optional(),
@@ -110,6 +114,7 @@ export function createServer(vault = new Vault(resolvePaths())) {
     diff_runtime: { title: "Compare disk config vs live runtime", description: "Read-only drift inspector comparing the synthesized disk profile + companions against the live mihomo controller (/configs, /rules, /proxies) to detect un-reloaded disk edits, temporary runtime mode/TUN switches, and degraded automatic fallback/url-test groups.", input: readConfig, destructive: false, readOnly: true },
     audit_companions: { title: "Audit companion health & self-heal references", description: "Read-only resilience audit across groups/rules/merge companions after subscription updates: detects dangling node/group/DNS-#fragment references, shadowed dead rules, and dropped provider DNS policies, returning similarity-ranked replacement suggestions and ready-to-preview self-healing arguments.", input: z.object({ profile: z.string().optional() }), destructive: false, readOnly: true },
     audit_ip_leak: { title: "Audit IP / DNS / TUN leak vectors", description: "Read-only IP leak & egress exposure auditor: scans common IP-check / STUN / leak-test sites for subscription DIRECT rule bypasses (such as DOMAIN-SUFFIX,whatismyip.com,DIRECT), inspects TUN strict-route vs soft-route interface-binding risk, checks DNS fake-ip & fallback anti-poisoning posture, and returns ready-to-preview companion fix arguments.", input: readConfig.extend({ target_group: z.string().max(80).optional(), extra_domains: z.array(z.string().min(1).max(253)).max(20).optional() }), destructive: false, readOnly: true },
+    audit_captcha_friction: { title: "Audit Cloudflare Turnstile / CAPTCHA friction vectors", description: "Read-only anti-CAPTCHA friction auditor: detects split-egress mismatches between default browsing traffic and challenge domains (challenges.cloudflare.com / *.challenges.cloudflare.com / arkoselabs / hcaptcha / recaptcha), checks dual-stack IPv4/IPv6 token drift, identifies low-friction residential/ISP nodes in the profile, and returns ready-to-preview cloudflare_human_friendly arguments.", input: readConfig.extend({ browsing_group: z.string().max(80).optional() }), destructive: false, readOnly: true },
     compare_profiles: { title: "Compare two profiles & migration readiness", description: "Read-only comparison between two local/remote profiles: summarizes node counts, regional coverage, shared/missing proxy groups, DNS setup, and whether current companion rules/groups can migrate cleanly onto target_profile.", input: z.object({ base_profile: z.string().optional(), target_profile: z.string().min(1).max(96) }), destructive: false, readOnly: true },
     update_subscription: { title: "Refresh a remote provider", description: "Refresh an already configured local provider on the live controller, not a subscription URL request from this server. DESTRUCTIVE: changes node availability and possible egress; confirm first.", input: readConfig.extend({ type: z.literal("remote"), provider: z.string(), action: z.enum(["update", "healthcheck"]).optional(), confirm: z.string() }), destructive: true, readOnly: false },
     adapter_status: { title: "Report native application adapter", description: "Report opt-in reload adapter status (none, mihomo-reload, or external app-confirm binary).", input: z.object({}), destructive: false, readOnly: true },

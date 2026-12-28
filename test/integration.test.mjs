@@ -1326,3 +1326,66 @@ test("v1.1.0: audit_ip_leak detects subscription DIRECT IP-check bypasses (whati
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v1.2.0: audit_captcha_friction, cloudflare_human_friendly recipe (unifying challenge egress + residential group + dns.ipv6=false), and parenthesis node delay encoding",async()=>{
+  const f=await fixture();
+  let cfServer;
+  try {
+    const mainWithHome=`mode: rule\nmixed-port: 18997\nipv6: true\ndns:\n  enable: true\n  ipv6: true\n  nameserver:\n    - 223.5.5.5\nproxies:\n  - { name: "US-DC-01", type: socks5, server: localhost, port: 11080 }\n  - { name: "HK-08(家宽)", type: socks5, server: localhost, port: 11081 }\n  - { name: "TW-03(home)", type: socks5, server: localhost, port: 11082 }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: ["US-DC-01", "HK-08(家宽)", "TW-03(home)", DIRECT] }\n  - { name: Others, type: select, proxies: [Proxy, DIRECT] }\nrules:\n  - 'MATCH,Others'\n`;
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),mainWithHome);
+    await writeFile(path.join(f.root,"profiles","M-groups.yaml"),`prepend:\n  - name: US-Fallback\n    type: fallback\n    proxies: ["US-DC-01"]\n    url: https://www.gstatic.com/generate_204\n    interval: 300\nappend: []\ndelete: []\n`);
+    await writeFile(path.join(f.root,"profiles","M-rules.yaml"),`prepend:\n  - 'DOMAIN,challenges.cloudflare.com,US-Fallback'\nappend: []\ndelete: []\n`);
+    await writeFile(path.join(f.root,"profiles","M-merge.yaml"),"# merge\n\n");
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: Sub\n    file: L-main.yaml\n    option:\n      rules: M-rules\n      groups: M-groups\n      merge: M-merge\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-groups\n    type: groups\n    file: M-groups.yaml\n  - uid: M-merge\n    type: merge\n    file: M-merge.yaml\n`);
+
+    cfServer=http.createServer((req,res)=>{
+      const u=new URL(req.url,"http://localhost");
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/configs") return res.end(JSON.stringify({mode:"rule",ipv6:true,"mixed-port":18997}));
+      if(u.pathname==="/proxies") return res.end(JSON.stringify({proxies:{
+        Proxy:{name:"Proxy",type:"Selector",now:"US-DC-01",all:["US-DC-01","HK-08(家宽)","TW-03(home)"]},
+        Others:{name:"Others",type:"Selector",now:"Proxy",all:["Proxy","DIRECT"]},
+        "US-Fallback":{name:"US-Fallback",type:"Fallback",now:"US-DC-01",all:["US-DC-01"]},
+        "HK-08(家宽)":{name:"HK-08(家宽)",type:"Socks5"},
+      }}));
+      if(u.pathname.includes("/delay")) return res.end(JSON.stringify({delay:52}));
+      if(u.pathname==="/rules") return res.end(JSON.stringify({rules:[
+        {index:0,type:"Domain",payload:"challenges.cloudflare.com",proxy:"US-Fallback",extra:{disabled:false}},
+        {index:1,type:"Match",payload:"",proxy:"Others",extra:{disabled:false}},
+      ]}));
+      res.end("{}");
+    });
+    await new Promise(r=>cfServer.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${cfServer.address().port}`;
+
+    // 1. Parenthesis node name works cleanly in test_delay without INVALID_ENDPOINT
+    const dHome=await tool(f.v,"test_delay",{target:"HK-08(家宽)"});
+    assert.equal(dHome.delay,52,JSON.stringify(dHome));
+
+    // 2. audit_captcha_friction detects CHALLENGE_SPLIT_EGRESS, DUAL_STACK_IPV6_CHALLENGE_DRIFT, and DATACENTER_DEFAULT_EGRESS
+    const friction=await tool(f.v,"audit_captcha_friction",{});
+    assert.equal(friction.frictionDetected,true,JSON.stringify(friction));
+    const codes=friction.vectors.map(v=>v.code);
+    assert.ok(codes.includes("CHALLENGE_SPLIT_EGRESS"),JSON.stringify(codes));
+    assert.ok(codes.includes("DUAL_STACK_IPV6_CHALLENGE_DRIFT"),JSON.stringify(codes));
+    assert.ok(codes.includes("DATACENTER_DEFAULT_EGRESS"),JSON.stringify(codes));
+    assert.deepEqual(friction.browsingPosture.availableResidentialNodes,["HK-08(家宽)","TW-03(home)"]);
+
+    // 3. Apply suggested cloudflare_human_friendly recipe & verify mihomo -t passes
+    const pv=await tool(f.v,"preview_change",friction.suggestedPreviewArgs);
+    assert.equal(pv.valid,true,JSON.stringify(pv));
+    const ap=await tool(f.v,"apply_change",{preview_id:pv.preview_id,confirm_preview:pv.confirm_preview});
+    assert.equal(ap.ok,true,JSON.stringify(ap));
+
+    const savedRules=parseConfig(await readFile(path.join(f.root,"profiles","M-rules.yaml"),"utf8")).data;
+    assert.ok(!savedRules.prepend.includes("DOMAIN,challenges.cloudflare.com,US-Fallback"));
+    assert.ok(savedRules.prepend.includes("DOMAIN-SUFFIX,challenges.cloudflare.com,Proxy"));
+    const savedGroups=parseConfig(await readFile(path.join(f.root,"profiles","M-groups.yaml"),"utf8")).data;
+    assert.ok(savedGroups.prepend.some(g=>g.name==="Residential-Auto"&&g.proxies.length===2));
+    const savedMerge=parseConfig(await readFile(path.join(f.root,"profiles","M-merge.yaml"),"utf8")).data;
+    assert.equal(savedMerge.dns.ipv6,false);
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(cfServer) await new Promise(r=>cfServer.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});
