@@ -6,7 +6,7 @@
 
 A review-first, local `stdio` **Model Context Protocol (MCP)** server for **Clash Verge Rev / Mihomo**. It strictly separates **configuration review** from **live network mutation**: validate with the real `mihomo -t` core, preview redacted diffs, confirm with single-use cryptographic tokens, and roll back atomically.
 
-> **Version: 1.5.0 (General Availability — SemVer 1.x Stable Contract)**. 100% pure Node.js ESM (`npx -y clash-verge-agent-mcp`), with a unified **Multi-Client Profile Driver supporting Clash Verge Rev, Clash Nyanpasu, Mihomo Party (`profile.yaml` + `override/`), and FlClash (`config.json`)**. Verified on Node.js ≥ 22 with real `mihomo -t` validation, Windows Named Pipe / Unix Domain Socket / Loopback HTTP transports, full MCP `tools` (33) + `resources` (4) + `prompts` (3), non-root inspection `Dockerfile` (Glama / Official MCP Registry ready), and Windows Defender (`MpCmdRun`) zero-false-positive compliance. See [`SECURITY.md`](SECURITY.md) for the formal threat model.
+> **Version: 1.6.0 (General Availability — SemVer 1.x Stable Contract)**. 100% pure Node.js ESM (`npx -y clash-verge-agent-mcp`), with a unified **Multi-Client Profile Driver supporting Clash Verge Rev, Clash Nyanpasu, Mihomo Party (`profile.yaml` + `override/`), and FlClash (`config.json`)**. Verified on Node.js ≥ 22 with real `mihomo -t` validation, Windows Named Pipe / Unix Domain Socket / Loopback HTTP transports, full MCP `tools` (35) + `resources` (4) + `prompts` (5), non-root inspection `Dockerfile` (Glama / Official MCP Registry ready), and Windows Defender (`MpCmdRun`) zero-false-positive compliance. See [`SECURITY.md`](SECURITY.md) for the formal threat model.
 
 ---
 
@@ -29,7 +29,7 @@ A review-first, local `stdio` **Model Context Protocol (MCP)** server for **Clas
 
 ## Safety & Privacy Boundaries
 
-| Layer | v1.5.0 Guarantee |
+| Layer | v1.6.0 Guarantee |
 |---|---|
 | **Editable Targets** | Only manifest-registered local profiles and `rules` / `proxies` / `groups` / `merge` companions. Never overwrites subscription URLs or Clash Verge's own `clash-verge.yaml`. |
 | **Two-Phase Commit** | `preview_change` is dry-run only; `apply_change` requires single-use `preview_id` + `confirm_preview` and verifies SHA-256 against concurrent edits. |
@@ -79,18 +79,18 @@ node dist/cli.js --doctor
 
 ---
 
-## Tools (33), Resources (4) & Prompts (3)
+## Tools (35), Resources (4) & Prompts (5)
 
 | Category | Tools |
 |---|---|
-| **Read & Inventory** | `get_status`, `list_profiles`, `read_config`, `subscription_quota`, `compare_profiles`, `adapter_status` |
+| **Read, Inventory & Subscription Lifecycle** | `get_status`, `list_profiles`, `read_config`, `subscription_quota`, `compare_profiles`, `diff_subscription_update` (pre/post node, residential ISP & multiplier diff + self-heal bridge), `adapter_status` |
 | **Validate, Preview, Apply & Rollback** | `validate_config`, `preview_change` (single / `changes[]` bundle / `upsert_ruleset` & `remove_ruleset` HTTPS `./ruleset/` sandbox / `service_egress`, `tun_safe_guard`, `cloudflare_human_friendly` & `browser_privacy_shield` QUIC/WebRTC recipes), `apply_change`, `rollback_change`, `list_backups` |
-| **Geodata, Compound Rule Penetration & Drift Audit** | `inspect_geodata` (`geosite.dat` / `geoip.dat` / `Country.mmdb` / `ASN.mmdb`), `inspect_rules` (Kleene 3-valued `AND`/`OR`/`NOT` `Logic`, `NETWORK`, `DST-PORT`, `.mrs` v1 binary `RULE-SET` & `IP-ASN`), `audit_routing` (batch trace with optional `network`/`dst_port` QUIC simulation), `audit_ip_leak`, `audit_captcha_friction`, `diff_runtime`, `audit_companions` |
+| **Geodata, Compound Rule Penetration & Drift Audit** | `inspect_geodata` (`geosite.dat` / `geoip.dat` / `Country.mmdb` / `ASN.mmdb`), `inspect_rules` (Kleene 3-valued `AND`/`OR`/`NOT` `Logic`, `NETWORK`, `DST-PORT`, `.mrs` v1 binary `RULE-SET` & `IP-ASN`), `audit_routing`, `audit_ip_leak`, `audit_captcha_friction`, `diff_runtime`, `audit_companions` |
 | **Live Telemetry & Verification** | `query_dns`, `test_delay`, `verify_route` (loopback `mixed-port` probe + `/connections` correlation), `inspect_runtime_metrics` (`/traffic` + `/memory` + top processes), `read_logs` (file & live `/logs` stream) |
-| **Guarded Runtime & TUN Posture Controls** | `set_proxy`, `select_fastest_proxy`, `select_optimal_proxy` (ASN.mmdb ISP vs Datacenter Hosting reputation + live latency optimizer), `selector_snapshot` (named runtime presets), `set_mode` (`rule` / `direct` temporary), `set_network_switch`, `configure_tun_posture` (2-phase backup/rollback for `strict-route`, `route-exclude-address`, `stack`, `mtu`), `inspect_connections`, `flush_dns_cache`, `update_subscription` |
+| **Guarded Runtime, UI Sync & TUN Posture Controls** | `set_proxy`, `select_fastest_proxy`, `select_optimal_proxy` (ASN.mmdb ISP vs Datacenter Hosting reputation + live exit probe + latency optimizer), `selector_snapshot`, `set_mode`, `set_network_switch`, `configure_tun_posture`, `inspect_connections`, `flush_dns_cache`, `update_subscription`, `sync_runtime_ui` (zero-delay kernel + desktop UI runtime preview sync with Selector preservation) |
 
 - **MCP Resources**: `clash-verge://status`, `clash-verge://profiles`, `clash-verge://companions/audit`, `clash-verge://backups`
-- **MCP Prompts**: `route-services`, `diagnose-domain`, `heal-after-update`
+- **MCP Prompts**: `route-services`, `diagnose-domain`, `heal-after-update`, `optimize-daily-browsing`, `optimize-browsing`
 
 ---
 

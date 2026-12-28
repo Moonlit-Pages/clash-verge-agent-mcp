@@ -37,8 +37,10 @@
 | `audit_ip_leak` | 可选 `profile,target_group,extra_domains[]` 及控制器覆盖参数 | `leakDetected,posture{tunEnabled,strictRoute,dnsEnhancedMode},vectors[],leakedSites[],suggestedPreviewArgs` | 控制器离线或非法域名 |
 | `audit_captcha_friction` | 可选 `profile,browsing_group` 及控制器覆盖参数 | `frictionDetected,browsingPosture{activeBrowsingLeaf,dnsIpv6Enabled,availableResidentialNodes[]},vectors[],challengeRoutes[],suggestedPreviewArgs` | 控制器离线或 profile 不存在 |
 | `compare_profiles` | ★ `target_profile`，可选 `base_profile`（默认当前 profile） | `baseProfile,targetProfile`（节点数/地区分布/DNS 摘要）及 `comparison{sharedGroups,groupsMissingInTarget,groupsAddedInTarget,companionMigration}` | 源或目标 profile 不存在、与自身对比 |
-| `update_subscription` ★破坏性 | `type:"remote", provider, confirm`，可选 `action:"update"|"healthcheck"` | `updated, healthcheck, provider, restoredGroups, missingSelections` 与 selection 快照 | 未关联 profile、provider 不存在、缺确认、控制器失败；仅已存在的本地 provider。刷新可能换 endpoints，不对任意订阅 URL 发网络请求 |
-| `adapter_status` | 无 | `mode,configured,contract` | 无；当前默认 `none`，不是可应用状态的保证 |
+| `diff_subscription_update` | 可选 `action(snapshot\|diff\|list\|delete,默认diff),profile,baseline_id,label,save_if_missing` | `snapshot`: `savedBaselineId,residentialNodes[],highMultiplierNodes[]`；`diff`: `summary,addedNodes[],removedNodes[],residentialDelta{},multiplierChanges[],regionDelta{},companionHealth{healthy,suggestedSelfHealPreviewArgs}` | profile 不存在或 `baseline_id` 未找到 |
+| `update_subscription` ★破坏性 | `type:"remote", provider, confirm`，可选 `action:"update"\|"healthcheck"` | `updated, healthcheck, provider, restoredGroups, missingSelections, subscriptionDiff, companionHealth` 与 selection 快照 | 未关联 profile、provider 不存在、缺确认、控制器失败；仅已存在的本地 provider |
+| `sync_runtime_ui` ★破坏性 | ★ `confirm`，可选 `profile,sync_preview_file(默认true),flush_fakeip(默认true)` 及控制器覆盖 | `applied:true,adapter:"ui-sync",uiPreviewFile,synthesizedRuleCount,liveRuleCount,ruleCountAligned,restoredSelectors[],fakeIpFlushed` | 缺确认、控制器离线 |
+| `adapter_status` | 无 | `mode,configured,supportedModes,contract` | 无；当前默认 `none`，支持 `mihomo-reload` / `ui-sync` / `app-confirm` |
 
 ## 参数细化与边界
 

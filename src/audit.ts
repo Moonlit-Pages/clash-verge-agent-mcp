@@ -1,4 +1,4 @@
-import { object } from "./schema.js";
+import { object, splitTopLevelRule } from "./schema.js";
 import type { Vault } from "./safety.js";
 
 function tokenizeNodeName(name: string): string[] {
@@ -66,7 +66,7 @@ function parseCompanionRules(list: unknown): ParsedRuleRef[] {
   const out: ParsedRuleRef[] = [];
   list.forEach((r, index) => {
     if (typeof r !== "string") return;
-    const parts = r.trim().split(/\s*,\s*/);
+    const parts = splitTopLevelRule(r.trim());
     if (parts.length < 2) return;
     const type = parts[0].toUpperCase();
     const isMatch = type === "MATCH";

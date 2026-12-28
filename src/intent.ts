@@ -2,8 +2,8 @@ import path from "node:path";
 import { clip, hash, runProcess, type Vault } from "./safety.js";
 import { serializeConfig, splitTopLevelRule, validateConfig, parseConfig, object, type Finding } from "./schema.js";
 import { ControllerError, MihomoClient } from "./client.js";
-import { redact, redactText } from "./redact.js";
-import { readFile } from "node:fs/promises";
+import { isLoopback, redact, redactText } from "./redact.js";
+import { mkdir, readFile } from "node:fs/promises";
 import {
   findMatchingGeoCategories,
   findMatchingGeoIpCategories,
@@ -27,9 +27,10 @@ import { extractMmdbSummary, loadMmdb, loadMrsFile, lookupMmdbIp, mrsDomainSetMa
 import { handleAuditCompanions } from "./audit.js";
 import { handleCompareProfiles } from "./doctor.js";
 import { readClientRuntimeConfigs } from "./drivers.js";
+import { captureSubscriptionInventory, computeSubscriptionDiff, handleDiffSubscriptionUpdate, saveSubscriptionBaseline } from "./sub_diff.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "compare_profiles" | "update_subscription" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "compare_profiles", "update_subscription", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "compare_profiles" | "diff_subscription_update" | "update_subscription" | "sync_runtime_ui" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "compare_profiles", "diff_subscription_update", "update_subscription", "sync_runtime_ui", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns", "upsert_ruleset", "remove_ruleset"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -365,8 +366,8 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
           const adapter = process.env.CLASH_VERGE_ADAPTER_MODE || "none";
           let appResult: unknown = { applied: false, reason: "no_adapter" };
           try {
-            if (adapter === "mihomo-reload") {
-              appResult = await reloadMihomoRuntime(out, indexData, hostId, v, signal);
+            if (adapter === "mihomo-reload" || adapter === "ui-sync") {
+              appResult = await reloadMihomoRuntime(out, indexData, hostId, v, signal, { syncUiPreview: adapter === "ui-sync" });
             } else if (adapter !== "none") {
               const cmd = process.env.CLASH_VERGE_ADAPTER_BIN;
               if (!cmd || !path.isAbsolute(cmd)) throw new Error("CLASH_VERGE_ADAPTER_BIN must be an absolute path.");
@@ -429,11 +430,11 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
           if (!absolute || /[\\/]/.test(absolute)) throw new Error("Unsafe profile filename.");
           const file = await out.profileFilePath(targetId);
           changed = await readFile(file);
-          if (adapter === "mihomo-reload") {
+          if (adapter === "mihomo-reload" || adapter === "ui-sync") {
             const hostId = preview.wholeProfile === false
               ? (preview.effectiveBaseId && preview.effectiveBaseId !== targetId ? preview.effectiveBaseId : (indexData.current && indexData.current !== targetId ? indexData.current : p.id))
               : targetId;
-            appResult = await reloadMihomoRuntime(out, indexData, hostId, v, signal);
+            appResult = await reloadMihomoRuntime(out, indexData, hostId, v, signal, { syncUiPreview: adapter === "ui-sync" });
           } else if (adapter !== "none") {
             const cmd = process.env.CLASH_VERGE_ADAPTER_BIN;
             if (!cmd || !path.isAbsolute(cmd)) throw new Error("CLASH_VERGE_ADAPTER_BIN must be an absolute path.");
@@ -649,12 +650,12 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
         if (!r.ok || !r.stdout.includes(digest)) throw new Error("Adapter did not confirm rollback reload.");
       }
     });
-    if (adapterMode === "mihomo-reload") {
+    if (adapterMode === "mihomo-reload" || adapterMode === "ui-sync") {
       const idx = await out.profileIndex();
       const hostId = pid(v.profile) || idx.current;
-      if (hostId) await reloadMihomoRuntime(out, idx, hostId, v, signal);
+      if (hostId) await reloadMihomoRuntime(out, idx, hostId, v, signal, { syncUiPreview: adapterMode === "ui-sync" });
     }
-    return { rolledBack: true, backup_id: v.backup_id, liveReload: adapterMode === "app-confirm" || adapterMode === "mihomo-reload" };
+    return { rolledBack: true, backup_id: v.backup_id, liveReload: adapterMode === "app-confirm" || adapterMode === "mihomo-reload" || adapterMode === "ui-sync" };
   }
   if (name === "set_proxy") {
     confirmation(v.confirm);
@@ -1189,6 +1190,9 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   if (name === "compare_profiles") {
     return await handleCompareProfiles(out, pid(v.base_profile), String(v.target_profile ?? ""), loadCachedProviderCatalog);
   }
+  if (name === "diff_subscription_update") {
+    return await handleDiffSubscriptionUpdate(out, { ...v, profile: pid(v.profile) }, loadCachedProviderCatalog);
+  }
   if (name === "update_subscription") {
     confirmation(v.confirm);
     const p = await profile(v, out); if (p.item.type !== "remote" || v.type !== "remote") throw new Error("Only a remote profile can be updated.");
@@ -1200,12 +1204,30 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     const beforeTarget = (await c.get("/proxies")).proxies ?? {};
     const providerMatches = p.item.name === provider || Object.values(beforeTarget).some((x: any) => x?.name === provider);
     if (!providerMatches) throw new Error("Only a controller-visible provider matching this profile name can be refreshed; provider names are never inferred from credentials.");
+
+    // Capture pre-update node inventory from live provider + disk profile (zero credentials)
+    const extractProviderNodes = (provObj: any): Array<{ name: string; type?: string }> => {
+      const arr = Array.isArray(provObj?.proxies) ? provObj.proxies : [];
+      return arr
+        .filter((x: any) => typeof x?.name === "string" && !["DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL", "Selector", "URLTest", "Fallback", "LoadBalance"].includes(x?.type))
+        .map((x: any) => ({ name: String(x.name), type: typeof x.type === "string" ? x.type : undefined }));
+    };
+    const beforeLiveNodes = extractProviderNodes(before.providers?.[provider]);
+    const beforeInventory = await captureSubscriptionInventory(out, p.id, loadCachedProviderCatalog, beforeLiveNodes, `pre-update:${provider}`).catch(() => null);
+    if (beforeInventory && action === "update") {
+      await saveSubscriptionBaseline(out, beforeInventory).catch(() => {});
+    }
+
     const previous: [string, string][] = Object.values(beforeTarget).filter((x: any) => x?.type === "Selector" && typeof x.name === "string" && typeof x.now === "string").map((x: any) => [x.name, x.now]);
     const snapshot = await out.candidateSnapshot(JSON.stringify(previous), "provider update selection snapshot", p.id, { kind: "selection-snapshot" });
     if (action === "healthcheck") await c.get(`/providers/proxies/${enc(provider)}/healthcheck`);
     else await c.put(`/providers/proxies/${enc(provider)}`, {});
     if (!(await out.profileFilename(p.id))) throw new Error("Not a saved profile provider update.");
-    const after = (await c.get("/proxies")).proxies ?? {}; const restored: string[] = [];
+    const [afterProxiesResp, afterProvResp] = await Promise.all([
+      c.get("/proxies"),
+      c.get("/providers/proxies").catch(() => ({ providers: {} })),
+    ]);
+    const after = afterProxiesResp.proxies ?? {}; const restored: string[] = [];
     for (const [group, value] of previous) {
       const g = after[group];
       if (g?.type === "Selector" && g.all?.includes(value) && (value === group || beforeTarget[value]?.type !== "Selector")) {
@@ -1213,12 +1235,56 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       }
     }
     const missing = previous.filter(([group, value]) => after[group]?.all?.includes(value) === false).map(([group]) => group);
-    return { updated: action === "update", healthcheck: action === "healthcheck", liveApplied: true, provider, profile: p.id, selectionBackup: snapshot.id, restoredGroups: restored, missingSelections: missing, priorSelections: previous.length, note: "Provider update may change names, egress and credentials. Inspect missingSelections. Existing connections may retain old endpoints." };
+
+    let subscriptionDiff: unknown = null;
+    let companionHealth: unknown = null;
+    if (beforeInventory && action === "update") {
+      const afterLiveNodes = extractProviderNodes(afterProvResp?.providers?.[provider]);
+      const afterInventory = await captureSubscriptionInventory(out, p.id, loadCachedProviderCatalog, afterLiveNodes, `post-update:${provider}`).catch(() => null);
+      if (afterInventory) {
+        subscriptionDiff = computeSubscriptionDiff(beforeInventory, afterInventory);
+      }
+      const audit = await handleAuditCompanions(out, p.id, loadCachedProviderCatalog).catch(() => null);
+      if (audit) {
+        companionHealth = {
+          healthy: audit.healthy,
+          danglingGroupMembers: audit.issues.danglingGroupMembers,
+          danglingRules: audit.issues.danglingRules,
+          danglingDnsRefs: audit.issues.danglingDnsRefs,
+          suggestedSelfHealPreviewArgs: audit.suggestedPreviewArgs ?? null,
+        };
+      }
+    }
+
+    return {
+      updated: action === "update",
+      healthcheck: action === "healthcheck",
+      liveApplied: true,
+      provider,
+      profile: p.id,
+      selectionBackup: snapshot.id,
+      restoredGroups: restored,
+      missingSelections: missing,
+      priorSelections: previous.length,
+      ...(subscriptionDiff ? { subscriptionDiff } : {}),
+      ...(companionHealth ? { companionHealth } : {}),
+      note: "Provider update may change names, egress and credentials. Inspect missingSelections and subscriptionDiff. Existing connections may retain old endpoints.",
+    };
+  }
+  if (name === "sync_runtime_ui") {
+    confirmation(v.confirm);
+    const idx = await out.profileIndex();
+    const hostId = pid(v.profile) || idx.current;
+    if (!hostId) throw new Error("No current profile; call list_profiles.");
+    return await reloadMihomoRuntime(out, idx, hostId, v, signal, {
+      syncUiPreview: v.sync_preview_file !== false,
+      flushFakeIp: v.flush_fakeip !== false,
+    });
   }
   if (name === "adapter_status") {
     const supported = process.env.CLASH_VERGE_ADAPTER_MODE || "none";
-    const configured = supported === "mihomo-reload" || (supported === "app-confirm" && Boolean(process.env.CLASH_VERGE_ADAPTER_BIN));
-    return { mode: supported, configured, supportedModes: ["none", "mihomo-reload", "app-confirm"], contract: "Adapter reload is opt-in: 'mihomo-reload' hot-pushes the synthesized config via local controller PUT /configs?force=true while preserving control-plane fields; 'app-confirm' invokes a user-approved external executable." };
+    const configured = supported === "mihomo-reload" || supported === "ui-sync" || (supported === "app-confirm" && Boolean(process.env.CLASH_VERGE_ADAPTER_BIN));
+    return { mode: supported, configured, supportedModes: ["none", "mihomo-reload", "ui-sync", "app-confirm"], contract: "Adapter reload is opt-in: 'mihomo-reload' hot-pushes synthesized config via local controller PUT /configs?force=true while preserving live Selector choices; 'ui-sync' additionally syncs the desktop client's runtime preview file (clash-verge.yaml / clash-nyanpasu.yaml / work/config.yaml) with backup so UI rule counts and runtime config view match the kernel immediately; 'app-confirm' invokes a user-approved external executable." };
   }
   throw new Error("Unknown tool.");
 }
@@ -2169,6 +2235,7 @@ async function reloadMihomoRuntime(
   hostId: string,
   target: ControllerTarget,
   signal?: AbortSignal,
+  opts?: { syncUiPreview?: boolean; flushFakeIp?: boolean },
 ) {
   const rendered = await synthesizeVergeRender(out, indexData, hostId, new Map());
   if (!rendered) throw new Error("Unable to synthesize configuration for mihomo-reload.");
@@ -2184,11 +2251,97 @@ async function reloadMihomoRuntime(
   const finalPayload = serializeConfig(data);
   const stagedPath = path.join(out.paths.root, "clash-verge-agent.yaml");
   await out.atomic(stagedPath, finalPayload);
+
+  const clientKind = out.clientKind();
+  let uiPreviewFile: string | null = null;
+  let reloadTargetPath = stagedPath;
+  if (opts?.syncUiPreview === true) {
+    const previewRel = clientKind === "clash-nyanpasu"
+      ? "clash-nyanpasu.yaml"
+      : clientKind === "mihomo-party"
+        ? path.join("work", "config.yaml")
+        : clientKind === "clash-verge-rev"
+          ? "clash-verge.yaml"
+          : null;
+    if (previewRel) {
+      const previewAbs = path.join(out.paths.root, previewRel);
+      await out.ensureDir();
+      const prevBytes = await readFile(previewAbs).catch(() => null);
+      if (prevBytes) {
+        await out.atomic(path.join(out.paths.backups, "ui-preview-last.original"), prevBytes);
+      }
+      await mkdir(path.dirname(previewAbs), { recursive: true, mode: 0o700 });
+      await out.atomic(previewAbs, finalPayload);
+      uiPreviewFile = previewRel.replace(/\\/g, "/");
+      reloadTargetPath = previewAbs;
+    }
+  }
+
   const c = await client(out, target, signal);
-  await c.put("/configs?force=true", { path: stagedPath, payload: finalPayload });
-  const verify = await c.get("/configs");
+  const preProxies = await c.get("/proxies").catch(() => null);
+  const preSelectors: Array<[string, string]> = Object.values(object(preProxies?.proxies))
+    .filter((g: any) => g && g.type === "Selector" && typeof g.name === "string" && g.name !== "GLOBAL" && typeof g.now === "string" && g.now.length > 0)
+    .map((g: any) => [String(g.name), String(g.now)]);
+
+  await c.put("/configs?force=true", { path: reloadTargetPath, payload: finalPayload });
+
+  // Restore user's live Selector choices across hot-reload so UI & active nodes never reset unexpectedly
+  const restoredSelectors: string[] = [];
+  if (preSelectors.length > 0) {
+    const postProxies = await c.get("/proxies").catch(() => null);
+    const postMap = object(postProxies?.proxies);
+    for (const [gName, prevNow] of preSelectors) {
+      const pg = postMap[gName];
+      if (pg?.type === "Selector" && Array.isArray(pg.all) && pg.all.includes(prevNow) && pg.now !== prevNow) {
+        await c.put(`/proxies/${enc(gName)}`, { name: prevNow }).catch(() => null);
+        restoredSelectors.push(gName);
+      }
+    }
+  }
+
+  let fakeIpFlushed = false;
+  if (opts?.flushFakeIp === true) {
+    await c.post("/cache/fakeip/flush").then(() => { fakeIpFlushed = true; }).catch(() => {});
+  }
+
+  // Optional loopback UI refresh webhook signal (strictly loopback-only)
+  let uiWebhookNotified = false;
+  const webhookRaw = process.env.CLASH_VERGE_UI_WEBHOOK;
+  if (opts?.syncUiPreview === true && typeof webhookRaw === "string" && webhookRaw.trim()) {
+    try {
+      const wu = new URL(webhookRaw.trim());
+      if (["http:", "https:"].includes(wu.protocol) && isLoopback(wu.hostname) && !wu.username && !wu.password) {
+        const wc = new MihomoClient({ endpoint: `${wu.protocol}//${wu.host}`, timeout: 2000, signal });
+        await wc.post(wu.pathname + wu.search, { event: "runtime-reloaded", profile: hostId, digest: hash(finalPayload) }).catch(() => null);
+        uiWebhookNotified = true;
+      }
+    } catch { /* ignore invalid webhook */ }
+  }
+
+  const [verify, postRules] = await Promise.all([
+    c.get("/configs"),
+    c.get("/rules").catch(() => null),
+  ]);
   if (!verify || typeof verify.mode !== "string") throw new Error("Controller did not confirm live reload state.");
-  return { applied: true, adapter: "mihomo-reload", hostProfile: hostId, stagedFile: "clash-verge-agent.yaml", digest: hash(finalPayload), mode: verify.mode };
+  const synthesizedRuleCount = Array.isArray(data.rules) ? data.rules.length : 0;
+  const liveRuleCount = Array.isArray(postRules?.rules) ? postRules.rules.length : null;
+
+  return {
+    applied: true,
+    adapter: opts?.syncUiPreview ? "ui-sync" : "mihomo-reload",
+    clientKind,
+    hostProfile: hostId,
+    stagedFile: "clash-verge-agent.yaml",
+    ...(uiPreviewFile ? { uiPreviewFile } : {}),
+    digest: hash(finalPayload),
+    mode: verify.mode,
+    synthesizedRuleCount,
+    liveRuleCount,
+    ...(liveRuleCount !== null ? { ruleCountAligned: liveRuleCount === synthesizedRuleCount } : {}),
+    restoredSelectors,
+    ...(opts?.flushFakeIp ? { fakeIpFlushed } : {}),
+    ...(uiWebhookNotified ? { uiWebhookNotified } : {}),
+  };
 }
 
 function diffPreview(before: string, after: string) {
@@ -2285,5 +2438,5 @@ function expandRulesetBundleSteps(
 }
 
 export function runSummary(name: ToolName, args: Record<string, any>) {
-  return { name, mayModifyFiles: ["preview_change", "apply_change", "rollback_change", "set_network_switch", "configure_tun_posture", "selector_snapshot", "update_subscription"].includes(name), canModifyLive: ["apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "inspect_connections", "flush_dns_cache", "selector_snapshot", "update_subscription"].includes(name), args: redact(args) };
+  return { name, mayModifyFiles: ["preview_change", "apply_change", "rollback_change", "set_network_switch", "configure_tun_posture", "selector_snapshot", "diff_subscription_update", "update_subscription", "sync_runtime_ui"].includes(name), canModifyLive: ["apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "inspect_connections", "flush_dns_cache", "selector_snapshot", "update_subscription", "sync_runtime_ui"].includes(name), args: redact(args) };
 }

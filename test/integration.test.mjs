@@ -972,7 +972,7 @@ test("v0.7.0: --doctor CLI (Markdown & JSON privacy), MCP resources/prompts prot
 
     const promptList=await client.listPrompts();
     const promptNames=promptList.prompts.map(p=>p.name);
-    assert.deepEqual(promptNames.sort(),["diagnose-domain","heal-after-update","route-services"]);
+    assert.deepEqual(promptNames.sort(),["diagnose-domain","heal-after-update","optimize-browsing","optimize-daily-browsing","route-services"]);
     const routePrompt=await client.getPrompt({name:"route-services",arguments:{services:"chatgpt,google",node_filter:"US",group_name:"US-Auto"}});
     assert.match(routePrompt.messages[0].content.text,/service_egress/);
     assert.match(routePrompt.messages[0].content.text,/US-Auto/);
@@ -1808,7 +1808,7 @@ test("v1.5.0: Multi-Client Profile Driver (Clash Nyanpasu, Mihomo Party +rules/+
     const [tList,rList,pList]=await Promise.all([stdioClient.listTools(),stdioClient.listResources(),stdioClient.listPrompts()]);
     assert.equal(tList.tools.length,toolNames.length);
     assert.equal(rList.resources.length,4);
-    assert.equal(pList.prompts.length,3);
+    assert.equal(pList.prompts.length,5);
   } finally {
     if(stdioClient) await stdioClient.close().catch(()=>{});
     if(ctrlSrv) await new Promise(r=>ctrlSrv.close(r));
@@ -1817,5 +1817,123 @@ test("v1.5.0: Multi-Client Profile Driver (Clash Nyanpasu, Mihomo Party +rules/+
     await rm(mpDir,{recursive:true,force:true});
     await rm(flDir,{recursive:true,force:true});
     await rm(emptyDir,{recursive:true,force:true});
+  }
+});
+test("v1.6.0: diff_subscription_update (added/removed/residential/multiplier delta + audit_companions self-heal), sync_runtime_ui (ui-sync preview parity + Selector preservation), and optimize-daily-browsing / optimize-browsing prompts",async()=>{
+  const f=await fixture();
+  let uiSrv,stdioClient;
+  try {
+    // 1. Pre-update profile with 1x US node, 1 HK residential node, and US-Fallback companion group
+    const preProfile=`mode: rule\nmixed-port: 18997\nproxies:\n  - { name: "🇺🇸美国01 | 1.0x", type: socks5, server: 198.51.100.10, port: 1080 }\n  - { name: "🇭🇰香港07(家宽)", type: socks5, server: 119.237.0.10, port: 1081 }\n  - { name: "🇸🇬狮城01", type: socks5, server: 203.0.113.20, port: 1082 }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: ["🇺🇸美国01 | 1.0x", "🇭🇰香港07(家宽)", "🇸🇬狮城01", DIRECT] }\nrules:\n  - 'MATCH,Proxy'\n`;
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),preProfile);
+    await writeFile(path.join(f.root,"profiles","M-groups.yaml"),`prepend:\n  - name: US-Fallback\n    type: fallback\n    proxies: ["🇺🇸美国01 | 1.0x"]\n    url: https://www.gstatic.com/generate_204\n    interval: 300\nappend: []\ndelete: []\n`);
+    await writeFile(path.join(f.root,"profiles","M-rules.yaml"),`prepend:\n  - 'DOMAIN-SUFFIX,chatgpt.example.test,US-Fallback'\nappend: []\ndelete: []\n`);
+    await writeFile(path.join(f.root,"profiles","M-merge.yaml"),"# merge\n\n");
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: MainSub\n    file: L-main.yaml\n    option:\n      rules: M-rules\n      groups: M-groups\n      merge: M-merge\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-groups\n    type: groups\n    file: M-groups.yaml\n  - uid: M-merge\n    type: merge\n    file: M-merge.yaml\n`);
+
+    const snapRes=await tool(f.v,"diff_subscription_update",{action:"snapshot",label:"before-airport-refresh"});
+    assert.equal(snapRes.ok,true,JSON.stringify(snapRes));
+    assert.equal(snapRes.nodeCount,3);
+    assert.deepEqual(snapRes.residentialNodes,["🇭🇰香港07(家宽)"]);
+
+    // Simulate subscription refresh:
+    // - "🇺🇸美国01 | 1.0x" renamed + multiplier bumped to "🇺🇸美国01 | 2.0x" (leaving dangling member in US-Fallback!)
+    // - "🇸🇬狮城01" removed
+    // - "🇭🇰香港08(家宽)" and "🇹🇼台湾03(home)" added!
+    const postProfile=`mode: rule\nmixed-port: 18997\nproxies:\n  - { name: "🇺🇸美国01 | 2.0x", type: socks5, server: 198.51.100.11, port: 1080 }\n  - { name: "🇭🇰香港07(家宽)", type: socks5, server: 119.237.0.10, port: 1081 }\n  - { name: "🇭🇰香港08(家宽)", type: socks5, server: 119.237.0.11, port: 1083 }\n  - { name: "🇹🇼台湾03(home)", type: socks5, server: 111.249.0.12, port: 1084 }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: ["🇺🇸美国01 | 2.0x", "🇭🇰香港07(家宽)", "🇭🇰香港08(家宽)", "🇹🇼台湾03(home)", DIRECT] }\nrules:\n  - 'MATCH,Proxy'\n`;
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),postProfile);
+
+    const diffRes=await tool(f.v,"diff_subscription_update",{action:"diff"});
+    assert.equal(diffRes.baselineExists,true,JSON.stringify(diffRes));
+    assert.equal(diffRes.changed,true);
+    assert.equal(diffRes.summary.beforeCount,3);
+    assert.equal(diffRes.summary.afterCount,4);
+    assert.deepEqual(diffRes.residentialDelta.added,["🇭🇰香港08(家宽)","🇹🇼台湾03(home)"]);
+    assert.ok(diffRes.removedNodes.includes("🇸🇬狮城01"));
+    assert.equal(diffRes.multiplierChanges.length,1,JSON.stringify(diffRes.multiplierChanges));
+    assert.equal(diffRes.multiplierChanges[0].beforeMultiplier,1);
+    assert.equal(diffRes.multiplierChanges[0].afterMultiplier,2);
+    // Automatic audit_companions self-heal bridge catches dangling "🇺🇸美国01 | 1.0x" in US-Fallback!
+    assert.equal(diffRes.companionHealth.healthy,false,JSON.stringify(diffRes.companionHealth));
+    assert.ok(diffRes.companionHealth.suggestedSelfHealPreviewArgs);
+
+    // Self-heal companion via suggestedSelfHealPreviewArgs
+    const healPrev=await tool(f.v,"preview_change",diffRes.companionHealth.suggestedSelfHealPreviewArgs);
+    assert.equal(healPrev.valid,true,JSON.stringify(healPrev));
+    const healApp=await tool(f.v,"apply_change",{preview_id:healPrev.preview_id,confirm_preview:healPrev.confirm_preview});
+    assert.equal(healApp.ok,true);
+
+    // 2. sync_runtime_ui & CLASH_VERGE_ADAPTER_MODE=ui-sync: hot-reloads, preserves Selector choice across reload reset, and syncs clash-verge.yaml!
+    let liveProxyNow="🇭🇰香港08(家宽)";
+    let reloadedPayload="";
+    let fakeIpFlushes=0;
+    uiSrv=http.createServer(async(req,res)=>{
+      const chunks=[]; for await(const c of req) chunks.push(c);
+      let body; try{body=JSON.parse(Buffer.concat(chunks).toString("utf8"));}catch{}
+      const u=new URL(req.url,"http://localhost");
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/configs"&&req.method==="PUT"){
+        reloadedPayload=body.payload||"";
+        // Simulate mihomo resetting Selector to first member on PUT /configs?force=true!
+        liveProxyNow="🇺🇸美国01 | 2.0x";
+        return res.end("{}");
+      }
+      if(u.pathname==="/configs"&&req.method==="GET"){
+        return res.end(JSON.stringify({mode:"rule",ipv6:false,"mixed-port":18997}));
+      }
+      if(u.pathname==="/proxies"&&req.method==="GET"){
+        return res.end(JSON.stringify({proxies:{
+          Proxy:{name:"Proxy",type:"Selector",now:liveProxyNow,all:["🇺🇸美国01 | 2.0x","🇭🇰香港07(家宽)","🇭🇰香港08(家宽)","🇹🇼台湾03(home)","DIRECT"]},
+        }}));
+      }
+      if(u.pathname==="/proxies/Proxy"&&req.method==="PUT"){
+        liveProxyNow=body.name; return res.end("{}");
+      }
+      if(u.pathname==="/cache/fakeip/flush"&&req.method==="POST"){
+        fakeIpFlushes++; return res.end("{}");
+      }
+      if(u.pathname==="/rules"&&req.method==="GET"){
+        const parsed=reloadedPayload?parseConfig(reloadedPayload).data:{rules:[]};
+        const rList=(parsed.rules||[]).map((r,idx)=>({index:idx,type:"Rule",payload:r,proxy:"Proxy"}));
+        return res.end(JSON.stringify({rules:rList}));
+      }
+      res.end("{}");
+    });
+    await new Promise(r=>uiSrv.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${uiSrv.address().port}`;
+    await writeFile(path.join(f.root,"clash-verge.yaml"),`external-controller: 127.0.0.1:${uiSrv.address().port}\nmixed-port: 18997\n`);
+
+    const syncRes=await tool(f.v,"sync_runtime_ui",{confirm:"sync runtime and desktop UI view"});
+    assert.equal(syncRes.applied,true,JSON.stringify(syncRes));
+    assert.equal(syncRes.adapter,"ui-sync");
+    assert.equal(syncRes.uiPreviewFile,"clash-verge.yaml");
+    assert.equal(syncRes.ruleCountAligned,true);
+    assert.equal(syncRes.fakeIpFlushed,true);
+    assert.equal(fakeIpFlushes,1);
+    // Selector "Proxy" was preserved as "🇭🇰香港08(家宽)" despite core resetting it on PUT /configs!
+    assert.deepEqual(syncRes.restoredSelectors,["Proxy"]);
+    assert.equal(liveProxyNow,"🇭🇰香港08(家宽)");
+    const syncedVergeYaml=parseConfig(await readFile(path.join(f.root,"clash-verge.yaml"),"utf8")).data;
+    assert.ok(syncedVergeYaml.rules.includes("DOMAIN-SUFFIX,chatgpt.example.test,US-Fallback"));
+
+    // 3. Verify new MCP Prompts optimize-daily-browsing & optimize-browsing over stdio
+    stdioClient=new Client({name:"v160-prompt-check",version:"1.0.0"});
+    const transport=new StdioClientTransport({
+      command:process.execPath,
+      args:[path.join(repo,"dist","cli.js")],
+      env:{...process.env,CLASH_VERGE_DIR:f.root},
+    });
+    await stdioClient.connect(transport);
+    const pDaily=await stdioClient.getPrompt({name:"optimize-daily-browsing",arguments:{browsing_group:"Proxy"}});
+    assert.match(pDaily.messages[0].content.text,/probe_active_exit/);
+    assert.match(pDaily.messages[0].content.text,/browser_privacy_shield/);
+    const pPassive=await stdioClient.getPrompt({name:"optimize-browsing",arguments:{browsing_group:"Proxy"}});
+    assert.match(pPassive.messages[0].content.text,/inspect_runtime_metrics/);
+    assert.match(pPassive.messages[0].content.text,/select_optimal_proxy/);
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(stdioClient) await stdioClient.close().catch(()=>{});
+    if(uiSrv) await new Promise(r=>uiSrv.close(r));
+    await rm(f.root,{recursive:true,force:true});
   }
 });

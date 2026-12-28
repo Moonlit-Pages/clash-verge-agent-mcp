@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { callTool } from "./intent.js";
 import { loadGeoIp, loadGeoSite } from "./geodata.js";
 import { loadMmdb } from "./mmdb_mrs.js";
-import { object } from "./schema.js";
+import { object, splitTopLevelRule } from "./schema.js";
 import { redact, redactText } from "./redact.js";
 import { resolvePaths, runProcess, Vault } from "./safety.js";
 
@@ -138,7 +138,7 @@ export async function handleCompareProfiles(
   ].filter((r): r is string => typeof r === "string");
   const incompatibleCompanionRuleTargets: string[] = [];
   for (const r of compRules) {
-    const parts = r.trim().split(/\s*,\s*/);
+    const parts = splitTopLevelRule(r.trim());
     if (parts.length < 2) continue;
     const isMatch = parts[0].toUpperCase() === "MATCH";
     const dest = isMatch ? parts[1] : (parts.length >= 3 ? parts[2] : parts[parts.length - 1]);
@@ -311,7 +311,7 @@ export async function buildDoctorReport(vault = new Vault(resolvePaths())) {
 
   return redact({
     package: "clash-verge-agent-mcp",
-    version: "1.5.0",
+    version: "1.6.0",
     platform: process.platform,
     nodeVersion: process.version,
     healthy: checks.every((c) => c.ok),

@@ -43,8 +43,10 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `audit_ip_leak` | 只读；审计常见 IP 查询站是否被订阅隐藏规则强制 `DIRECT`、TUN 是否缺少 `strict-route` 导致物理网卡绕过泄漏、以及 DNS 防污染状态，自动生成修复预览参数 |
 | `audit_captcha_friction` | 只读；审计 Cloudflare Turnstile / CAPTCHA 验证框与网页主出口是否撕裂、双栈 IPv4/IPv6 是否漂移以及订阅中是否存在低风控家宽原生节点（只做合法网络路由一致性与 ISP 出口优选，不篡改浏览器指纹） |
 | `compare_profiles` | 只读；对比两个 Profile 的节点地区分布、策略组差异及当前配套层迁移兼容性 |
-| `update_subscription` | **节点和出口会变、用户确认**；已配置本地 provider 刷新，不给订阅 URL |
-| `adapter_status` | 只读；Opt-in app adapter，无配置时不能声称自动 reload |
+| `diff_subscription_update` | 订阅更新前后脱敏快照对比（`snapshot`/`diff`/`list`/`delete`）：报告新增/下线节点、家宽 ISP 节点增减、倍率异动，并自动衔接 `audit_companions` 自愈预览 |
+| `update_subscription` | **节点和出口会变、用户确认**；已配置本地 provider 刷新并自动返回 `subscriptionDiff` 与 `companionHealth`，不给订阅 URL |
+| `sync_runtime_ui` | **需用户确认**；热重载内核、自动保留全部 Selector 选择并同步客户端运行时预览文件（`clash-verge.yaml` / `clash-nyanpasu.yaml` / `work/config.yaml`）使桌面 UI 视图零延迟一致 |
+| `adapter_status` | 只读；报告 `none` / `mihomo-reload` / `ui-sync` / `app-confirm` 重载适配器状态 |
 
 每次开始取 `get_status`、`list_profiles`，读相关配置和当前规则。确认谁是当前 profile、merge 是否覆盖、有无自动更新。先用内置只读工具 `verify_route`、`query_dns` 与 `audit_routing` 记录基线路由与 DNS 观察；不在无证据下报告"不会影响日常上网"。超时/错误先读状态再决定是否重试。绝不留半写的 `.tmp` 或把临时 lock 强行删。
 

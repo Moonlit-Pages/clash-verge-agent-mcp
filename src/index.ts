@@ -4,7 +4,7 @@ import { callTool, runSummary, toolNames, type ToolName } from "./intent.js";
 import { resolvePaths, Vault } from "./safety.js";
 
 export function createServer(vault = new Vault(resolvePaths())) {
-  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "1.5.0" });
+  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "1.6.0" });
   const readConfig = z.object({
     profile: z.string().optional(), controller: z.string().optional(), unix_socket: z.string().optional(), named_pipe: z.string().optional(),
   });
@@ -135,12 +135,14 @@ export function createServer(vault = new Vault(resolvePaths())) {
     audit_ip_leak: { title: "Audit IP / DNS / TUN leak vectors", description: "Read-only IP leak & egress exposure auditor: scans common IP-check / STUN / leak-test sites for subscription DIRECT rule bypasses (such as DOMAIN-SUFFIX,whatismyip.com,DIRECT), inspects TUN strict-route vs soft-route interface-binding risk, checks DNS fake-ip & fallback anti-poisoning posture, and returns ready-to-preview companion fix arguments.", input: readConfig.extend({ target_group: z.string().max(80).optional(), extra_domains: z.array(z.string().min(1).max(253)).max(20).optional() }), destructive: false, readOnly: true },
     audit_captcha_friction: { title: "Audit Cloudflare Turnstile / CAPTCHA friction vectors", description: "Read-only anti-CAPTCHA friction auditor: detects split-egress mismatches between default browsing traffic and challenge domains (challenges.cloudflare.com / *.challenges.cloudflare.com / arkoselabs / hcaptcha / recaptcha), checks dual-stack IPv4/IPv6 token drift, identifies low-friction residential/ISP nodes in the profile, and returns ready-to-preview cloudflare_human_friendly arguments.", input: readConfig.extend({ browsing_group: z.string().max(80).optional() }), destructive: false, readOnly: true },
     compare_profiles: { title: "Compare two profiles & migration readiness", description: "Read-only comparison between two local/remote profiles: summarizes node counts, regional coverage, shared/missing proxy groups, DNS setup, and whether current companion rules/groups can migrate cleanly onto target_profile.", input: z.object({ base_profile: z.string().optional(), target_profile: z.string().min(1).max(96) }), destructive: false, readOnly: true },
-    update_subscription: { title: "Refresh a remote provider", description: "Refresh an already configured local provider on the live controller, not a subscription URL request from this server. DESTRUCTIVE: changes node availability and possible egress; confirm first.", input: readConfig.extend({ type: z.literal("remote"), provider: z.string(), action: z.enum(["update", "healthcheck"]).optional(), confirm: z.string() }), destructive: true, readOnly: false },
-    adapter_status: { title: "Report native application adapter", description: "Report opt-in reload adapter status (none, mihomo-reload, or external app-confirm binary).", input: z.object({}), destructive: false, readOnly: true },
+    diff_subscription_update: { title: "Snapshot and diff subscription node-pool updates", description: "Captures redacted pre-update subscription baselines (agent-sub-snapshots.json, zero URLs/credentials) and compares post-update node pools: reports added/removed nodes, precious residential/home ISP node gains/losses, rate-multiplier changes (e.g. 1x -> 2x), regional deltas, and automatically bridges audit_companions self-healing preview args when renames leave dangling references.", input: z.object({ action: z.enum(["snapshot", "diff", "list", "delete"]).optional(), profile: z.string().max(96).optional(), baseline_id: z.string().max(120).optional(), label: z.string().max(140).optional(), save_if_missing: z.boolean().optional() }), destructive: false, readOnly: false },
+    update_subscription: { title: "Refresh a remote provider", description: "Refresh an already configured local provider on the live controller, not a subscription URL request from this server. Automatically snapshots pre/post node inventory to report added/removed/residential/multiplier diffs and companion self-heal suggestions. DESTRUCTIVE: changes node availability and possible egress; confirm first.", input: readConfig.extend({ type: z.literal("remote"), provider: z.string(), action: z.enum(["update", "healthcheck"]).optional(), confirm: z.string() }), destructive: true, readOnly: false },
+    sync_runtime_ui: { title: "Hot-reload core and synchronize desktop UI runtime view", description: "Synthesizes the effective profile + companions, preserves all live Selector node selections across PUT /configs?force=true, verifies zero-drift liveRuleCount parity, optionally flushes Fake-IP cache, and syncs the desktop client's runtime preview file (clash-verge.yaml / clash-nyanpasu.yaml / work/config.yaml) with automatic backup so UI rule counts and runtime config view match the kernel immediately. Requires confirm.", input: readConfig.extend({ sync_preview_file: z.boolean().optional(), flush_fakeip: z.boolean().optional(), confirm: z.string() }), destructive: true, readOnly: false },
+    adapter_status: { title: "Report native application adapter", description: "Report opt-in reload adapter status (none, mihomo-reload, ui-sync, or external app-confirm binary).", input: z.object({}), destructive: false, readOnly: true },
   };
   for (const name of toolNames) {
     const s = specs[name];
-    server.registerTool(name, { title: s.title, description: s.description + " May write files: " + ["preview_change", "apply_change", "rollback_change", "set_network_switch", "configure_tun_posture", "selector_snapshot"].includes(name) + ". Destructive or live-change capable: " + s.destructive + ".", inputSchema: s.input, annotations: { readOnlyHint: s.readOnly, destructiveHint: s.destructive, idempotentHint: false, openWorldHint: false } }, async (args, extra) => {
+    server.registerTool(name, { title: s.title, description: s.description + " May write files: " + ["preview_change", "apply_change", "rollback_change", "set_network_switch", "configure_tun_posture", "selector_snapshot", "diff_subscription_update", "sync_runtime_ui"].includes(name) + ". Destructive or live-change capable: " + s.destructive + ".", inputSchema: s.input, annotations: { readOnlyHint: s.readOnly, destructiveHint: s.destructive, idempotentHint: false, openWorldHint: false } }, async (args, extra) => {
       const r = await callTool(name, args as Record<string, any>, vault, extra.signal);
       const raw = r.content?.[0]?.text;
       let validated = raw;
@@ -206,8 +208,8 @@ export function createServer(vault = new Vault(resolvePaths())) {
   }));
 
   server.registerPrompt("heal-after-update", {
-    title: "Audit and self-heal companion references after a subscription update",
-    description: "Detects renamed/removed subscription nodes in custom groups/rules and prepares a safe self-healing preview.",
+    title: "Audit subscription changes and self-heal companion references",
+    description: "Compares pre/post subscription update node pools (added/removed/residential/multiplier changes) and prepares a safe companion self-healing preview.",
     argsSchema: {
       profile: z.string().optional().describe("Optional profile UID (defaults to current profile)"),
     },
@@ -216,10 +218,48 @@ export function createServer(vault = new Vault(resolvePaths())) {
       role: "user",
       content: {
         type: "text",
-        text: `Check companion resilience after subscription refresh${profile ? ` for profile '${profile}'` : ""}:\n1. Call audit_companions${profile ? `({ profile: ${JSON.stringify(profile)} })` : "({})"} and read_logs({ level: "warning" }).\n2. If healthy is false, present all dangling node/group/DNS references, shadowed rules, and similarity-ranked replacement suggestions.\n3. If suggestedPreviewArgs is available, run preview_change with it, show the diff, and wait for my confirmation before calling apply_change.`,
+        text: `Check subscription lifecycle diff and companion resilience${profile ? ` for profile '${profile}'` : ""}:\n1. Call diff_subscription_update(${profile ? `{ action: "diff", profile: ${JSON.stringify(profile)} }` : `{ action: "diff" }`}) and audit_companions(${profile ? `{ profile: ${JSON.stringify(profile)} }` : "{}"}).\n2. Summarize added/removed nodes, residential/home ISP node changes, rate-multiplier changes, and any dangling node/group/DNS references.\n3. If companionHealth.suggestedSelfHealPreviewArgs is available, run preview_change with it, show the diff, and wait for my confirmation before calling apply_change.`,
       },
     }],
   }));
+
+  server.registerPrompt("optimize-daily-browsing", {
+    title: "One-stop anti-CAPTCHA, QUIC/WebRTC privacy & optimal residential ISP workflow",
+    description: "Guided workflow chaining audit_ip_leak, audit_captcha_friction, select_optimal_proxy(dry_run:true, probe_active_exit:true), and browser_privacy_shield.",
+    argsSchema: {
+      browsing_group: z.string().optional().describe("General browsing Selector group name (default: Proxy)"),
+    },
+  }, ({ browsing_group }) => {
+    const grp = browsing_group?.trim() || "Proxy";
+    return {
+      messages: [{
+        role: "user",
+        content: {
+          type: "text",
+          text: `Run a full review-first daily browsing optimization for group '${grp}':\n1. Call audit_ip_leak({}) and audit_captcha_friction({ browsing_group: ${JSON.stringify(grp)} }) to detect IP-check DIRECT bypasses, TUN strict-route gaps, Cloudflare Turnstile split-egress, and IPv6 token drift.\n2. Call select_optimal_proxy({ group: ${JSON.stringify(grp)}, prefer: "residential", dry_run: true, probe_active_exit: true }) to rank Top 5 low-latency residential/ISP nodes using ASN.mmdb + live exit probing.\n3. Prepare review-only previews via preview_change for any detected friction/leak fixes (including recipe="cloudflare_human_friendly" and/or recipe="browser_privacy_shield" for QUIC UDP 443 / WebRTC STUN protection), present the diffs and Top 5 node scores, and wait for my explicit confirmation before applying or switching.`,
+        },
+      }],
+    };
+  });
+
+  server.registerPrompt("optimize-browsing", {
+    title: "Passive runtime health, degraded node alert & full-stack ISP posture check",
+    description: "Chains inspect_runtime_metrics, audit_ip_leak, audit_captcha_friction, and select_optimal_proxy(dry_run:true) into a single read-only diagnostic & self-heal report.",
+    argsSchema: {
+      browsing_group: z.string().optional().describe("General browsing Selector group name (default: Proxy)"),
+    },
+  }, ({ browsing_group }) => {
+    const grp = browsing_group?.trim() || "Proxy";
+    return {
+      messages: [{
+        role: "user",
+        content: {
+          type: "text",
+          text: `Perform a full-stack passive health, privacy, and anti-CAPTCHA inspection for '${grp}':\n1. Call inspect_runtime_metrics({ sample_ms: 800 }) and diff_runtime({}) to inspect live traffic/memory, degraded automatic fallback groups, and un-reloaded disk drift.\n2. Call audit_ip_leak({}) and audit_captcha_friction({ browsing_group: ${JSON.stringify(grp)} }).\n3. Call select_optimal_proxy({ group: ${JSON.stringify(grp)}, prefer: "balanced", dry_run: true }) to compare the current active node against available residential ISP and low-latency candidates.\n4. Report all findings and recommended minimal preview/switch actions without mutating configuration until I confirm.`,
+        },
+      }],
+    };
+  });
 
   return server;
 }
