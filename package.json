@@ -1,10 +1,10 @@
 {
   "name": "clash-verge-agent-mcp",
-  "version": "0.9.1",
+  "version": "1.0.0",
   "description": "Review-first MCP configuration control for Clash Verge Rev, with guarded runtime controls over local mihomo sockets.",
   "type": "module",
   "bin": { "clash-verge-agent-mcp": "dist/cli.js" },
-  "files": ["dist", "skills", "examples", "docs", "README.md", "README.en.md", "SETUP.md", "LICENSE"],
+  "files": ["dist", "skills", "examples", "docs", "README.md", "README.en.md", "SETUP.md", "SECURITY.md", "server.json", "LICENSE"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "node dist/cli.js",
@@ -23,5 +23,8 @@
     "typescript": "^5.9.0"
   },
   "license": "MIT",
-  "repository": { "type": "git", "url": "https://github.com/Moonlit-Pages/clash-verge-agent-mcp.git" }
+  "keywords": ["mcp", "model-context-protocol", "clash-verge", "clash-verge-rev", "mihomo", "proxy", "geosite", "geoip", "mmdb"],
+  "repository": { "type": "git", "url": "https://github.com/Moonlit-Pages/clash-verge-agent-mcp.git" },
+  "homepage": "https://github.com/Moonlit-Pages/clash-verge-agent-mcp#readme",
+  "bugs": { "url": "https://github.com/Moonlit-Pages/clash-verge-agent-mcp/issues" }
 }

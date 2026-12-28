@@ -23,7 +23,7 @@ CI 用 Linux 通用测试；若未装 mihomo，验证 fallback/negative cases �
 1. 给 `CLASH_VERGE_DIR` 对应 App 目录创建用户批准的备份，再在操作前 `get_status` 记录 mode、TUN/system proxy、profile、实际端口。保留原控制面证据，**不要写入真实 secret**。
 2. 从 `preview_change action:domain_direct` 预览 `test.invalid` 等不用于业务测试域（实际测试域按用户确认）；检查 private rules 顺序、候选 digest、是否影响 MATCH。不要选择“全域代理”。不要用无 core 的测试绕过。
 3. `apply_change` 按已获得的独立确认生成 `backup_id/txn`；在此服务默认未见 adapter 时确认为 file-write 而不是 live。用户可以通过 UI Reload 后 `read_config source:full`，核对规则是否渲染（refresh 的状态及 App 自动合并能覆盖候选）。若没有真 UI，停止并报告缺口；不要把写盘等同变更已生效。
-4. 对一个该域名的真实相关流量执行 `inspect_connections`，同时记录 `inspect_rules`；使用 `scripts/verifier.py baseline --url https://example.test` 的观测是 **TLS/DNS 对照**，不是云提供的账号级 egress 取证；通过显式控制端点与站点自己的“我的 IP”核查。不要用 `curl -x` 验证 TUN，它绕过了待测路径。
+4. 对一个该域名的真实相关流量执行 `inspect_connections`，同时结合内置只读工具 `verify_route`、`query_dns` 与 `inspect_rules` 核查；通过显式控制端点与站点自己的“我的 IP”交叉验证。不要仅用 `curl -x` 代替 TUN 全局路由验证。
 5. 回滚先观察 `rollback_change` 认的 `appliedSha`、`txn`；不手改一个字节再试“强制回滚”。比较原字节（或 digest）且再看 control/live 是否一起恢复。保存结果到私有测试报告，没有敏感字段。
 6. TUN 的测试须先手动可控开启一次? 由用户决定。服务校验 `ProcessName` 的 DIRECT 但不同 OS、不同版本可匹配不到；要验证实际流量、重启/router/OS 更新后重新观测，不用把 system_proxy 开关文件当全盘代理。若必须临时捕获，先约定恢复点/断网窗口/单独目标设备，失败退出不自动打 OS 动作。
 
@@ -41,4 +41,4 @@ CI 用 Linux 通用测试；若未装 mihomo，验证 fallback/negative cases �
 | 应用：游戏机/下载器/其他设备 | 日常系统代理未启、TUN 未启时，按相同应用网络走法核对 | 不抓取默认系统/其他设备路由；各服务访问仍保持原路由；原设备无权限外露 |
 | 无中断 | mihomo API selector/规则热更新 vs `PUT /configs` / UI reload / core replace | 只有前者可不主动重载；后者由 `reload` 短暂重建或换核引起，需单列实际掉线风险，不把测试未掉线视作普遍保证 |
 
-检查外部连接要遵照授权，不广抓无关用户凭证。对网站地理判断和公共 IP lookup 各自有盲点（库的返回时间、共享 egress、CDN Anycast）；最好用服务账户可合法导出的 session/IP 记录、公开 TLS 端点与 DNS 共同交叉。明确“不保证绝对匿名或绝对不中断”，所有测量都记录下来，并用 [verifier.py](../scripts/verifier.py) 给对可重复 TLS 结果。**脚本不带 HTTP Cookie、不支持把私密会话数据发给任意网址；当前脚本只记录直接 TLS 握手及可选用户显式 HTTP 查询，不含自动写入配置或重启。**
+检查外部连接要遵照授权，不广抓无关用户凭证。对网站地理判断和公共 IP lookup 各自有盲点（库的返回时间、共享 egress、CDN Anycast）；最好用服务账户可合法导出的 session/IP 记录、公开 TLS 端点与内置只读工具 `verify_route` / `query_dns` / `audit_routing` 共同交叉。明确“不保证绝对匿名或绝对不中断”。**内置 `verify_route` 探针为无状态请求（不携带 HTTP Cookie、不跟随重定向），不会把私密会话数据发给任意网址。**

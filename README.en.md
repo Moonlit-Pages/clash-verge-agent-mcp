@@ -6,7 +6,7 @@
 
 A review-first, local `stdio` **Model Context Protocol (MCP)** server for **Clash Verge Rev / Mihomo**. It strictly separates **configuration review** from **live network mutation**: validate with the real `mihomo -t` core, preview redacted diffs, confirm with single-use cryptographic tokens, and roll back atomically.
 
-> **Version: 0.9.1 (Release Candidate)**. Verified on Node.js ≥ 22 with real `mihomo -t` validation, Windows Named Pipe / Unix Domain Socket / Loopback HTTP transports, full MCP `tools` (27) + `resources` (4) + `prompts` (3), and Windows Defender (`MpCmdRun`) zero-false-positive compliance.
+> **Version: 1.0.0 (General Availability — SemVer 1.x Stable Contract)**. 100% pure Node.js ESM (zero Python dependencies). Verified on Node.js ≥ 22 with real `mihomo -t` validation, Windows Named Pipe / Unix Domain Socket / Loopback HTTP transports, full MCP `tools` (28) + `resources` (4) + `prompts` (3), and Windows Defender (`MpCmdRun`) zero-false-positive compliance. See [`SECURITY.md`](SECURITY.md) for the formal threat model.
 
 ---
 
@@ -29,7 +29,7 @@ A review-first, local `stdio` **Model Context Protocol (MCP)** server for **Clas
 
 ## Safety & Privacy Boundaries
 
-| Layer | v0.9.1 Guarantee |
+| Layer | v1.0.0 Guarantee |
 |---|---|
 | **Editable Targets** | Only manifest-registered local profiles and `rules` / `proxies` / `groups` / `merge` companions. Never overwrites subscription URLs or Clash Verge's own `clash-verge.yaml`. |
 | **Two-Phase Commit** | `preview_change` is dry-run only; `apply_change` requires single-use `preview_id` + `confirm_preview` and verifies SHA-256 against concurrent edits. |
@@ -79,7 +79,7 @@ node dist/cli.js --doctor
 
 ---
 
-## Tools (27), Resources (4) & Prompts (3)
+## Tools (28), Resources (4) & Prompts (3)
 
 | Category | Tools |
 |---|---|
@@ -87,7 +87,7 @@ node dist/cli.js --doctor
 | **Validate, Preview, Apply & Rollback** | `validate_config`, `preview_change` (single / `changes[]` bundle / `service_egress` & `tun_safe_guard` recipes), `apply_change`, `rollback_change`, `list_backups` |
 | **Geodata, Rule Penetration & Drift Audit** | `inspect_geodata` (`geosite.dat` / `geoip.dat` / `Country.mmdb` / `ASN.mmdb`), `inspect_rules` (with `.mrs` v1 binary `RULE-SET` & `IP-ASN`), `audit_routing` (batch trace), `diff_runtime`, `audit_companions` (self-heal) |
 | **Live Telemetry & Verification** | `query_dns`, `test_delay`, `verify_route` (loopback `mixed-port` probe + `/connections` correlation), `inspect_runtime_metrics` (`/traffic` + `/memory` + top processes), `read_logs` (file & live `/logs` stream) |
-| **Guarded Runtime Controls** | `set_proxy`, `set_mode` (`rule` / `direct` temporary), `set_network_switch`, `inspect_connections` (read / single `close_id` / scoped `drain_domains`), `flush_dns_cache` (`fakeip` / `dns` / `both`), `update_subscription` |
+| **Guarded Runtime Controls** | `set_proxy`, `selector_snapshot` (named runtime selector + `rule`/`direct` presets), `set_mode` (`rule` / `direct` temporary), `set_network_switch`, `inspect_connections` (read / single `close_id` / scoped `drain_domains`), `flush_dns_cache` (`fakeip` / `dns` / `both`), `update_subscription` |
 
 - **MCP Resources**: `clash-verge://status`, `clash-verge://profiles`, `clash-verge://companions/audit`, `clash-verge://backups`
 - **MCP Prompts**: `route-services`, `diagnose-domain`, `heal-after-update`

@@ -1219,3 +1219,63 @@ test("v0.9.1: structured [CODE] error envelope with Recovery hints, Codex TOML &
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v1.0.0 GA: guarded selector_snapshot (save/list/restore/delete, GLOBAL rejection, disappeared node skip), pure Node ESM packaging & SECURITY.md/server.json parity",async()=>{
+  const m=await mock(),f=await fixture("127.0.0.1:"+m.port); process.env.CLASH_VERGE_SECRET="mock-local-secret";
+  try {
+    // 1. Refuse saving snapshot if live mode is global
+    m.state.mode="global";
+    const rejGlobal=await tool(f.v,"selector_snapshot",{action:"save",name:"bad-global"});
+    assert.equal(rejGlobal.error,true);
+    assert.match(rejGlobal.message,/\[POLICY_REJECTED\]/);
+    m.state.mode="rule";
+
+    // 2. Save current selector choices ("Proxy" -> "Node-B")
+    await tool(f.v,"set_proxy",{group:"Proxy",target:"Node-B",confirm:"select Node-B before snapshot"});
+    const saved=await tool(f.v,"selector_snapshot",{action:"save",name:"daily-work",description:"Low latency work setup"});
+    assert.equal(saved.ok,true,JSON.stringify(saved));
+    assert.equal(saved.selections.Proxy,"Node-B");
+
+    const listed=await tool(f.v,"selector_snapshot",{action:"list"});
+    assert.equal(listed.count,1);
+    assert.equal(listed.snapshots[0].name,"daily-work");
+
+    // 3. Mutate live selector & mode, verify restore requires confirm, then restore
+    await tool(f.v,"set_proxy",{group:"Proxy",target:"Node-A",confirm:"switch to Node-A"});
+    await tool(f.v,"set_mode",{mode:"direct",temporary:true,confirm:"switch to direct"});
+    assert.equal((await tool(f.v,"selector_snapshot",{action:"restore",name:"daily-work"})).error,true);
+
+    const restored=await tool(f.v,"selector_snapshot",{action:"restore",name:"daily-work",confirm:"restore daily-work snapshot"});
+    assert.equal(restored.ok,true,JSON.stringify(restored));
+    assert.equal(restored.modeChanged,true);
+    assert.equal(m.state.mode,"rule");
+    assert.equal(m.groups.Proxy.now,"Node-B");
+
+    // 4. If a saved node disappears from the group, restore skips it gracefully instead of failing
+    m.groups.Proxy.all=["Node-A","DIRECT"];
+    m.groups.Proxy.now="Node-A";
+    const partial=await tool(f.v,"selector_snapshot",{action:"restore",name:"daily-work",confirm:"restore after node removal"});
+    assert.equal(partial.ok,true);
+    assert.equal(partial.skippedCount,1);
+    assert.match(partial.skipped.Proxy,/no longer a member/);
+
+    // 5. Delete snapshot
+    const del=await tool(f.v,"selector_snapshot",{action:"delete",name:"daily-work"});
+    assert.equal(del.ok,true);
+    assert.equal((await tool(f.v,"selector_snapshot",{action:"list"})).count,0);
+
+    // 6. Verify v1.0.0 GA artifacts & removal of legacy Python/probe scripts
+    const pkg=JSON.parse(await readFile(path.join(repo,"package.json"),"utf8"));
+    const srv=JSON.parse(await readFile(path.join(repo,"server.json"),"utf8"));
+    const sec=await readFile(path.join(repo,"SECURITY.md"),"utf8");
+    assert.equal(pkg.version,"1.0.0");
+    assert.equal(srv.version,"1.0.0");
+    assert.equal(srv.packages[0].version,"1.0.0");
+    assert.match(sec,/Threat Model/);
+    await assert.rejects(readFile(path.join(repo,"scripts","verifier.py")));
+    await assert.rejects(readFile(path.join(repo,"adapters","loopback-probe.mjs")));
+  } finally {
+    delete process.env.CLASH_VERGE_SECRET;
+    await m.close();
+    await rm(f.root,{recursive:true,force:true});
+  }
+});

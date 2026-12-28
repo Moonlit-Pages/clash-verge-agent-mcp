@@ -1,7 +1,7 @@
 ---
 name: clash-verge-config
 description: 通过 clash-verge-agent-mcp 读取、审计和修改 Clash Verge Rev 配置，执行有确认的代理切换、DNS/IPv6 检查及可回滚演练。适用于单个域名走指定节点、临时切到直连、排查为什么没有走代理以及稳定出口会话。不要用于设备指纹伪造或绕过访问控制。
-compatibility: 需安装仓库内 MCP 服务及本示例目录中的 scripts/verifier.py；不调用未经验证的 Tauri IPC。
+compatibility: 需安装本仓库纯 Node ESM MCP 服务（无 Python 依赖）；不调用未经验证的 Tauri IPC。
 ---
 
 # Clash Verge 配置操作
@@ -16,7 +16,7 @@ compatibility: 需安装仓库内 MCP 服务及本示例目录中的 scripts/ver
 
 1. 调 `get_status` 与 `list_profiles`，确定配置 ID、实时模式、版本、mixed-port 和开关。控制器离线时只允许读文件或报告离线，不判断运行状态。
 2. `read_config` 读原配置；规则应看 `source=full` 的运行时结果。改外部订阅前同时检查 `companion=rules|groups|proxies`，不要误把重写源文件当成用户的合并覆盖。
-3. 改变路由前取直接的日上网样本和领域样本。`scripts/verifier.py baseline --url URL ...` 不注入代理环境、不做 DNS 改写，记录选定的对照 URL 的已有连接观察（见脚本使用说明）。先 `inspect_connections`，再把真实应用的请求与当时的规则、链路关联。
+3. 改变路由前用内置只读工具 `verify_route`、`query_dns` 与 `audit_routing` 取日常上网样本和目标域名样本。先 `inspect_connections`，再把真实应用的请求与当时的规则、链路关联。
 4. 最小修改：一次性读入并创建 `preview_change`。结构化规则优先，完整 YAML 或补丁都要在预览里核对；不自动删除 REJECT 规则，不切换到 GLOBAL，不清理别人的连接。
 5. 确认 `preview_id`、`confirm_preview` 与用户的变更范围。只有用户对这次具体写回授权后才调用 `apply_change`。两次调用分开；返回 `applied:false` 时真实运行时还没有被 MCP 改变。经用户允许在应用 UI 中应用或配置受信任的 adapter，再查实际状态。
 6. `inspect_connections`、`inspect_rules` 及外部样本验证实际效果；保存发布用证据、回滚 ID 与票据。需要回滚时先确认原文件仍匹配并让用户确认 `rollback_change`。App 重启/重载可能影响其他连接，单独告知；不要将此包称为“只改一个 TCP 流”的热补丁。

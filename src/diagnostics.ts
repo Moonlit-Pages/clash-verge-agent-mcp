@@ -588,3 +588,171 @@ export async function handleFlushDnsCache(out: Vault, v: Record<string, any>, si
     liveApplied: flushed.length > 0,
   };
 }
+
+interface StoredSelectorSnapshot {
+  name: string;
+  description: string;
+  createdAt: number;
+  profile: string | null;
+  mode: "rule" | "direct";
+  selections: Record<string, string>;
+}
+
+async function readSnapshotsMap(out: Vault): Promise<Record<string, StoredSelectorSnapshot>> {
+  const file = path.join(out.paths.root, "agent-scenes.json");
+  try {
+    const parsed = JSON.parse(await readFile(file, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeSnapshotsMap(out: Vault, scenes: Record<string, StoredSelectorSnapshot>): Promise<void> {
+  const file = path.join(out.paths.root, "agent-scenes.json");
+  await out.atomic(file, JSON.stringify(scenes, null, 2) + "\n");
+}
+
+export async function handleSelectorSnapshot(out: Vault, v: Record<string, any>, signal?: AbortSignal) {
+  const action = String(v.action ?? "list");
+  if (!["list", "save", "restore", "delete"].includes(action)) {
+    throw new Error("selector_snapshot action must be 'list', 'save', 'restore', or 'delete'.");
+  }
+
+  if (action === "list") {
+    const scenes = await readSnapshotsMap(out);
+    const items = Object.values(scenes)
+      .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
+      .map((s) => ({
+        name: s.name,
+        description: s.description || null,
+        createdAt: s.createdAt,
+        profile: s.profile ?? null,
+        mode: s.mode,
+        groupCount: Object.keys(object(s.selections)).length,
+      }));
+    return { count: items.length, snapshots: items };
+  }
+
+  const rawName = String(v.name ?? "").trim();
+  if (!rawName || !/^[A-Za-z0-9_\u4e00-\u9fa5 -]{1,64}$/.test(rawName)) {
+    throw new Error("selector_snapshot requires a valid snapshot name (1..64 alphanumeric/CJK/dash/underscore chars).");
+  }
+
+  if (action === "delete") {
+    return await out.withState(async () => {
+      const scenes = await readSnapshotsMap(out);
+      if (!(rawName in scenes)) throw new Error(`Snapshot '${rawName}' does not exist.`);
+      delete scenes[rawName];
+      await writeSnapshotsMap(out, scenes);
+      return { ok: true, deleted: rawName, remaining: Object.keys(scenes).length };
+    });
+  }
+
+  const { client } = await resolveControllerClient(out, v, signal);
+
+  if (action === "save") {
+    const [configs, proxiesResp, idx] = await Promise.all([
+      client.get("/configs"),
+      client.get("/proxies"),
+      out.profileIndex().catch(() => ({ current: undefined })),
+    ]);
+    const liveMode = String(configs?.mode ?? "rule").toLowerCase();
+    if (liveMode === "global") {
+      throw new Error("POLICY_REJECTED: global mode cannot be saved into a daily-use selector snapshot; switch to rule mode first.");
+    }
+    const mode: "rule" | "direct" = liveMode === "direct" ? "direct" : "rule";
+    const proxiesMap = object(proxiesResp?.proxies);
+    const selections: Record<string, string> = {};
+    for (const [gName, gVal] of Object.entries(proxiesMap)) {
+      if (gName === "GLOBAL") continue;
+      if (gVal?.type === "Selector" && typeof gVal.now === "string" && gVal.now.length > 0) {
+        selections[gName] = gVal.now;
+      }
+    }
+    const entry: StoredSelectorSnapshot = {
+      name: rawName,
+      description: typeof v.description === "string" ? v.description.trim().slice(0, 160) : "",
+      createdAt: Date.now(),
+      profile: idx.current ?? null,
+      mode,
+      selections,
+    };
+    await out.withState(async () => {
+      const scenes = await readSnapshotsMap(out);
+      const keys = Object.keys(scenes);
+      if (!(rawName in scenes) && keys.length >= 30) {
+        throw new Error("Snapshot limit (30) reached; delete an unused snapshot first.");
+      }
+      scenes[rawName] = entry;
+      await writeSnapshotsMap(out, scenes);
+    });
+    return {
+      ok: true,
+      saved: rawName,
+      mode,
+      groupCount: Object.keys(selections).length,
+      selections,
+    };
+  }
+
+  // action === "restore"
+  if (!v.confirm) {
+    throw new Error("CONFIRMATION_REQUIRED: restoring a selector snapshot changes live routing across groups; pass confirm.");
+  }
+  const scenes = await readSnapshotsMap(out);
+  const scene = scenes[rawName];
+  if (!scene) throw new Error(`Snapshot '${rawName}' does not exist; call selector_snapshot({ action: 'list' }).`);
+  if (!["rule", "direct"].includes(String(scene.mode))) {
+    throw new Error("POLICY_REJECTED: stored snapshot contains an unsupported mode.");
+  }
+
+  const restoreMode = v.restore_mode !== false;
+  let modeChanged = false;
+  if (restoreMode) {
+    const beforeCfg = await client.get("/configs");
+    if (String(beforeCfg?.mode ?? "").toLowerCase() !== scene.mode) {
+      await client.patch("/configs", { mode: scene.mode });
+      modeChanged = true;
+    }
+  }
+
+  const proxiesResp = await client.get("/proxies");
+  const liveProxies = object(proxiesResp?.proxies);
+  const restored: Record<string, string> = {};
+  const unchanged: string[] = [];
+  const skipped: Record<string, string> = {};
+
+  for (const [groupName, targetNode] of Object.entries(object(scene.selections))) {
+    if (groupName === "GLOBAL") continue;
+    const g = liveProxies[groupName];
+    if (!g || g.type !== "Selector" || !Array.isArray(g.all)) {
+      skipped[groupName] = "Selector group not present in current runtime";
+      continue;
+    }
+    if (!g.all.includes(targetNode)) {
+      skipped[groupName] = `Target '${targetNode}' is no longer a member of '${groupName}'`;
+      continue;
+    }
+    if (g.now === targetNode) {
+      unchanged.push(groupName);
+      continue;
+    }
+    await client.put(`/proxies/${encodeURIComponent(groupName)}`, { name: targetNode });
+    restored[groupName] = targetNode;
+  }
+
+  return {
+    ok: true,
+    restoredSnapshot: rawName,
+    mode: scene.mode,
+    modeChanged,
+    restoredCount: Object.keys(restored).length,
+    unchangedCount: unchanged.length,
+    skippedCount: Object.keys(skipped).length,
+    restored,
+    ...(Object.keys(skipped).length ? { skipped } : {}),
+    closedConnections: false,
+    liveApplied: true,
+  };
+}

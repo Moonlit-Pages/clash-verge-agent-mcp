@@ -4,7 +4,7 @@ import { callTool, runSummary, toolNames, type ToolName } from "./intent.js";
 import { resolvePaths, Vault } from "./safety.js";
 
 export function createServer(vault = new Vault(resolvePaths())) {
-  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "0.9.1" });
+  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "1.0.0" });
   const readConfig = z.object({
     profile: z.string().optional(), controller: z.string().optional(), unix_socket: z.string().optional(), named_pipe: z.string().optional(),
   });
@@ -105,6 +105,7 @@ export function createServer(vault = new Vault(resolvePaths())) {
     subscription_quota: { title: "Read cached subscription traffic & expiry", description: "Read-only quota inspector reading cached subscription-userinfo metadata from profiles.yaml (used/total/remaining GB, percentage, expiry date) without making outbound HTTP requests or exposing subscription URLs.", input: z.object({ profile: z.string().optional() }), destructive: false, readOnly: true },
     audit_routing: { title: "Batch-audit domain routing & DNS resolution", description: "Read-only batch routing tracer: resolves up to 30 domains through mihomo /dns/query and evaluates each (domain + resolved IP) across explicit rules, GEOSITE, GEOIP, MMDB IP-ASN, and YAML/text/.mrs RULE-SETs to report firstMatch and target summary.", input: readConfig.extend({ domains: z.array(z.string().min(1).max(253)).min(1).max(30), resolve_ip: z.boolean().optional() }), destructive: false, readOnly: true },
     flush_dns_cache: { title: "Flush fake-ip and/or DNS cache", description: "Guarded runtime cache flush (/cache/fakeip/flush and/or /cache/dns/flush) after DNS or rule updates so stale fake-ip mappings do not linger. Requires confirm.", input: readConfig.extend({ cache: z.enum(["fakeip", "dns", "both"]).optional(), confirm: z.string() }), destructive: true, readOnly: false },
+    selector_snapshot: { title: "Manage named runtime selector snapshots", description: "Save, list, delete, or restore named combinations of live Selector group choices and rule/direct mode (stored in agent-scenes.json without touching persistent YAML). GLOBAL mode is rejected; action='restore' requires confirm and safely skips disappeared nodes.", input: readConfig.extend({ action: z.enum(["list", "save", "restore", "delete"]).optional(), name: z.string().max(64).optional(), description: z.string().max(160).optional(), restore_mode: z.boolean().optional(), confirm: z.string().optional() }), destructive: true, readOnly: false },
     list_backups: { title: "Audit previews, backups and file drift", description: "Read-only view of the local agent-mcp.json journal: pending previews, active rollbackable transaction, and whether target files drifted on disk since apply.", input: z.object({ limit: z.number().int().min(1).max(40).optional(), include_previews: z.boolean().optional() }), destructive: false, readOnly: true },
     diff_runtime: { title: "Compare disk config vs live runtime", description: "Read-only drift inspector comparing the synthesized disk profile + companions against the live mihomo controller (/configs, /rules, /proxies) to detect un-reloaded disk edits, temporary runtime mode/TUN switches, and degraded automatic fallback/url-test groups.", input: readConfig, destructive: false, readOnly: true },
     audit_companions: { title: "Audit companion health & self-heal references", description: "Read-only resilience audit across groups/rules/merge companions after subscription updates: detects dangling node/group/DNS-#fragment references, shadowed dead rules, and dropped provider DNS policies, returning similarity-ranked replacement suggestions and ready-to-preview self-healing arguments.", input: z.object({ profile: z.string().optional() }), destructive: false, readOnly: true },
@@ -114,7 +115,7 @@ export function createServer(vault = new Vault(resolvePaths())) {
   };
   for (const name of toolNames) {
     const s = specs[name];
-    server.registerTool(name, { title: s.title, description: s.description + " May write files: " + ["preview_change", "apply_change", "rollback_change", "set_network_switch"].includes(name) + ". Destructive or live-change capable: " + s.destructive + ".", inputSchema: s.input, annotations: { readOnlyHint: s.readOnly, destructiveHint: s.destructive, idempotentHint: false, openWorldHint: false } }, async (args, extra) => {
+    server.registerTool(name, { title: s.title, description: s.description + " May write files: " + ["preview_change", "apply_change", "rollback_change", "set_network_switch", "selector_snapshot"].includes(name) + ". Destructive or live-change capable: " + s.destructive + ".", inputSchema: s.input, annotations: { readOnlyHint: s.readOnly, destructiveHint: s.destructive, idempotentHint: false, openWorldHint: false } }, async (args, extra) => {
       const r = await callTool(name, args as Record<string, any>, vault, extra.signal);
       const raw = r.content?.[0]?.text;
       let validated = raw;

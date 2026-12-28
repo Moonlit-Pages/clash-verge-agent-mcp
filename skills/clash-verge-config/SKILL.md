@@ -35,12 +35,13 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `read_logs` `list_backups` | 只读；读取 `logs/` 磁盘日志或 `source:"stream"` 实时采样 `/logs` 核心流（全量脱敏）、审计备份漂移 |
 | `inspect_runtime_metrics` `subscription_quota` | 只读；实时采样网速/内核内存与进程流量 Top 榜、零联网查看订阅剩余流量与到期日 |
 | `audit_routing` `flush_dns_cache` | `audit_routing` 只读批量解析域名 IP 并跨全引擎追踪首条命中；`flush_dns_cache` 需确认清理 `fakeip`/`dns` 缓存 |
+| `selector_snapshot` | 保存/列出/删除或经用户 `confirm` 恢复运行时 Selector 节点组合与 `rule`/`direct` 模式（拒绝 `GLOBAL`，不改持久化 YAML） |
 | `diff_runtime` `audit_companions` | 只读；对比磁盘合成配置与实时运行时漂移，并在订阅刷新后扫描配套层悬空节点/组/DNS 引用与死规则、生成一键自愈预览建议 |
 | `compare_profiles` | 只读；对比两个 Profile 的节点地区分布、策略组差异及当前配套层迁移兼容性 |
 | `update_subscription` | **节点和出口会变、用户确认**；已配置本地 provider 刷新，不给订阅 URL |
 | `adapter_status` | 只读；Opt-in app adapter，无配置时不能声称自动 reload |
 
-每次开始取 `get_status`、`list_profiles`，读相关配置和当前规则。确认谁是当前 profile、merge 是否覆盖、有无自动更新。先建立 `scripts/verifier.py baseline` 所记录的无代理对照与实际应用链路、时区和 DNS 观察；不在无证据下报告"不会影响日常上网"。超时/错误先读状态再决定是否重试。绝不留半写的 `.tmp` 或把临时 lock 强行删。
+每次开始取 `get_status`、`list_profiles`，读相关配置和当前规则。确认谁是当前 profile、merge 是否覆盖、有无自动更新。先用内置只读工具 `verify_route`、`query_dns` 与 `audit_routing` 记录基线路由与 DNS 观察；不在无证据下报告"不会影响日常上网"。超时/错误先读状态再决定是否重试。绝不留半写的 `.tmp` 或把临时 lock 强行删。
 
 ## 三个标准流程
 

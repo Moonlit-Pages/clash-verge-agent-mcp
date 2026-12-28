@@ -21,14 +21,14 @@ import {
   type GeoIpIndex,
   type GeoSiteIndex,
 } from "./geodata.js";
-import { handleFlushDnsCache, handleInspectRuntimeMetrics, handleListBackups, handleQueryDns, handleReadLogs, handleSubscriptionQuota, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
+import { handleFlushDnsCache, handleInspectRuntimeMetrics, handleListBackups, handleQueryDns, handleReadLogs, handleSelectorSnapshot, handleSubscriptionQuota, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
 import { computeRuntimeDiff, expandPolicyRecipe } from "./recipes.js";
 import { extractMmdbSummary, loadMmdb, loadMrsFile, lookupMmdbIp, mrsDomainSetMatches, mrsIpCidrSetMatches, type MmdbDatabase, type MrsRuleSet } from "./mmdb_mrs.js";
 import { handleAuditCompanions } from "./audit.js";
 import { handleCompareProfiles } from "./doctor.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "list_backups" | "diff_runtime" | "audit_companions" | "compare_profiles" | "update_subscription" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "list_backups", "diff_runtime", "audit_companions", "compare_profiles", "update_subscription", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "compare_profiles" | "update_subscription" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "compare_profiles", "update_subscription", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -779,6 +779,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   if (name === "inspect_runtime_metrics") return await handleInspectRuntimeMetrics(out, v, signal);
   if (name === "subscription_quota") return await handleSubscriptionQuota(out, pid(v.profile));
   if (name === "flush_dns_cache") return await handleFlushDnsCache(out, v, signal);
+  if (name === "selector_snapshot") return await handleSelectorSnapshot(out, v, signal);
   if (name === "audit_routing") {
     if (!Array.isArray(v.domains) || v.domains.length < 1 || v.domains.length > 30) {
       throw new Error("audit_routing requires 1..30 domains.");
@@ -1687,5 +1688,5 @@ function diffPreview(before: string, after: string) {
   return { additions: b.length - common, removals: a.length - common, unifiedPreview: out, note: "Only validation and diff are provided; unchanged existing credentials may appear, so do not publish previews." };
 }
 export function runSummary(name: ToolName, args: Record<string, any>) {
-  return { name, mayModifyFiles: ["preview_change", "apply_change", "rollback_change", "set_network_switch", "update_subscription"].includes(name), canModifyLive: ["apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "flush_dns_cache", "update_subscription"].includes(name), args: redact(args) };
+  return { name, mayModifyFiles: ["preview_change", "apply_change", "rollback_change", "set_network_switch", "selector_snapshot", "update_subscription"].includes(name), canModifyLive: ["apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "flush_dns_cache", "selector_snapshot", "update_subscription"].includes(name), args: redact(args) };
 }

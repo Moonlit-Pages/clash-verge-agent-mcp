@@ -1,0 +1,50 @@
+name: Release to npm
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-npm:
+    name: Verify & Publish with Provenance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Enable Corepack & install dependencies
+        run: |
+          corepack enable
+          corepack pnpm install --frozen-lockfile
+
+      - name: Run repository hygiene gate
+        run: node scripts/check-hygiene.mjs
+
+      - name: Download pinned mihomo core for release gate
+        run: |
+          mkdir -p "$RUNNER_TEMP/mihomo-bin"
+          curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.20/mihomo-linux-amd64-v1.19.20.gz" \
+            | gunzip -c > "$RUNNER_TEMP/mihomo-bin/mihomo"
+          chmod +x "$RUNNER_TEMP/mihomo-bin/mihomo"
+
+      - name: Build & run full integration test suite
+        env:
+          CLASH_VERGE_TEST_MIHOMO: ${{ runner.temp }}/mihomo-bin/mihomo
+        run: |
+          corepack pnpm build
+          node --test test/*.test.mjs
+
+      - name: Publish to npm with SLSA Provenance (when NPM_TOKEN is configured)
+        if: ${{ env.NODE_AUTH_TOKEN != '' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public

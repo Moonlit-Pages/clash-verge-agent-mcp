@@ -27,6 +27,7 @@
 | `subscription_quota` | 可选 `profile` | `subscriptions[uid,name,usedGB,totalGB,remainingGB,usagePercent,expireDate,daysRemaining]`（隐藏订阅 URL） | profile 不存在 |
 | `audit_routing` | ★ `domains`(1..30)，可选 `resolve_ip`(默认 `true`) 及控制器覆盖参数 | `totalDomains,engines,byTarget{},results[domain,resolvedIp,ruleIndex,ruleType,rulePayload,target]` | 非法域名或控制器离线 |
 | `flush_dns_cache` ★破坏性 | ★ `confirm`，可选 `cache` (`fakeip\|dns\|both`，默认 `fakeip`) | `ok,requested,flushed[],liveApplied` | 缺确认或控制器离线 |
+| `selector_snapshot` | `action` (`list\|save\|restore\|delete`，默认 `list`)、可选 `name,description,restore_mode`；`restore` 需 ★ `confirm` | `snapshots[]` 或 `saved` / `restoredSnapshot,restored{},skipped{}` | `GLOBAL` 模式拒绝、`restore` 缺确认、快照不存在 |
 | `list_backups` | 可选 `limit(1..40),include_previews` | `activeBackupId,hasPendingInterruptedTx,backups[id,kind,state,activeForRollback,drifted]` | 自动清理超期未应用的 `previewOnly` 快照 |
 | `diff_runtime` | 可选 `profile` 及控制器覆盖参数 | `inSync,reloadRecommended,counts,settingDrifts[],groups{onlyOnDisk,onlyInRuntime,memberMismatches,degradedAutomaticGroups},rules{headAligned,pendingOnDiskSample,onlyInRuntimeSample}` | 控制器不可达或 profile 不存在 |
 | `audit_companions` | 可选 `profile` | `healthy,inventory,issues{danglingGroupMembers,danglingGroupProviders,danglingRules,shadowedRules,danglingDnsRefs,droppedProviderPolicies},suggestedPreviewArgs` | profile 不存在或非 local/remote 宿主 |
