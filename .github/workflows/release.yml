@@ -53,7 +53,7 @@ jobs:
           PUBLISHED_VER="$(npm view --userconfig=/dev/null clash-verge-agent-mcp@"$PKG_VER" version 2>/dev/null || true)"
           if [ "$PUBLISHED_VER" = "$PKG_VER" ]; then
             echo "clash-verge-agent-mcp@$PKG_VER is already live on npm; proceeding to MCP Registry sync."
-          elif [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+          elif [ -n "${NODE_AUTH_TOKEN:-}" ] && [ "${NODE_AUTH_TOKEN}" != "XXXXX-XXXXX-XXXXX-XXXXX" ]; then
             npm publish --provenance --access public
           else
             rm -f "${NPM_CONFIG_USERCONFIG:-}"

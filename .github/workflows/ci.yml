@@ -51,7 +51,7 @@ jobs:
           URL="https://github.com/MetaCubeX/mihomo/releases/download/v1.19.20/${{ matrix.mihomo_asset }}"
           curl -fsSL "$URL" -o "$RUNNER_TEMP/mihomo-bin/archive"
           if [[ "${{ matrix.mihomo_asset }}" == *.zip ]]; then
-            unzip -q "$RUNNER_TEMP/mihomo-bin/archive" -d "$RUNNER_TEMP/mihomo-bin"
+            7z x -y "$RUNNER_TEMP/mihomo-bin/archive" "-o$RUNNER_TEMP/mihomo-bin" >/dev/null || tar -xf "$RUNNER_TEMP/mihomo-bin/archive" -C "$RUNNER_TEMP/mihomo-bin"
             FOUND="$(find "$RUNNER_TEMP/mihomo-bin" -name '*.exe' | head -n 1)"
             mv "$FOUND" "$RUNNER_TEMP/mihomo-bin/${{ matrix.bin_name }}"
           else
