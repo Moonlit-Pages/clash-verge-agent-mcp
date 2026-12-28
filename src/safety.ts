@@ -23,6 +23,7 @@ function discoverVergeDataDir(): string {
     "io.github.clash-verge-rev.clash-verge-rev",
     "io.github.clash-verge-rev.clash-verge",
     "clash-verge",
+    "clash-nyanpasu",
   ];
   const bases = platform() === "win32"
     ? [process.env.APPDATA || path.join(home, "AppData", "Roaming")]

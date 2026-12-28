@@ -25,8 +25,10 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `apply_change` | **破坏性、用户确认**；用上一步隔离生成的 `preview_id`/`confirm_preview`；不自动关闭连接 |
 | `rollback_change` | **破坏性、用户确认**；已应用备份及票据，保护之后的手改 |
 | `set_proxy` | **可能影响共享选择器的其他流量**；只切明确 Selector，检查旧连接 |
+| `select_fastest_proxy` | 受控单组并发测速择优：支持 `filter_regex`（如仅挑 `🇺🇸\|家宽`），默认 `dry_run:true` 返回 Top 5 候选与离线节点列表；经用户 `confirm` 后切换，可选配合 `drain_domains` 仅刷新指定业务域名连接池 |
 | `set_mode` | **临时影响全部规则**；仅 rule/direct，global 被拒绝 |
 | `set_network_switch` | **系统级捕获、用户确认**；只保存 verge 开关，不能代用户点 UI接管理权限 |
+| `configure_tun_posture` | **两阶段备份/回滚**管理 `config.yaml` 的 TUN 姿态（`strict_route`、`route_exclude_address`、`stack`、`mtu`）；`inspect` 只读，`preview` 出票据，`apply`/`rollback` 需确认 |
 | `inspect_connections` | **关闭单条或按明确域名后缀受控排空时破坏性**；支持 `close_id` 或最多 5 个明确域名后缀 `drain_domains`（上限 ≤50 条），严禁全量断流 |
 | `inspect_rules` | 只读；同时穿透显式域名/CIDR、`GEOSITE`（`geosite.dat`）、`GEOIP`（`geoip.dat`/`Country.mmdb`）、`IP-ASN`（`ASN.mmdb`）与本地 YAML/text/`.mrs` `RULE-SET` 返回 `firstMatch` |
 | `inspect_geodata` | 只读；查询本机 `geosite.dat`、`geoip.dat`、`Country.mmdb`、`ASN.mmdb` 类目或按域名/IP 反查国家码与 ASN/运营商 |

@@ -4,9 +4,9 @@ import path from "node:path";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { isIP } from "node:net";
 import { clip, hash, type Vault } from "./safety.js";
-import { parseConfig, object } from "./schema.js";
+import { parseConfig, serializeConfig, object } from "./schema.js";
 import { MihomoClient } from "./client.js";
-import { isLoopback, redactText } from "./redact.js";
+import { isLoopback, redact, redactText } from "./redact.js";
 
 export interface ControllerTarget {
   controller?: string;
@@ -755,4 +755,298 @@ export async function handleSelectorSnapshot(out: Vault, v: Record<string, any>,
     closedConnections: false,
     liveApplied: true,
   };
+}
+
+export async function handleSelectFastestProxy(out: Vault, v: Record<string, any>, signal?: AbortSignal) {
+  const groupName = String(v.group ?? "").trim();
+  if (!groupName || groupName === "GLOBAL") {
+    throw new Error("POLICY_REJECTED: select_fastest_proxy requires a named non-GLOBAL Selector group.");
+  }
+  const dryRun = v.dry_run !== false && !v.confirm;
+  if (!dryRun && !v.confirm) {
+    throw new Error("CONFIRMATION_REQUIRED: switching to the fastest node requires confirm (or pass dry_run:true to preview top candidates).");
+  }
+  const testUrl = typeof v.url === "string" && v.url.trim() ? v.url.trim() : "https://www.gstatic.com/generate_204";
+  let parsedUrl: URL;
+  try { parsedUrl = new URL(testUrl); } catch { throw new Error("Invalid healthcheck URL."); }
+  if (!["http:", "https:"].includes(parsedUrl.protocol) || parsedUrl.username || parsedUrl.password || isLoopback(parsedUrl.hostname)) {
+    throw new Error("Healthcheck URL must be an unauthenticated public http(s) endpoint.");
+  }
+  const timeout = Math.max(300, Math.min(15000, Math.trunc(v.timeout ?? 4000)));
+  let filterRe: RegExp | null = null;
+  if (typeof v.filter_regex === "string" && v.filter_regex.trim()) {
+    try { filterRe = new RegExp(v.filter_regex); } catch { throw new Error("Invalid filter_regex."); }
+  }
+
+  const { client } = await resolveControllerClient(out, v, signal, timeout + 4000);
+  const proxiesResp = await client.get("/proxies");
+  const proxiesMap = object(proxiesResp?.proxies);
+  const grp = proxiesMap[groupName];
+  if (!grp || grp.type !== "Selector" || !Array.isArray(grp.all)) {
+    throw new Error(`Group '${groupName}' is not an explicit Selector group in the live controller.`);
+  }
+
+  const rawDelays = object(await client.get(`/group/${encodeURIComponent(groupName)}/delay?url=${encodeURIComponent(testUrl)}&timeout=${timeout}`));
+  const candidatePool: string[] = grp.all.filter((n: string) => {
+    if (["DIRECT", "REJECT", "REJECT-DROP", "PASS"].includes(n)) return false;
+    return filterRe ? filterRe.test(n) : true;
+  });
+  if (candidatePool.length === 0) {
+    throw new Error("select_fastest_proxy matched zero candidate members in this Selector (check filter_regex).");
+  }
+
+  const alive: Array<{ name: string; delayMs: number }> = [];
+  const deadNodes: string[] = [];
+  for (const n of candidatePool) {
+    const d = rawDelays[n];
+    if (typeof d === "number" && Number.isFinite(d) && d > 0) alive.push({ name: n, delayMs: d });
+    else deadNodes.push(n);
+  }
+  alive.sort((a, b) => a.delayMs - b.delayMs || a.name.localeCompare(b.name));
+
+  if (alive.length === 0) {
+    return {
+      ok: false,
+      dryRun,
+      group: groupName,
+      previous: grp.now ?? null,
+      testedCount: candidatePool.length,
+      top5: [],
+      deadNodes,
+      liveApplied: false,
+      note: "All candidate nodes timed out or failed latency probe; selector was left unchanged.",
+    };
+  }
+
+  const best = alive[0];
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      group: groupName,
+      current: grp.now ?? null,
+      recommended: best,
+      testedCount: candidatePool.length,
+      top5: alive.slice(0, 5),
+      deadNodes,
+      liveApplied: false,
+      note: "Dry-run latency ranking complete. Call again with dry_run:false and confirm to switch.",
+    };
+  }
+
+  const previous = grp.now ?? null;
+  if (previous !== best.name) {
+    await client.put(`/proxies/${encodeURIComponent(groupName)}`, { name: best.name });
+  }
+  const verifyNow = (await client.get(`/proxies/${encodeURIComponent(groupName)}`))?.now;
+  if (verifyNow !== best.name) throw new Error("Controller did not confirm selector switch.");
+
+  let drained: { domains: string[]; closedCount: number } | undefined;
+  if (Array.isArray(v.drain_domains) && v.drain_domains.length > 0) {
+    if (v.drain_domains.length > 5) throw new Error("SCOPED_DRAIN_LIMIT: drain_domains accepts at most 5 concrete domain suffixes.");
+    const suffixes = v.drain_domains.map((d: unknown) => {
+      const clean = ensurePublicHostname(String(d ?? "").replace(/^\+\./, "").replace(/^\./, ""));
+      if (!clean.includes(".")) throw new Error(`Invalid drain domain '${String(d)}'.`);
+      return clean;
+    });
+    const maxClose = Math.max(1, Math.min(50, Math.trunc(v.max_close ?? 25)));
+    const snap = await client.get("/connections").catch(() => ({ connections: [] }));
+    const matching = (Array.isArray(snap?.connections) ? snap.connections : []).filter((c: any) => {
+      const h = String(c?.metadata?.host || c?.metadata?.sniffHost || "").toLowerCase().replace(/\.$/, "");
+      return Boolean(h) && suffixes.some((suf) => h === suf || h.endsWith(`.${suf}`));
+    }).slice(0, maxClose);
+    let closedCount = 0;
+    for (const conn of matching) {
+      if (typeof conn?.id === "string" && /^[a-zA-Z0-9_-]{4,160}$/.test(conn.id)) {
+        await client.delete(`/connections/${encodeURIComponent(conn.id)}`).catch(() => null);
+        closedCount++;
+      }
+    }
+    drained = { domains: suffixes, closedCount };
+  }
+
+  return {
+    ok: true,
+    dryRun: false,
+    group: groupName,
+    previous,
+    selected: best.name,
+    delayMs: best.delayMs,
+    testedCount: candidatePool.length,
+    top5: alive.slice(0, 5),
+    deadNodes,
+    ...(drained ? { drainedConnections: drained } : { closedConnections: false }),
+    liveApplied: true,
+  };
+}
+
+const ALLOWED_TUN_STACKS = new Set(["system", "gvisor", "mixed", "mips"]);
+
+function isValidCidr(cidr: string): boolean {
+  const parts = cidr.trim().split("/");
+  if (parts.length !== 2) return false;
+  const fam = isIP(parts[0]);
+  const bits = Number(parts[1]);
+  if (!Number.isInteger(bits) || bits < 0) return false;
+  if (fam === 4) return bits <= 32;
+  if (fam === 6) return bits <= 128;
+  return false;
+}
+
+export async function handleConfigureTunPosture(out: Vault, v: Record<string, any>) {
+  const action = String(v.action ?? "inspect");
+  if (!["inspect", "preview", "apply", "rollback"].includes(action)) {
+    throw new Error("configure_tun_posture action must be 'inspect', 'preview', 'apply', or 'rollback'.");
+  }
+  const cfgPath = out.paths.config;
+  const rawCurrent = await readFile(cfgPath, "utf8").catch(() => "{}");
+  const currentData = parseConfig(rawCurrent).data;
+  const currentTun = object(currentData.tun);
+  const vergeData = parseConfig(await readFile(out.paths.verge, "utf8").catch(() => "{}")).data;
+
+  if (action === "inspect") {
+    return {
+      tunSwitchEnabledInVerge: Boolean(vergeData.enable_tun_mode),
+      configDigest: hash(rawCurrent),
+      tun: {
+        stack: currentTun.stack ?? null,
+        autoRoute: currentTun["auto-route"] ?? null,
+        strictRoute: currentTun["strict-route"] ?? false,
+        autoDetectInterface: currentTun["auto-detect-interface"] ?? null,
+        dnsHijack: currentTun["dns-hijack"] ?? [],
+        mtu: currentTun.mtu ?? null,
+        routeExcludeAddress: currentTun["route-exclude-address"] ?? [],
+      },
+    };
+  }
+
+  return await out.withState(async () => {
+    await out.ensureDir();
+
+    if (action === "preview") {
+      const nextTun: Record<string, any> = { ...currentTun };
+      let mutated = false;
+      if (typeof v.strict_route === "boolean") { nextTun["strict-route"] = v.strict_route; mutated = true; }
+      if (typeof v.auto_route === "boolean") { nextTun["auto-route"] = v.auto_route; mutated = true; }
+      if (typeof v.auto_detect_interface === "boolean") { nextTun["auto-detect-interface"] = v.auto_detect_interface; mutated = true; }
+      if (typeof v.stack === "string") {
+        const st = v.stack.toLowerCase();
+        if (!ALLOWED_TUN_STACKS.has(st)) throw new Error("Invalid TUN stack; allowed: system, gvisor, mixed, mips.");
+        nextTun.stack = st;
+        mutated = true;
+      }
+      if (v.mtu !== undefined) {
+        const mtu = Number(v.mtu);
+        if (!Number.isInteger(mtu) || mtu < 576 || mtu > 9000) throw new Error("Invalid TUN mtu (576..9000).");
+        nextTun.mtu = mtu;
+        mutated = true;
+      }
+      if (Array.isArray(v.dns_hijack)) {
+        if (!v.dns_hijack.length || v.dns_hijack.some((h: unknown) => typeof h !== "string" || !/^(?:any|[0-9a-fA-F:.]+):53$/.test(h))) {
+          throw new Error("dns_hijack entries must match 'any:53' or '<ip>:53'.");
+        }
+        nextTun["dns-hijack"] = v.dns_hijack;
+        mutated = true;
+      }
+      if (Array.isArray(v.route_exclude_address)) {
+        for (const cidr of v.route_exclude_address) {
+          if (typeof cidr !== "string" || !isValidCidr(cidr)) throw new Error(`Invalid CIDR '${String(cidr)}' in route_exclude_address.`);
+        }
+        nextTun["route-exclude-address"] = v.route_exclude_address;
+        mutated = true;
+      }
+      if (!mutated) throw new Error("Specify at least one TUN field to preview (e.g., strict_route, stack, route_exclude_address, mtu).");
+
+      const nextData = { ...currentData, tun: nextTun };
+      const nextText = serializeConfig(nextData);
+      const baseSha = hash(rawCurrent);
+      const newSha = hash(nextText);
+      const id = `b-tun-${Date.now()}-${hash(`${baseSha}:${newSha}`).slice(0, 6)}`;
+      const txn = `${Buffer.from(id).toString("hex").slice(-24)}${hash(`${id}:${baseSha}:${newSha}`).slice(0, 24)}`;
+      await out.atomic(path.join(out.paths.backups, `${id}.yaml`), nextText);
+      await out.writeJournal((j) => {
+        j.backups = [{
+          id,
+          label: "configure_tun_posture preview",
+          pid: "app-config-tun",
+          kind: "tun-posture",
+          sha: newSha,
+          baseSha,
+          txn,
+          at: Date.now(),
+          validated: true,
+          previewOnly: true,
+          state: "preview",
+        }, ...(j.backups ?? [])].slice(0, 40);
+      });
+
+      return {
+        dryRun: true,
+        preview_id: id,
+        confirm_preview: txn,
+        beforeTun: redact(currentTun),
+        afterTun: redact(nextTun),
+        note: "Dry-run only. Call configure_tun_posture({ action:'apply', preview_id, confirm_preview, confirm }) after user approval.",
+      };
+    }
+
+    if (action === "apply") {
+      if (!v.confirm || !v.preview_id || !v.confirm_preview) {
+        throw new Error("APPLY_REQUIRES_CONFIRMATION: pass preview_id, confirm_preview, and confirm.");
+      }
+      const j = await out.readJournal();
+      const entry = (j.backups ?? []).find((b: any) => b.id === v.preview_id && b.kind === "tun-posture");
+      const ticket = `${entry?.id}:${String(v.confirm_preview).slice(0, 80)}`;
+      if (!entry || !entry.previewOnly || entry.txn !== v.confirm_preview || j.previewUsed?.includes(ticket)) {
+        throw new Error("PREVIEW_INVALID: TUN preview token is invalid, expired, or already used.");
+      }
+      if (hash(rawCurrent) !== entry.baseSha) {
+        throw new Error("PREVIEW_CHANGED: config.yaml changed since preview; run preview again.");
+      }
+      await out.writeJournal((state) => {
+        state.previewUsed = [...(Array.isArray(state.previewUsed) ? state.previewUsed : []), ticket];
+      });
+      await out.atomic(path.join(out.paths.backups, `${entry.id}.original`), rawCurrent);
+      const candidateText = await readFile(path.join(out.paths.backups, `${entry.id}.yaml`), "utf8");
+      await out.atomic(cfgPath, candidateText);
+      const appliedSha = hash(await readFile(cfgPath, "utf8"));
+      await out.writeJournal((state) => {
+        const b = state.backups.find((x: any) => x.id === entry.id);
+        Object.assign(b, { previewOnly: false, state: "applied", appliedSha });
+      });
+      return {
+        ok: true,
+        backup_id: entry.id,
+        rollback_ticket: entry.txn,
+        appliedSha,
+        reloadRequired: true,
+        note: "Saved authoritative TUN posture to config.yaml with backup. Reload or restart Clash Verge Rev for the new TUN stack/strict-route settings to take effect.",
+      };
+    }
+
+    // action === "rollback"
+    if (!v.confirm || !v.backup_id || !v.txn) {
+      throw new Error("CONFIRMATION_REQUIRED: pass backup_id, txn, and confirm to roll back TUN posture.");
+    }
+    const j = await out.readJournal();
+    const entry = (j.backups ?? []).find((b: any) => b.id === v.backup_id && b.kind === "tun-posture");
+    if (!entry || entry.previewOnly || entry.txn !== v.txn) {
+      throw new Error("Invalid TUN rollback ticket.");
+    }
+    if (hash(rawCurrent) !== entry.appliedSha) {
+      throw new Error("Rollback_CONFLICT: config.yaml was modified after TUN posture apply.");
+    }
+    const orig = await readFile(path.join(out.paths.backups, `${entry.id}.original`), "utf8");
+    await out.atomic(cfgPath, orig);
+    await out.writeJournal((state) => {
+      const b = state.backups.find((x: any) => x.id === entry.id);
+      if (b) { b.state = "rolled-back"; b.rolledBackAt = Date.now(); }
+    });
+    return {
+      ok: true,
+      rolledBack: true,
+      backup_id: entry.id,
+      reloadRequired: true,
+    };
+  });
 }

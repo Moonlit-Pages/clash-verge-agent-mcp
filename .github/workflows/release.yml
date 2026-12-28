@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,6 +14,8 @@ jobs:
   publish-npm:
     name: Verify & Publish with Provenance
     runs-on: ubuntu-latest
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
@@ -36,15 +39,22 @@ jobs:
             | gunzip -c > "$RUNNER_TEMP/mihomo-bin/mihomo"
           chmod +x "$RUNNER_TEMP/mihomo-bin/mihomo"
 
-      - name: Build & run full integration test suite
+      - name: Build, verify registry manifests & run full integration test suite
         env:
           CLASH_VERGE_TEST_MIHOMO: ${{ runner.temp }}/mihomo-bin/mihomo
         run: |
           corepack pnpm build
           node --test test/*.test.mjs
+          npm pack --dry-run
 
       - name: Publish to npm with SLSA Provenance (when NPM_TOKEN is configured)
         if: ${{ env.NODE_AUTH_TOKEN != '' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --provenance --access public
+
+      - name: Publish to Official MCP Registry via GitHub OIDC (after npm publish)
+        if: ${{ env.NODE_AUTH_TOKEN != '' }}
+        run: |
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" | tar -xz mcp-publisher
+          chmod +x ./mcp-publisher
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

@@ -1,0 +1,28 @@
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      clashVergeDir:
+        type: string
+        description: Optional path to Clash Verge Rev data directory (auto-discovered on Windows, macOS, and Linux when omitted).
+      mihomoBin:
+        type: string
+        description: Optional path to mihomo or verge-mihomo executable for real mihomo -t pre-write validation.
+      adapterMode:
+        type: string
+        enum:
+          - none
+          - mihomo-reload
+        default: none
+        description: Optional live reload mode after atomic companion apply.
+  commandFunction: |-
+    (config) => ({
+      command: 'node',
+      args: ['dist/cli.js'],
+      env: {
+        ...(config.clashVergeDir ? { CLASH_VERGE_DIR: config.clashVergeDir } : {}),
+        ...(config.mihomoBin ? { CLASH_VERGE_MIHOMO_BIN: config.mihomoBin } : {}),
+        ...(config.adapterMode ? { CLASH_VERGE_ADAPTER_MODE: config.adapterMode } : {})
+      }
+    })

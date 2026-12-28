@@ -4,11 +4,11 @@ import { callTool, runSummary, toolNames, type ToolName } from "./intent.js";
 import { resolvePaths, Vault } from "./safety.js";
 
 export function createServer(vault = new Vault(resolvePaths())) {
-  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "1.2.0" });
+  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "1.3.0" });
   const readConfig = z.object({
     profile: z.string().optional(), controller: z.string().optional(), unix_socket: z.string().optional(), named_pipe: z.string().optional(),
   });
-  const actionEnum = z.enum(["domain_direct", "domain_node", "offload_process", "lan_guard", "upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
+  const actionEnum = z.enum(["domain_direct", "domain_node", "offload_process", "lan_guard", "upsert_group", "prepend_rules", "remove_rules", "configure_dns", "upsert_ruleset", "remove_ruleset"]);
   const recipeEnum = z.enum(["service_egress", "tun_safe_guard", "cloudflare_human_friendly"]);
   const recipeSpecSchema = z.object({
     services: z.array(z.string().min(1).max(64)).min(1).max(12).optional(),
@@ -51,6 +51,15 @@ export function createServer(vault = new Vault(resolvePaths())) {
     strategy: z.enum(["consistent-hashing", "round-robin", "sticky-sessions"]).optional(),
     position: z.enum(["prepend", "append"]).optional(),
   });
+  const rulesetSpecSchema = z.object({
+    name: z.string().min(1).max(64),
+    url: z.string().max(500).optional(),
+    target: z.string().min(1).max(120).optional(),
+    behavior: z.enum(["domain", "ipcidr", "classical"]).optional(),
+    format: z.enum(["yaml", "text", "mrs"]).optional(),
+    interval: z.number().int().min(300).max(604800).optional(),
+    no_resolve: z.boolean().optional(),
+  });
   const patchSchema = z.object({ set: z.record(z.string(), z.unknown()).optional(), unset: z.array(z.string()).optional() });
   const changeItem = z.object({
     companion: z.enum(["merge", "rules", "proxies", "groups"]).optional(),
@@ -60,6 +69,7 @@ export function createServer(vault = new Vault(resolvePaths())) {
     group: z.string().optional(),
     ips: z.array(z.string()).optional(),
     group_spec: groupSpecSchema.optional(),
+    ruleset_spec: rulesetSpecSchema.optional(),
     rules: z.array(z.string().min(1)).max(500).optional(),
     dns: z.record(z.string(), z.unknown()).optional(),
     preserve_provider_dns: z.boolean().optional(),
@@ -77,6 +87,7 @@ export function createServer(vault = new Vault(resolvePaths())) {
     group: z.string().optional(),
     ips: z.array(z.string()).optional(),
     group_spec: groupSpecSchema.optional(),
+    ruleset_spec: rulesetSpecSchema.optional(),
     rules: z.array(z.string().min(1)).max(500).optional(),
     dns: z.record(z.string(), z.unknown()).optional(),
     preserve_provider_dns: z.boolean().optional(),
@@ -96,8 +107,10 @@ export function createServer(vault = new Vault(resolvePaths())) {
     apply_change: { title: "Confirm and save a reviewed profile", description: "Requires the exact single-use preview_id and confirm_preview from a separate preview call. Atomically writes a single profile/companion or a multi-companion bundle, never a subscription URL or live config.yaml. Adapter reload (external binary or opt-in mihomo-reload) is opt-in; unconfigured returns applied:false. DESTRUCTIVE: may change routed traffic; ask the user before calling.", input: readConfig.extend({ preview_id: z.string(), confirm_preview: z.string() }), destructive: true, readOnly: false },
     rollback_change: { title: "Restore one reviewed backup", description: "Restore the single file or multi-file bundle and optionally reload only if current files still match appliedSha. DESTRUCTIVE: requires explicit user permission and confirm plus the issued backup_id and txn.", input: readConfig.extend({ backup_id: z.string(), txn: z.string(), confirm: z.string() }), destructive: true, readOnly: false },
     set_proxy: { title: "Change one explicit selector", description: "Live selector change on a named group. May affect all traffic selecting that group, not just one domain. No established traffic is closed. DESTRUCTIVE: confirm before use.", input: readConfig.extend({ group: z.string(), target: z.string(), domain: z.string().optional(), confirm: z.string(), selector_only: z.boolean().optional() }), destructive: true, readOnly: false },
+    select_fastest_proxy: { title: "Benchmark and select fastest node in a Selector", description: "Concurrently probes real latency across a named Selector group (with optional filter_regex, e.g. '🇺🇸|家宽'). Defaults to dry_run:true returning Top 5 candidates & dead nodes; pass dry_run:false and confirm to switch, optionally pairing scoped drain_domains (1..5 suffixes, never bulk close-all).", input: readConfig.extend({ group: z.string().min(1).max(120), filter_regex: z.string().max(240).optional(), url: z.string().max(400).optional(), timeout: z.number().int().min(300).max(15000).optional(), dry_run: z.boolean().optional(), drain_domains: z.array(z.string().min(1).max(253)).min(1).max(5).optional(), max_close: z.number().int().min(1).max(50).optional(), confirm: z.string().optional() }), destructive: true, readOnly: false },
     set_mode: { title: "Temporarily switch rule or direct", description: "Temporary live switch. Global mode rejected. May route existing traffic differently; never call without consent. Requires temporary:true and confirm.", input: readConfig.extend({ mode: z.enum(["rule", "direct", "global"]), temporary: z.literal(true), confirm: z.string() }), destructive: true, readOnly: false },
     set_network_switch: { title: "Back up and toggle capture switches", description: "Writes the native Clash Verge switch setting with a backup; cannot enable a system proxy or create a TUN interface itself. Requires confirm and, for enabling capture, an explicit scope. DESTRUCTIVE.", input: readConfig.extend({ switch: z.enum(["system_proxy", "tun"]), enable: z.boolean(), scope: z.enum(["explicit_offload"]).optional(), processes: z.array(z.string()).max(5).optional(), confirm: z.string() }), destructive: true, readOnly: false },
+    configure_tun_posture: { title: "Inspect, preview, apply or roll back TUN posture", description: "Two-phase backup-guarded management for Clash Verge TUN posture in config.yaml (strict_route, auto_route, auto_detect_interface, stack, mtu, dns_hijack, route_exclude_address). action='inspect' is read-only; 'preview' generates single-use tokens; 'apply' & 'rollback' require confirm.", input: z.object({ action: z.enum(["inspect", "preview", "apply", "rollback"]).optional(), strict_route: z.boolean().optional(), auto_route: z.boolean().optional(), auto_detect_interface: z.boolean().optional(), stack: z.enum(["system", "gvisor", "mixed", "mips"]).optional(), mtu: z.number().int().min(576).max(9000).optional(), dns_hijack: z.array(z.string().min(3).max(80)).max(8).optional(), route_exclude_address: z.array(z.string().min(3).max(64)).max(64).optional(), preview_id: z.string().optional(), confirm_preview: z.string().optional(), backup_id: z.string().optional(), txn: z.string().optional(), confirm: z.string().optional() }), destructive: true, readOnly: false },
     inspect_connections: { title: "Inspect, close one, or drain domain connections", description: "Page active connections with host/rule filters. Supports closing a single close_id or draining pooled connections for up to 5 explicit domain suffixes via drain_domains (capped by max_close<=50, never bulk-all), both requiring confirm. DESTRUCTIVE only for close_id or drain_domains.", input: readConfig.extend({ host: z.string().optional(), resolvedIp: z.string().optional(), ip: z.string().optional(), rule: z.string().optional(), limit: z.number().optional(), close_id: z.string().optional(), drain_domains: z.array(z.string().min(1).max(253)).min(1).max(5).optional(), max_close: z.number().int().min(1).max(50).optional(), confirm: z.string().optional() }), destructive: true, readOnly: false },
     inspect_rules: { title: "Inspect runtime rules", description: "Read ordered runtime rules and hit sketches. Evaluates domain and/or ip across explicit domain/CIDR rules, GEOSITE (geosite.dat), GEOIP (geoip.dat & Country.mmdb), IP-ASN (ASN.mmdb), and cached YAML/text/.mrs binary RULE-SET files to report firstMatch.", input: readConfig.extend({ domain: z.string().optional(), ip: z.string().optional(), include_geosite: z.boolean().optional(), include_geoip: z.boolean().optional(), include_ruleset: z.boolean().optional(), limit: z.number().optional(), offset: z.number().optional() }), destructive: false, readOnly: true },
     inspect_geodata: { title: "Inspect local GeoSite, GeoIP and MMDB databases", description: "Read-only query over local geosite.dat, geoip.dat, Country.mmdb and ASN.mmdb: verify category/country existence, search names, list domain/CIDR entries, or reverse-lookup GEOSITE/GEOIP categories, Country ISO code, and Autonomous System (ASN/Org) for a domain or IP.", input: z.object({ kind: z.enum(["geosite", "geoip", "mmdb"]).optional(), query: z.string().max(120).optional(), category: z.string().max(120).optional(), domain: z.string().max(253).optional(), ip: z.string().max(120).optional(), limit: z.number().int().min(1).max(200).optional(), offset: z.number().int().min(0).optional() }), destructive: false, readOnly: true },
@@ -121,7 +134,7 @@ export function createServer(vault = new Vault(resolvePaths())) {
   };
   for (const name of toolNames) {
     const s = specs[name];
-    server.registerTool(name, { title: s.title, description: s.description + " May write files: " + ["preview_change", "apply_change", "rollback_change", "set_network_switch", "selector_snapshot"].includes(name) + ". Destructive or live-change capable: " + s.destructive + ".", inputSchema: s.input, annotations: { readOnlyHint: s.readOnly, destructiveHint: s.destructive, idempotentHint: false, openWorldHint: false } }, async (args, extra) => {
+    server.registerTool(name, { title: s.title, description: s.description + " May write files: " + ["preview_change", "apply_change", "rollback_change", "set_network_switch", "configure_tun_posture", "selector_snapshot"].includes(name) + ". Destructive or live-change capable: " + s.destructive + ".", inputSchema: s.input, annotations: { readOnlyHint: s.readOnly, destructiveHint: s.destructive, idempotentHint: false, openWorldHint: false } }, async (args, extra) => {
       const r = await callTool(name, args as Record<string, any>, vault, extra.signal);
       const raw = r.content?.[0]?.text;
       let validated = raw;

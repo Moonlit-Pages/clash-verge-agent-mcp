@@ -21,16 +21,16 @@ import {
   type GeoIpIndex,
   type GeoSiteIndex,
 } from "./geodata.js";
-import { handleFlushDnsCache, handleInspectRuntimeMetrics, handleListBackups, handleQueryDns, handleReadLogs, handleSelectorSnapshot, handleSubscriptionQuota, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
+import { handleConfigureTunPosture, handleFlushDnsCache, handleInspectRuntimeMetrics, handleListBackups, handleQueryDns, handleReadLogs, handleSelectFastestProxy, handleSelectorSnapshot, handleSubscriptionQuota, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
 import { CAPTCHA_CHALLENGE_PROBES, computeRuntimeDiff, DEFAULT_IP_CHECK_PROBES, expandPolicyRecipe, RESIDENTIAL_NODE_RE } from "./recipes.js";
 import { extractMmdbSummary, loadMmdb, loadMrsFile, lookupMmdbIp, mrsDomainSetMatches, mrsIpCidrSetMatches, type MmdbDatabase, type MrsRuleSet } from "./mmdb_mrs.js";
 import { handleAuditCompanions } from "./audit.js";
 import { handleCompareProfiles } from "./doctor.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "compare_profiles" | "update_subscription" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "compare_profiles", "update_subscription", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "compare_profiles" | "update_subscription" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "compare_profiles", "update_subscription", "adapter_status"];
 
-const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
+const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns", "upsert_ruleset", "remove_ruleset"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
 const PROVIDER_DNS_KEYS = ["nameserver-policy", "proxy-server-nameserver", "proxy-server-nameserver-policy"] as const;
 
@@ -79,6 +79,7 @@ const ERROR_RECOVERY_HINTS: Record<string, string> = {
   SYSTEM_PROXY_SCOPE: "Pass scope='explicit_offload' after verifying system bypass rules.",
   DNS_CONSTRAINT: "Either set respect-rules:false or configure a non-empty proxy-server-nameserver list.",
   SCOPED_DRAIN_LIMIT: "Pass 1..5 concrete second-level domain suffixes (max_close <= 50) with confirm.",
+  SECURITY_SANDBOX: "Use an unauthenticated public https:// URL (e.g. GitHub raw / CDN) and alphanumeric/dash/underscore ruleset name.",
   PROVIDER_NAME_REQUIRED: "Pass an existing provider name visible in the live controller, never a subscription URL.",
   LOCK_ACTIVE: "Wait for the active operation to complete; stale locks from dead PIDs are reclaimed automatically.",
   UNAVAILABLE: "Ensure Clash Verge Rev is running and the local controller (Pipe/Unix/Loopback) is reachable.",
@@ -460,7 +461,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
 
       if (v.source && !["candidate", "file"].includes(v.source)) throw new Error("Unsupported source.");
 
-      // Declarative policy recipe -> expands into an atomic multi-companion bundle
+      // Declarative policy recipe or cross-layer ruleset action -> expands into an atomic multi-companion bundle
       let effectiveChanges = v.changes;
       let effectiveLabel = v.label;
       if (typeof v.recipe === "string") {
@@ -470,11 +471,29 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
         const expanded = await expandPolicyRecipe(out, v.recipe, v.recipe_spec);
         effectiveChanges = expanded.changes;
         effectiveLabel = effectiveLabel || expanded.label;
+      } else if (v.action === "upsert_ruleset" || v.action === "remove_ruleset") {
+        if (v.changes || v.patch || v.raw_yaml !== undefined || v.profile_based_on) {
+          throw new Error(`When action='${v.action}' is provided, omit changes, patch, raw_yaml, and profile_based_on.`);
+        }
+        const expanded = expandRulesetBundleSteps(p, v.action, v.ruleset_spec);
+        effectiveChanges = expanded.changes;
+        effectiveLabel = effectiveLabel || expanded.label;
+      } else if (Array.isArray(effectiveChanges) && effectiveChanges.some((s: any) => (s?.action === "upsert_ruleset" || s?.action === "remove_ruleset") && !s?.companion)) {
+        const flattened: Record<string, any>[] = [];
+        for (const s of effectiveChanges) {
+          if ((s?.action === "upsert_ruleset" || s?.action === "remove_ruleset") && !s?.companion) {
+            const expanded = expandRulesetBundleSteps(p, s.action, s.ruleset_spec);
+            flattened.push(...expanded.changes);
+          } else {
+            flattened.push(s);
+          }
+        }
+        effectiveChanges = flattened;
       }
 
       // Multi-file atomic bundle preview
       if (Array.isArray(effectiveChanges)) {
-        if (!v.recipe && (v.companion || v.action || v.patch || v.raw_yaml !== undefined || v.profile_based_on)) {
+        if (!v.recipe && v.action !== "upsert_ruleset" && v.action !== "remove_ruleset" && (v.companion || v.action || v.patch || v.raw_yaml !== undefined || v.profile_based_on)) {
           throw new Error("When changes[] is provided, omit top-level companion, action, patch, raw_yaml, and profile_based_on.");
         }
         if (!["local", "remote"].includes(p.item.type)) throw new Error("Bundle preview requires a local or remote host profile.");
@@ -650,6 +669,12 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     const now = (await c.get(`/proxies/${enc(v.group)}`)).now;
     if (now !== v.target) throw new Error("Controller did not confirm selector state.");
     return { group: g.name, previous: g.now, selected: now, liveApplied: true, note: "A selector change affects shared connections, not only the requested domain. Use preview_change for a persistent per-domain rule; no reload or connection teardown was requested.", closedConnections: false };
+  }
+  if (name === "select_fastest_proxy") {
+    return await handleSelectFastestProxy(out, v, signal);
+  }
+  if (name === "configure_tun_posture") {
+    return await handleConfigureTunPosture(out, v);
   }
   if (name === "set_mode") {
     confirmation(v.confirm);
@@ -1451,6 +1476,39 @@ async function applyCompanionAction(
     return serializeConfig(nextMerge);
   }
 
+  if (action === "upsert_ruleset" && kind === "merge") {
+    const p = step._validated_provider;
+    if (!p || typeof p.name !== "string") throw new Error("Missing validated ruleset provider spec.");
+    const curRuleProviders = { ...object(currentData["rule-providers"]), [p.name]: p.entry };
+    const nextMerge = { ...currentData, "rule-providers": curRuleProviders };
+    assertSafeMergeOverlay(nextMerge);
+    return serializeConfig(nextMerge);
+  }
+
+  if (action === "remove_ruleset" && kind === "merge") {
+    const rsName = String(step.ruleset_spec?.name ?? "").trim();
+    const curRuleProviders = { ...object(currentData["rule-providers"]) };
+    delete curRuleProviders[rsName];
+    const nextMerge: Record<string, any> = { ...currentData };
+    if (Object.keys(curRuleProviders).length > 0) nextMerge["rule-providers"] = curRuleProviders;
+    else delete nextMerge["rule-providers"];
+    assertSafeMergeOverlay(nextMerge);
+    return serializeConfig(nextMerge);
+  }
+
+  if (action === "remove_ruleset" && kind === "rules") {
+    const rsName = String(step.ruleset_spec?.name ?? "").trim();
+    const prefix = `RULE-SET,${rsName},`;
+    const curPrepend: string[] = Array.isArray(currentData.prepend) ? currentData.prepend.filter((x: unknown): x is string => typeof x === "string") : [];
+    const curAppend: string[] = Array.isArray(currentData.append) ? currentData.append.filter((x: unknown): x is string => typeof x === "string") : [];
+    const curDelete = Array.isArray(currentData.delete) ? currentData.delete : [];
+    return serializeConfig({
+      prepend: curPrepend.filter((r) => !r.startsWith(prefix)),
+      append: curAppend.filter((r) => !r.startsWith(prefix)),
+      delete: curDelete,
+    });
+  }
+
   throw new Error(`Unsupported companion action: ${action}`);
 }
 
@@ -1960,6 +2018,89 @@ function diffPreview(before: string, after: string) {
   }
   return { additions: b.length - common, removals: a.length - common, unifiedPreview: out, note: "Only validation and diff are provided; unchanged existing credentials may appear, so do not publish previews." };
 }
+function isLoopbackOrPrivateHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) return true;
+  const b = ipToBytes(h);
+  if (!b) return false;
+  if (b.length === 4) {
+    if (b[0] === 127 || b[0] === 10 || b[0] === 0) return true;
+    if (b[0] === 169 && b[1] === 254) return true;
+    if (b[0] === 192 && b[1] === 168) return true;
+    if (b[0] === 172 && b[1] >= 16 && b[1] <= 31) return true;
+    if (b[0] === 100 && b[1] >= 64 && b[1] <= 127) return true;
+    return false;
+  }
+  return (b[0] === 0xfe && (b[1] & 0xc0) === 0x80) || (b[0] & 0xfe) === 0xfc || b.every((v, i) => (i < 15 ? v === 0 : v === 1));
+}
+
+function expandRulesetBundleSteps(
+  host: { id: string; item: any },
+  action: "upsert_ruleset" | "remove_ruleset",
+  spec: Record<string, any> | undefined,
+): { changes: Record<string, any>[]; label: string } {
+  if (!spec || typeof spec !== "object") throw new Error(`${action} requires ruleset_spec.`);
+  const rsName = String(spec.name ?? "").trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(rsName)) {
+    throw new Error("Invalid ruleset_spec.name; only 1..64 alphanumeric, dash, or underscore characters are permitted.");
+  }
+  const mergeCid = host.item?.option?.merge;
+  const rulesCid = host.item?.option?.rules;
+  if (typeof mergeCid !== "string" || typeof rulesCid !== "string") {
+    throw new Error(`${action} requires both 'merge' and 'rules' companions linked on profile ${host.id}.`);
+  }
+
+  if (action === "remove_ruleset") {
+    return {
+      changes: [
+        { companion: "merge", action: "remove_ruleset", ruleset_spec: { name: rsName } },
+        { companion: "rules", action: "remove_ruleset", ruleset_spec: { name: rsName } },
+      ],
+      label: `remove_ruleset:${rsName}`,
+    };
+  }
+
+  // upsert_ruleset
+  const rawUrl = String(spec.url ?? "").trim();
+  let parsedUrl: URL;
+  try { parsedUrl = new URL(rawUrl); } catch { throw new Error("ruleset_spec.url must be a valid https:// URL."); }
+  if (parsedUrl.protocol !== "https:" || parsedUrl.username || parsedUrl.password || isLoopbackOrPrivateHost(parsedUrl.hostname)) {
+    throw new Error("SECURITY_SANDBOX: ruleset_spec.url must be an unauthenticated public https:// endpoint (private/loopback/http rejected).");
+  }
+  const target = String(spec.target ?? "").trim();
+  if (!target || target === "GLOBAL") throw new Error("ruleset_spec.target is required and cannot be GLOBAL.");
+  const behavior = spec.behavior ?? "domain";
+  if (!["domain", "ipcidr", "classical"].includes(behavior)) throw new Error("Invalid ruleset behavior.");
+  const format = spec.format ?? (parsedUrl.pathname.toLowerCase().endsWith(".mrs") ? "mrs" : "yaml");
+  if (!["yaml", "text", "mrs"].includes(format)) throw new Error("Invalid ruleset format.");
+  if (format === "mrs" && behavior === "classical") {
+    throw new Error("mihomo .mrs binary format supports 'domain' and 'ipcidr' behaviors only, not 'classical'.");
+  }
+  const ext = format === "mrs" ? "mrs" : (format === "text" ? "txt" : "yaml");
+  const sandboxPath = `./ruleset/${rsName}.${ext}`;
+  const interval = typeof spec.interval === "number" ? Math.max(300, Math.min(604800, Math.trunc(spec.interval))) : 86400;
+
+  const providerEntry = {
+    type: "http",
+    behavior,
+    format,
+    url: parsedUrl.toString(),
+    path: sandboxPath,
+    interval,
+  };
+
+  const noResolve = spec.no_resolve === true || (spec.no_resolve === undefined && behavior === "ipcidr");
+  const ruleLine = noResolve ? `RULE-SET,${rsName},${target},no-resolve` : `RULE-SET,${rsName},${target}`;
+
+  return {
+    changes: [
+      { companion: "merge", action: "upsert_ruleset", _validated_provider: { name: rsName, entry: providerEntry } },
+      { companion: "rules", action: "prepend_rules", rules: [ruleLine] },
+    ],
+    label: `upsert_ruleset:${rsName} -> ${target} (${format}/${behavior})`,
+  };
+}
+
 export function runSummary(name: ToolName, args: Record<string, any>) {
-  return { name, mayModifyFiles: ["preview_change", "apply_change", "rollback_change", "set_network_switch", "selector_snapshot", "update_subscription"].includes(name), canModifyLive: ["apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "flush_dns_cache", "selector_snapshot", "update_subscription"].includes(name), args: redact(args) };
+  return { name, mayModifyFiles: ["preview_change", "apply_change", "rollback_change", "set_network_switch", "configure_tun_posture", "selector_snapshot", "update_subscription"].includes(name), canModifyLive: ["apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "set_mode", "set_network_switch", "inspect_connections", "flush_dns_cache", "selector_snapshot", "update_subscription"].includes(name), args: redact(args) };
 }

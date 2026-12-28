@@ -1389,3 +1389,168 @@ test("v1.2.0: audit_captcha_friction, cloudflare_human_friendly recipe (unifying
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v1.3.0: select_fastest_proxy (dry_run Top5 + filter_regex + scoped drain), upsert_ruleset/remove_ruleset HTTPS sandbox, and configure_tun_posture 2-phase rollback",async()=>{
+  const f=await fixture();
+  let fastServer;
+  try {
+    // 1. select_fastest_proxy: dry_run -> confirm + filter_regex + scoped drain_domains (preserving unrelated connections)
+    let activeNow="US-01";
+    const conns=[
+      {id:"conn-oai-stale",metadata:{host:"api.chatgpt.example.test"}},
+      {id:"conn-ssh-keep",metadata:{host:"prod.ssh.unrelated.test"}},
+    ];
+    fastServer=http.createServer(async(req,res)=>{
+      const chunks=[]; for await(const c of req) chunks.push(c);
+      let body; try{body=JSON.parse(Buffer.concat(chunks).toString("utf8"));}catch{}
+      const u=new URL(req.url,"http://localhost");
+      if(u.pathname==="/proxies"&&req.method==="GET"){
+        res.writeHead(200,{"content-type":"application/json"});
+        return res.end(JSON.stringify({proxies:{Proxy:{name:"Proxy",type:"Selector",now:activeNow,all:["US-01","US-02","HK-01","US-Dead","DIRECT"]}}}));
+      }
+      if(u.pathname==="/proxies/Proxy"&&req.method==="GET"){
+        res.writeHead(200,{"content-type":"application/json"});
+        return res.end(JSON.stringify({name:"Proxy",type:"Selector",now:activeNow,all:["US-01","US-02","HK-01","US-Dead","DIRECT"]}));
+      }
+      if(u.pathname==="/proxies/Proxy"&&req.method==="PUT"){
+        activeNow=body.name; res.writeHead(204); return res.end();
+      }
+      if(u.pathname==="/group/Proxy/delay"){
+        res.writeHead(200,{"content-type":"application/json"});
+        return res.end(JSON.stringify({"US-01":210,"US-02":145,"HK-01":42,"US-Dead":0}));
+      }
+      if(u.pathname==="/connections"&&req.method==="GET"){
+        res.writeHead(200,{"content-type":"application/json"});
+        return res.end(JSON.stringify({connections:conns}));
+      }
+      if(u.pathname.startsWith("/connections/")&&req.method==="DELETE"){
+        const id=decodeURIComponent(u.pathname.slice("/connections/".length));
+        const idx=conns.findIndex(c=>c.id===id);
+        if(idx>=0) conns.splice(idx,1);
+        res.writeHead(204); return res.end();
+      }
+      if(u.pathname==="/configs"){
+        res.writeHead(200,{"content-type":"application/json"});
+        return res.end(JSON.stringify({mode:"rule",ipv6:false,"mixed-port":18997}));
+      }
+      res.writeHead(404); res.end("{}");
+    });
+    await new Promise(r=>fastServer.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${fastServer.address().port}`;
+
+    // Dry-run filtered to ^US- recommends US-02 (145ms) over HK-01 (42ms) and lists US-Dead
+    const dry=await tool(f.v,"select_fastest_proxy",{group:"Proxy",filter_regex:"^US-",dry_run:true});
+    assert.equal(dry.dryRun,true,JSON.stringify(dry));
+    assert.equal(dry.recommended.name,"US-02");
+    assert.deepEqual(dry.deadNodes,["US-Dead"]);
+    assert.equal(activeNow,"US-01");
+
+    // Live switch with confirm + scoped drain_domains
+    const sw=await tool(f.v,"select_fastest_proxy",{
+      group:"Proxy",
+      filter_regex:"^US-",
+      dry_run:false,
+      drain_domains:["chatgpt.example.test"],
+      confirm:"switch to fastest US node and drain stale chatgpt pool",
+    });
+    assert.equal(sw.ok,true,JSON.stringify(sw));
+    assert.equal(sw.selected,"US-02");
+    assert.equal(activeNow,"US-02");
+    assert.equal(sw.drainedConnections.closedCount,1);
+    assert.equal(conns.length,1);
+    assert.equal(conns[0].id,"conn-ssh-keep");
+
+    // 2. upsert_ruleset & remove_ruleset: HTTPS sandbox + pre-seeded cache passes mihomo -t
+    await writeFile(path.join(f.root,"profiles","M-merge.yaml"),"# merge\n\n");
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: Sub\n    file: L-main.yaml\n    option:\n      rules: M-rules\n      merge: M-merge\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-merge\n    type: merge\n    file: M-merge.yaml\n`);
+
+    // Reject plain http:// or private IP URLs
+    const badHttp=await tool(f.v,"preview_change",{
+      action:"upsert_ruleset",
+      ruleset_spec:{name:"bad_rs",url:"http://ruleset.example.test/a.yaml",target:"Proxy"},
+    });
+    assert.equal(badHttp.error,true);
+    assert.match(badHttp.message,/SECURITY_SANDBOX/);
+
+    const badPriv=await tool(f.v,"preview_change",{
+      action:"upsert_ruleset",
+      ruleset_spec:{name:"bad_priv",url:"https://192.168.1.1/a.yaml",target:"Proxy"},
+    });
+    assert.equal(badPriv.error,true);
+
+    // Pre-seed local cached ruleset in agent-mcp-core/ruleset so offline mihomo -t succeeds without network
+    await mkdir(path.join(f.root,"agent-mcp-core","ruleset"),{recursive:true});
+    await writeFile(path.join(f.root,"agent-mcp-core","ruleset","privacy_guard.yaml"),"payload:\n  - '+.tracker.example.test'\n");
+
+    const rsPrev=await tool(f.v,"preview_change",{
+      changes:[
+        {companion:"merge",action:"configure_dns",dns:{ipv6:false}},
+        {
+          action:"upsert_ruleset",
+          ruleset_spec:{
+            name:"privacy_guard",
+            url:"https://rules.example.test/privacy_guard.yaml",
+            target:"Proxy",
+            behavior:"domain",
+            format:"yaml",
+          },
+        },
+      ],
+    });
+    assert.equal(rsPrev.valid,true,JSON.stringify(rsPrev));
+    assert.equal(rsPrev.bundle,true);
+    const rsApp=await tool(f.v,"apply_change",{preview_id:rsPrev.preview_id,confirm_preview:rsPrev.confirm_preview});
+    assert.equal(rsApp.ok,true,JSON.stringify(rsApp));
+
+    const mAfterRs=parseConfig(await readFile(path.join(f.root,"profiles","M-merge.yaml"),"utf8")).data;
+    assert.equal(mAfterRs.dns.ipv6,false);
+    assert.equal(mAfterRs["rule-providers"].privacy_guard.path,"./ruleset/privacy_guard.yaml");
+    const rAfterRs=parseConfig(await readFile(path.join(f.root,"profiles","M-rules.yaml"),"utf8")).data;
+    assert.ok(rAfterRs.prepend.includes("RULE-SET,privacy_guard,Proxy"));
+
+    // remove_ruleset cleans both merge rule-providers and rules RULE-SET entry
+    const rmPrev=await tool(f.v,"preview_change",{action:"remove_ruleset",ruleset_spec:{name:"privacy_guard"}});
+    assert.equal(rmPrev.valid,true,JSON.stringify(rmPrev));
+    const rmApp=await tool(f.v,"apply_change",{preview_id:rmPrev.preview_id,confirm_preview:rmPrev.confirm_preview});
+    assert.equal(rmApp.ok,true);
+    const rCleaned=parseConfig(await readFile(path.join(f.root,"profiles","M-rules.yaml"),"utf8")).data;
+    assert.ok(!rCleaned.prepend.includes("RULE-SET,privacy_guard,Proxy"));
+
+    // 3. configure_tun_posture: inspect -> preview -> apply -> rollback
+    await writeFile(path.join(f.root,"config.yaml"),"mixed-port: 18997\ntun:\n  enable: false\n  stack: gvisor\n  strict-route: false\n");
+    const tunInsp=await tool(f.v,"configure_tun_posture",{action:"inspect"});
+    assert.equal(tunInsp.tun.strictRoute,false);
+
+    const tunPrev=await tool(f.v,"configure_tun_posture",{
+      action:"preview",
+      strict_route:true,
+      route_exclude_address:["192.168.0.0/16","fc00::/7"],
+    });
+    assert.equal(tunPrev.dryRun,true,JSON.stringify(tunPrev));
+    assert.equal(tunPrev.afterTun["strict-route"],true);
+
+    const tunApp=await tool(f.v,"configure_tun_posture",{
+      action:"apply",
+      preview_id:tunPrev.preview_id,
+      confirm_preview:tunPrev.confirm_preview,
+      confirm:"enable strict-route and LAN route exclusions",
+    });
+    assert.equal(tunApp.ok,true,JSON.stringify(tunApp));
+    const savedCfg=parseConfig(await readFile(path.join(f.root,"config.yaml"),"utf8")).data;
+    assert.equal(savedCfg.tun["strict-route"],true);
+    assert.deepEqual(savedCfg.tun["route-exclude-address"],["192.168.0.0/16","fc00::/7"]);
+
+    const tunRb=await tool(f.v,"configure_tun_posture",{
+      action:"rollback",
+      backup_id:tunApp.backup_id,
+      txn:tunApp.rollback_ticket,
+      confirm:"rollback tun posture",
+    });
+    assert.equal(tunRb.rolledBack,true,JSON.stringify(tunRb));
+    const restoredCfg=parseConfig(await readFile(path.join(f.root,"config.yaml"),"utf8")).data;
+    assert.equal(restoredCfg.tun["strict-route"],false);
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(fastServer) await new Promise(r=>fastServer.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});
