@@ -1,6 +1,7 @@
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, existsSync } from "node:fs";
 import { access } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { callTool } from "./intent.js";
 import { loadGeoIp, loadGeoSite } from "./geodata.js";
 import { loadMmdb } from "./mmdb_mrs.js";
@@ -309,7 +310,7 @@ export async function buildDoctorReport(vault = new Vault(resolvePaths())) {
 
   return redact({
     package: "clash-verge-agent-mcp",
-    version: "0.8.0",
+    version: "0.9.0",
     platform: process.platform,
     nodeVersion: process.version,
     healthy: checks.every((c) => c.ok),
@@ -333,4 +334,66 @@ export function formatDoctorMarkdown(report: Record<string, any>): string {
   }
   lines.push("", `> ${report.privacyNote}`);
   return lines.join("\n");
+}
+
+function discoverMihomoBinary(): string | null {
+  if (process.env.CLASH_VERGE_MIHOMO_BIN && existsSync(process.env.CLASH_VERGE_MIHOMO_BIN)) {
+    return process.env.CLASH_VERGE_MIHOMO_BIN;
+  }
+  const candidates = process.platform === "win32"
+    ? [
+        path.join(process.env.ProgramFiles || "C:\\Program Files", "Clash Verge", "verge-mihomo.exe"),
+        path.join(process.env.LOCALAPPDATA || "", "Programs", "Clash Verge", "verge-mihomo.exe"),
+        path.join(process.env.ProgramFiles || "C:\\Program Files", "Clash Verge", "clash-meta.exe"),
+      ]
+    : process.platform === "darwin"
+      ? [
+          "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo",
+          "/Applications/Clash Verge.app/Contents/Resources/sidecar/verge-mihomo",
+          "/opt/homebrew/bin/mihomo",
+          "/usr/local/bin/mihomo",
+        ]
+      : [
+          "/usr/bin/verge-mihomo",
+          "/usr/local/bin/verge-mihomo",
+          "/usr/bin/mihomo",
+          "/usr/local/bin/mihomo",
+        ];
+  for (const c of candidates) {
+    if (c && existsSync(c)) return c;
+  }
+  return null;
+}
+
+export function buildMcpConfigSnippet(clientKind = "standard", vault = new Vault(resolvePaths())): Record<string, any> {
+  const cliEntry = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "cli.js").replace(/\\/g, "/");
+  const vergeDir = vault.paths.root.replace(/\\/g, "/");
+  const mihomoBin = discoverMihomoBinary()?.replace(/\\/g, "/") ?? null;
+  const env: Record<string, string> = {
+    CLASH_VERGE_DIR: vergeDir,
+    ...(mihomoBin ? { CLASH_VERGE_MIHOMO_BIN: mihomoBin } : {}),
+  };
+
+  if (clientKind === "opencode") {
+    return {
+      mcp: {
+        "clash-verge": {
+          type: "local",
+          command: ["node", cliEntry],
+          enabled: true,
+          environment: env,
+        },
+      },
+    };
+  }
+  return {
+    mcpServers: {
+      "clash-verge": {
+        command: "node",
+        args: [cliEntry],
+        env,
+        type: "stdio",
+      },
+    },
+  };
 }

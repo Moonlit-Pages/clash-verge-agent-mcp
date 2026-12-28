@@ -21,14 +21,14 @@ import {
   type GeoIpIndex,
   type GeoSiteIndex,
 } from "./geodata.js";
-import { handleListBackups, handleQueryDns, handleReadLogs, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
+import { handleFlushDnsCache, handleInspectRuntimeMetrics, handleListBackups, handleQueryDns, handleReadLogs, handleSubscriptionQuota, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
 import { computeRuntimeDiff, expandPolicyRecipe } from "./recipes.js";
 import { extractMmdbSummary, loadMmdb, loadMrsFile, lookupMmdbIp, mrsDomainSetMatches, mrsIpCidrSetMatches, type MmdbDatabase, type MrsRuleSet } from "./mmdb_mrs.js";
 import { handleAuditCompanions } from "./audit.js";
 import { handleCompareProfiles } from "./doctor.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "list_backups" | "diff_runtime" | "audit_companions" | "compare_profiles" | "update_subscription" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "list_backups", "diff_runtime", "audit_companions", "compare_profiles", "update_subscription", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "list_backups" | "diff_runtime" | "audit_companions" | "compare_profiles" | "update_subscription" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "list_backups", "diff_runtime", "audit_companions", "compare_profiles", "update_subscription", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -716,7 +716,73 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   if (name === "query_dns") return await handleQueryDns(out, v, signal);
   if (name === "test_delay") return await handleTestDelay(out, v, signal);
   if (name === "verify_route") return await handleVerifyRoute(out, v, signal);
-  if (name === "read_logs") return await handleReadLogs(out, v);
+  if (name === "read_logs") return await handleReadLogs(out, v, signal);
+  if (name === "inspect_runtime_metrics") return await handleInspectRuntimeMetrics(out, v, signal);
+  if (name === "subscription_quota") return await handleSubscriptionQuota(out, pid(v.profile));
+  if (name === "flush_dns_cache") return await handleFlushDnsCache(out, v, signal);
+  if (name === "audit_routing") {
+    if (!Array.isArray(v.domains) || v.domains.length < 1 || v.domains.length > 30) {
+      throw new Error("audit_routing requires 1..30 domains.");
+    }
+    const cleanDomains = v.domains.map((d: unknown) => {
+      const clean = typeof d === "string" ? ensureDomain(d.trim().replace(/\.$/, "")) : null;
+      if (!clean) throw new Error(`Invalid domain '${String(d)}' in audit_routing.`);
+      return clean;
+    });
+    const c = await client(out, v, signal);
+    const rulesResp = await c.get("/rules");
+    const rules: any[] = Array.isArray(rulesResp?.rules) ? rulesResp.rules : [];
+    const resolveIp = v.resolve_ip !== false;
+    const [geo, geoip, countryMmdb, asnMmdb, ruleSets] = await Promise.all([
+      loadGeoSite(out.paths.root),
+      loadGeoIp(out.paths.root),
+      loadMmdb(out.paths.root, "country"),
+      loadMmdb(out.paths.root, "asn"),
+      loadProfileRuleSets(out, v.profile),
+    ]);
+
+    const resolvedIps = new Map<string, string | null>();
+    if (resolveIp) {
+      for (const dom of cleanDomains) {
+        try {
+          const r = await c.get(`/dns/query?name=${enc(dom)}&type=A`);
+          const firstA = (Array.isArray(r?.Answer) ? r.Answer : []).find((a: any) => a?.type === 1 && typeof a?.data === "string" && ipToBytes(a.data));
+          resolvedIps.set(dom, firstA ? firstA.data : null);
+        } catch {
+          resolvedIps.set(dom, null);
+        }
+      }
+    }
+
+    const byTarget: Record<string, number> = {};
+    const results = cleanDomains.map((dom) => {
+      const ip = resolvedIps.get(dom) ?? undefined;
+      const hit = rules.find((r) => !r.extra?.disabled && runtimeRuleMatchesTarget(r, dom, ip, geo, geoip, countryMmdb, asnMmdb, ruleSets.sets));
+      const target = hit?.proxy ?? "UNMATCHED";
+      byTarget[target] = (byTarget[target] ?? 0) + 1;
+      return {
+        domain: dom,
+        resolvedIp: ip ?? null,
+        matched: Boolean(hit),
+        ruleIndex: hit?.index ?? null,
+        ruleType: hit?.type ?? null,
+        rulePayload: hit?.payload ?? null,
+        target,
+      };
+    });
+
+    return {
+      totalDomains: cleanDomains.length,
+      engines: {
+        geosite: Boolean(geo),
+        geoip: Boolean(geoip || countryMmdb),
+        asn: Boolean(asnMmdb),
+        rulesetsLoaded: ruleSets.loadedCount,
+      },
+      byTarget,
+      results,
+    };
+  }
   if (name === "list_backups") return await handleListBackups(out, v);
   if (name === "diff_runtime") {
     const idx = await out.profileIndex();
@@ -1407,6 +1473,14 @@ async function synthesizeVergeRender(
   const groupsLayer = await loadCompanion("groups");
   if (groupsLayer) wrapper = applySeqCompanion(wrapper, "proxy-groups", groupsLayer);
 
+  const appTemplate = parseConfig(await readFile(out.paths.config, "utf8").catch(() => "{}")).data;
+  for (const k of ["mode", "ipv6", "allow-lan", "log-level", "unified-delay", "mixed-port"]) {
+    if (appTemplate[k] !== undefined) wrapper[k] = appTemplate[k];
+  }
+  if (appTemplate.tun && typeof appTemplate.tun === "object" && !Array.isArray(appTemplate.tun)) {
+    wrapper.tun = { ...object(wrapper.tun), ...appTemplate.tun };
+  }
+
   const verge = parseConfig(await readFile(out.paths.verge, "utf8").catch(() => "{}")).data;
   const tunEnabled = verge.enable_tun_mode === true;
   if (tunEnabled) {
@@ -1534,11 +1608,13 @@ async function reloadMihomoRuntime(
     break;
   }
   const finalPayload = serializeConfig(data);
+  const stagedPath = path.join(out.paths.root, "clash-verge-agent.yaml");
+  await out.atomic(stagedPath, finalPayload);
   const c = await client(out, target, signal);
-  await c.put("/configs?force=true", { payload: finalPayload });
+  await c.put("/configs?force=true", { path: stagedPath, payload: finalPayload });
   const verify = await c.get("/configs");
   if (!verify || typeof verify.mode !== "string") throw new Error("Controller did not confirm live reload state.");
-  return { applied: true, adapter: "mihomo-reload", hostProfile: hostId, digest: hash(finalPayload), mode: verify.mode };
+  return { applied: true, adapter: "mihomo-reload", hostProfile: hostId, stagedFile: "clash-verge-agent.yaml", digest: hash(finalPayload), mode: verify.mode };
 }
 
 function diffPreview(before: string, after: string) {
@@ -1552,5 +1628,5 @@ function diffPreview(before: string, after: string) {
   return { additions: b.length - common, removals: a.length - common, unifiedPreview: out, note: "Only validation and diff are provided; unchanged existing credentials may appear, so do not publish previews." };
 }
 export function runSummary(name: ToolName, args: Record<string, any>) {
-  return { name, mayModifyFiles: ["preview_change", "apply_change", "rollback_change", "set_network_switch", "update_subscription"].includes(name), canModifyLive: ["apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "update_subscription"].includes(name), args: redact(args) };
+  return { name, mayModifyFiles: ["preview_change", "apply_change", "rollback_change", "set_network_switch", "update_subscription"].includes(name), canModifyLive: ["apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "flush_dns_cache", "update_subscription"].includes(name), args: redact(args) };
 }

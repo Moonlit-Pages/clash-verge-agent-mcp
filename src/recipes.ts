@@ -375,16 +375,22 @@ export async function expandPolicyRecipe(
   throw new Error(`Unknown recipe '${recipeName}'. Supported recipes: service_egress, tun_safe_guard.`);
 }
 
+function canonicalizeRuleType(rawType: string): string {
+  const t = rawType.toUpperCase().replace(/[\s-]+/g, "");
+  if (t === "IPCIDR6") return "IPCIDR";
+  return t;
+}
+
 function normalizeRuleSignature(raw: string): string {
   const parts = raw.trim().split(/\s*,\s*/);
   if (parts.length < 2) return raw.trim();
-  const t = parts[0].toUpperCase().replace(/[\s-]+/g, "");
+  const t = canonicalizeRuleType(parts[0]);
   if (t === "MATCH") return `MATCH||${parts[1]}`;
   return `${t}|${(parts[1] ?? "").toLowerCase()}|${parts[2] ?? ""}`;
 }
 
 function normalizeRuntimeRuleSignature(r: any): string {
-  const t = String(r?.type ?? "").toUpperCase().replace(/[\s-]+/g, "");
+  const t = canonicalizeRuleType(String(r?.type ?? ""));
   if (t === "MATCH") return `MATCH||${r?.proxy ?? ""}`;
   return `${t}|${String(r?.payload ?? "").toLowerCase()}|${r?.proxy ?? ""}`;
 }

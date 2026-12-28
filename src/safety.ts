@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, existsSync } from "node:fs";
 import { access, chmod, lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir, platform, tmpdir } from "node:os";
 import path from "node:path";
@@ -17,13 +17,36 @@ const stamp = (d: Date) => d.toISOString().replace(/[-:.]/g, "");
 const message = (e: unknown) => redactText(e instanceof Error ? e.message : e, 800);
 
 export interface Paths { root: string; profiles: string; cli: string; config: string; verge: string; backups: string; }
-export function resolvePaths(input?: string): Paths {
+function discoverVergeDataDir(): string {
   const home = homedir();
-  const root = path.resolve(input || process.env.CLASH_VERGE_DIR || (
-    platform() === "win32" ? path.join(process.env.APPDATA || home, "io.github.clash-verge-rev.clash-verge-rev") :
-    platform() === "darwin" ? path.join(home, "Library", "Application Support", "io.github.clash-verge-rev.clash-verge-rev") :
-    path.join(process.env.XDG_DATA_HOME || path.join(home, ".local", "share"), "io.github.clash-verge-rev.clash-verge-rev")
-  ));
+  const appNames = [
+    "io.github.clash-verge-rev.clash-verge-rev",
+    "io.github.clash-verge-rev.clash-verge",
+    "clash-verge",
+  ];
+  const bases = platform() === "win32"
+    ? [process.env.APPDATA || path.join(home, "AppData", "Roaming")]
+    : platform() === "darwin"
+      ? [path.join(home, "Library", "Application Support")]
+      : [
+          process.env.XDG_DATA_HOME || path.join(home, ".local", "share"),
+          process.env.XDG_CONFIG_HOME || path.join(home, ".config"),
+        ];
+  const candidates: string[] = [];
+  for (const base of bases) {
+    for (const name of appNames) candidates.push(path.join(base, name));
+  }
+  for (const dir of candidates) {
+    try {
+      if (existsSync(path.join(dir, "profiles.yaml")) || existsSync(path.join(dir, "clash-verge.yaml")) || existsSync(path.join(dir, "config.yaml"))) {
+        return dir;
+      }
+    } catch { /* try next */ }
+  }
+  return candidates[0];
+}
+export function resolvePaths(input?: string): Paths {
+  const root = path.resolve(input || process.env.CLASH_VERGE_DIR || discoverVergeDataDir());
   return { root, profiles: path.join(root, "profiles"), cli: path.join(root, "config.yaml"), config: path.join(root, "config.yaml"), verge: path.join(root, "verge.yaml"), backups: path.join(root, "agent-backups") };
 }
 

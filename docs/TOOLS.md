@@ -22,7 +22,11 @@
 | `query_dns` | ★ `name`，可选 `type` (`A\|AAAA\|CNAME\|TXT\|HTTPS\|MX\|NS`) 及控制器覆盖参数 | `name,type,status,authenticatedData,answerCount,answers[]` | 回环/字面量 IP 拒绝；控制器不可达或 `/dns/query` 失败 |
 | `test_delay` | ★ `target`（节点名或组名），可选 `kind` (`auto\|proxy\|group`), `url`, `timeout` | `target,kind,url,timeout` 及 `delay`（单节点）或 `delays{}`（组） | 目标不存在、测速超时或非公开 http(s) URL |
 | `verify_route` | `url` 或 `domain`（可选 `path,method:HEAD\|GET,timeout`） | `statusCode,statusLine,mixedPort,rule,rulePayload,chains[],matchedConnections[]` | 无效 URL/回环目标、`mixed-port` 未开启或探针超时（无状态、不带 Cookie、不跟随重定向） |
-| `read_logs` | 可选 `file,lines(1..300),level(debug\|info\|warning\|error),keyword` | `available,file,availableFiles[],matchedLines,returnedLines,lines[]`（全量经 `redactText` 脱敏） | 路径穿越拒绝、指定日志文件不存在 |
+| `read_logs` | 可选 `source` (`file\|stream`), `duration_ms(300..8000)`, `file,lines(1..300),level(debug\|info\|warning\|error),keyword` | `available,lines[]`（磁盘文件尾部或实时 `/logs` 流窗口，全量经 `redactText` 脱敏） | 路径穿越拒绝、指定日志文件不存在或控制器离线 |
+| `inspect_runtime_metrics` | 可选 `sample_ms(300..5000)` 及控制器覆盖参数 | `traffic{upAvgBps,downAvgBps,upPeakBps,downPeakBps},memory{inuseMB},connectionsSummary{topProcesses[],topOutbounds[]}` | 控制器离线 |
+| `subscription_quota` | 可选 `profile` | `subscriptions[uid,name,usedGB,totalGB,remainingGB,usagePercent,expireDate,daysRemaining]`（隐藏订阅 URL） | profile 不存在 |
+| `audit_routing` | ★ `domains`(1..30)，可选 `resolve_ip`(默认 `true`) 及控制器覆盖参数 | `totalDomains,engines,byTarget{},results[domain,resolvedIp,ruleIndex,ruleType,rulePayload,target]` | 非法域名或控制器离线 |
+| `flush_dns_cache` ★破坏性 | ★ `confirm`，可选 `cache` (`fakeip\|dns\|both`，默认 `fakeip`) | `ok,requested,flushed[],liveApplied` | 缺确认或控制器离线 |
 | `list_backups` | 可选 `limit(1..40),include_previews` | `activeBackupId,hasPendingInterruptedTx,backups[id,kind,state,activeForRollback,drifted]` | 自动清理超期未应用的 `previewOnly` 快照 |
 | `diff_runtime` | 可选 `profile` 及控制器覆盖参数 | `inSync,reloadRecommended,counts,settingDrifts[],groups{onlyOnDisk,onlyInRuntime,memberMismatches,degradedAutomaticGroups},rules{headAligned,pendingOnDiskSample,onlyInRuntimeSample}` | 控制器不可达或 profile 不存在 |
 | `audit_companions` | 可选 `profile` | `healthy,inventory,issues{danglingGroupMembers,danglingGroupProviders,danglingRules,shadowedRules,danglingDnsRefs,droppedProviderPolicies},suggestedPreviewArgs` | profile 不存在或非 local/remote 宿主 |

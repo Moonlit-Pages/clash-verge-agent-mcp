@@ -304,7 +304,33 @@ export async function handleVerifyRoute(out: Vault, v: Record<string, any>, sign
 
 const LOG_LEVEL_RANK: Record<string, number> = { debug: 0, info: 1, warn: 2, warning: 2, error: 3, fatal: 4 };
 
-export async function handleReadLogs(out: Vault, v: Record<string, any>) {
+export async function handleReadLogs(out: Vault, v: Record<string, any>, signal?: AbortSignal) {
+  const maxLines = Math.max(1, Math.min(300, Math.trunc(v.lines ?? 80)));
+  const kw = typeof v.keyword === "string" && v.keyword.trim() ? v.keyword.trim().toLowerCase() : "";
+
+  if (v.source === "stream") {
+    const level = typeof v.level === "string" && ["debug", "info", "warning", "error"].includes(v.level.toLowerCase())
+      ? v.level.toLowerCase()
+      : "info";
+    const durationMs = Math.max(300, Math.min(8000, Math.trunc(v.duration_ms ?? 2000)));
+    const { client, transport } = await resolveControllerClient(out, v, signal, durationMs + 3000);
+    const events = await client.sampleStream(`/logs?level=${encodeURIComponent(level)}`, durationMs, maxLines);
+    let formatted = events.map((ev) => {
+      if (typeof ev?.payload === "string") return `[${String(ev.type ?? level).toUpperCase()}] ${redactText(ev.payload, 500)}`;
+      return redactText(typeof ev?.raw === "string" ? ev.raw : JSON.stringify(ev), 500);
+    });
+    if (kw) formatted = formatted.filter((l) => l.toLowerCase().includes(kw));
+    return {
+      available: true,
+      source: "stream",
+      transport,
+      durationMs,
+      level,
+      returnedLines: formatted.length,
+      lines: formatted.slice(-maxLines),
+    };
+  }
+
   const logsDir = path.join(out.paths.root, "logs");
   const dirEntries = await readdir(logsDir).catch(() => [] as string[]);
   const safeFiles: Array<{ name: string; mtimeMs: number; size: number }> = [];
@@ -325,9 +351,7 @@ export async function handleReadLogs(out: Vault, v: Record<string, any>) {
     chosen = found;
   }
 
-  const maxLines = Math.max(1, Math.min(300, Math.trunc(v.lines ?? 80)));
   const minRank = typeof v.level === "string" ? (LOG_LEVEL_RANK[v.level.toLowerCase()] ?? 0) : 0;
-  const kw = typeof v.keyword === "string" && v.keyword.trim() ? v.keyword.trim().toLowerCase() : "";
 
   const fullPath = path.join(logsDir, chosen.name);
   const raw = await readFile(fullPath, "utf8");
@@ -415,5 +439,152 @@ export async function handleListBackups(out: Vault, v: Record<string, any>) {
     totalRecorded: Array.isArray(j.backups) ? j.backups.length : 0,
     returned: rows.length,
     backups: rows,
+  };
+}
+
+export async function handleInspectRuntimeMetrics(out: Vault, v: Record<string, any>, signal?: AbortSignal) {
+  const sampleMs = Math.max(300, Math.min(5000, Math.trunc(v.sample_ms ?? 1200)));
+  const { client, transport } = await resolveControllerClient(out, v, signal, sampleMs + 4000);
+  const [trafficFrames, memoryFrames, connSnap] = await Promise.all([
+    client.sampleStream("/traffic", sampleMs, 10).catch(() => []),
+    client.sampleStream("/memory", Math.min(sampleMs, 1500), 3).catch(() => []),
+    client.get("/connections").catch(() => ({ connections: [], uploadTotal: 0, downloadTotal: 0 })),
+  ]);
+
+  const validTraffic = trafficFrames.filter((f) => typeof f?.up === "number" && typeof f?.down === "number");
+  const upSamples = validTraffic.map((f) => Number(f.up));
+  const downSamples = validTraffic.map((f) => Number(f.down));
+  const avg = (arr: number[]) => (arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0);
+
+  const memFrame = memoryFrames.find((f) => typeof f?.inuse === "number") ?? null;
+  const conns: any[] = Array.isArray(connSnap?.connections) ? connSnap.connections : [];
+  const byProcess = new Map<string, { process: string; connections: number; uploadBytes: number; downloadBytes: number }>();
+  const byChain = new Map<string, { egress: string; connections: number; uploadBytes: number; downloadBytes: number }>();
+
+  for (const c of conns) {
+    const rawProc = String(c?.metadata?.process || path.basename(String(c?.metadata?.processPath || "")) || "unknown");
+    const up = Number(c?.upload || 0);
+    const down = Number(c?.download || 0);
+    const pRec = byProcess.get(rawProc) ?? { process: rawProc, connections: 0, uploadBytes: 0, downloadBytes: 0 };
+    pRec.connections += 1;
+    pRec.uploadBytes += up;
+    pRec.downloadBytes += down;
+    byProcess.set(rawProc, pRec);
+
+    const egress = Array.isArray(c?.chains) && c.chains.length > 0 ? String(c.chains[0]) : "DIRECT";
+    const eRec = byChain.get(egress) ?? { egress, connections: 0, uploadBytes: 0, downloadBytes: 0 };
+    eRec.connections += 1;
+    eRec.uploadBytes += up;
+    eRec.downloadBytes += down;
+    byChain.set(egress, eRec);
+  }
+
+  return {
+    transport,
+    traffic: {
+      sampleCount: validTraffic.length,
+      upAvgBps: avg(upSamples),
+      downAvgBps: avg(downSamples),
+      upPeakBps: upSamples.length ? Math.max(...upSamples) : 0,
+      downPeakBps: downSamples.length ? Math.max(...downSamples) : 0,
+    },
+    memory: memFrame
+      ? {
+          inuseBytes: memFrame.inuse,
+          inuseMB: Math.round((memFrame.inuse / (1024 * 1024)) * 10) / 10,
+          oslimitBytes: memFrame.oslimit ?? null,
+        }
+      : null,
+    connectionsSummary: {
+      activeCount: conns.length,
+      cumulativeUploadBytes: Number(connSnap?.uploadTotal || 0),
+      cumulativeDownloadBytes: Number(connSnap?.downloadTotal || 0),
+      topProcesses: [...byProcess.values()].sort((a, b) => (b.uploadBytes + b.downloadBytes) - (a.uploadBytes + a.downloadBytes)).slice(0, 8),
+      topOutbounds: [...byChain.values()].sort((a, b) => (b.uploadBytes + b.downloadBytes) - (a.uploadBytes + a.downloadBytes)).slice(0, 8),
+    },
+  };
+}
+
+export async function handleSubscriptionQuota(out: Vault, requestedProfile?: string) {
+  const idx = await out.profileIndex();
+  const targetUid = requestedProfile || idx.current;
+  const items = idx.items.filter((i: any) => i.type === "remote" && (!requestedProfile || i.uid === targetUid));
+  if (requestedProfile && items.length === 0) {
+    const anyItem = idx.items.find((i: any) => i.uid === requestedProfile);
+    if (!anyItem) throw new Error(`Unknown profile '${requestedProfile}'.`);
+    return { profile: requestedProfile, type: anyItem.type, hasQuotaInfo: false, note: "Profile is local (not a remote subscription)." };
+  }
+
+  const formatItem = (item: any) => {
+    const extra = object(item.extra);
+    const upload = typeof extra.upload === "number" ? extra.upload : null;
+    const download = typeof extra.download === "number" ? extra.download : null;
+    const total = typeof extra.total === "number" ? extra.total : null;
+    const expire = typeof extra.expire === "number" ? extra.expire : null;
+    const hasQuota = upload !== null || download !== null || total !== null || expire !== null;
+    const used = (upload ?? 0) + (download ?? 0);
+    const toGB = (b: number) => Math.round((b / (1024 ** 3)) * 100) / 100;
+    const nowSec = Math.floor(Date.now() / 1000);
+    return {
+      uid: item.uid,
+      name: item.name ?? null,
+      current: item.uid === idx.current,
+      updatedAt: typeof item.updated === "number" ? new Date(item.updated * 1000).toISOString() : null,
+      hasQuotaInfo: hasQuota,
+      ...(hasQuota
+        ? {
+            uploadBytes: upload,
+            downloadBytes: download,
+            totalBytes: total,
+            usedGB: toGB(used),
+            totalGB: total && total > 0 ? toGB(total) : null,
+            remainingGB: total && total > 0 ? toGB(Math.max(0, total - used)) : null,
+            usagePercent: total && total > 0 ? Math.round((used / total) * 1000) / 10 : null,
+            expireTimestamp: expire,
+            expireDate: expire ? new Date(expire * 1000).toISOString().slice(0, 10) : null,
+            daysRemaining: expire ? Math.max(0, Math.round(((expire - nowSec) / 86400) * 10) / 10) : null,
+          }
+        : { note: "No subscription-userinfo cached in profiles.yaml for this subscription." }),
+    };
+  };
+
+  return {
+    current: idx.current ?? null,
+    subscriptions: items.map(formatItem),
+    privacyNote: "Subscription URLs and tokens are intentionally omitted.",
+  };
+}
+
+export async function handleFlushDnsCache(out: Vault, v: Record<string, any>, signal?: AbortSignal) {
+  if (!v.confirm) throw new Error("CONFIRMATION_REQUIRED: pass confirm to flush fake-ip or DNS cache.");
+  const target = v.cache ?? "fakeip";
+  if (!["fakeip", "dns", "both"].includes(target)) throw new Error("cache must be 'fakeip', 'dns', or 'both'.");
+  const { client } = await resolveControllerClient(out, v, signal);
+  const flushed: string[] = [];
+  const unsupported: string[] = [];
+  if (target === "fakeip" || target === "both") {
+    try {
+      await client.post("/cache/fakeip/flush");
+      flushed.push("fakeip");
+    } catch (e: any) {
+      if (e?.code === "CONTROLLER_404") unsupported.push("fakeip");
+      else throw e;
+    }
+  }
+  if (target === "dns" || target === "both") {
+    try {
+      await client.post("/cache/dns/flush");
+      flushed.push("dns");
+    } catch (e: any) {
+      if (e?.code === "CONTROLLER_404") unsupported.push("dns");
+      else throw e;
+    }
+  }
+  return {
+    ok: true,
+    requested: target,
+    flushed,
+    ...(unsupported.length ? { unsupported } : {}),
+    liveApplied: flushed.length > 0,
   };
 }

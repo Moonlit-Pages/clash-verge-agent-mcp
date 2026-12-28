@@ -1025,3 +1025,142 @@ test("v0.8.0: deep redaction (DoH path tokens, URL query secrets, PEM private ke
   });
   assert.equal(hygiene.code,0,hygiene.out+hygiene.err);
 });
+test("v0.9.0: stream telemetry (inspect_runtime_metrics & read_logs stream), subscription_quota, audit_routing batch trace, flush_dns_cache, config.yaml render parity & --print-mcp-config",async()=>{
+  const f=await fixture();
+  let streamServer;
+  let flushedCalls=[];
+  try {
+    streamServer=http.createServer(async(req,res)=>{
+      if(req.headers.authorization!=="Bearer mock-stream-secret"){res.writeHead(401);res.end("denied");return;}
+      const u=new URL(req.url,"http://localhost");
+      if(u.pathname==="/traffic"){
+        res.writeHead(200,{"content-type":"application/json"});
+        res.write(JSON.stringify({up:2048,down:8192})+"\n");
+        res.write(JSON.stringify({up:4096,down:16384})+"\n");
+        setTimeout(()=>{try{res.end();}catch{}},120);
+        return;
+      }
+      if(u.pathname==="/memory"){
+        res.writeHead(200,{"content-type":"application/json"});
+        res.write(JSON.stringify({inuse:52428800,oslimit:0})+"\n");
+        res.end();
+        return;
+      }
+      if(u.pathname==="/logs"){
+        res.writeHead(200,{"content-type":"application/json"});
+        res.write(JSON.stringify({type:"info",payload:"[TCP] dial US-Fallback Authorization: Bearer secret-stream-tok"})+"\n");
+        res.end();
+        return;
+      }
+      if(u.pathname==="/connections"){
+        res.writeHead(200,{"content-type":"application/json"});
+        res.end(JSON.stringify({
+          uploadTotal:100000,downloadTotal:500000,
+          connections:[
+            {id:"c1",metadata:{host:"chatgpt.com",process:"chrome.exe"},chains:["Node-A","US-Fallback"],upload:40000,download:200000},
+            {id:"c2",metadata:{host:"baidu.com",process:"curl.exe"},chains:["DIRECT"],upload:1000,download:5000},
+          ],
+        }));
+        return;
+      }
+      if(u.pathname==="/cache/fakeip/flush"&&req.method==="POST"){flushedCalls.push("fakeip");res.writeHead(204);res.end();return;}
+      if(u.pathname==="/cache/dns/flush"&&req.method==="POST"){flushedCalls.push("dns");res.writeHead(204);res.end();return;}
+      if(u.pathname==="/dns/query"){
+        const qn=u.searchParams.get("name");
+        const ip=qn==="www.baidu.com"?"223.5.5.5":"104.18.32.47";
+        res.writeHead(200,{"content-type":"application/json"});
+        res.end(JSON.stringify({Status:0,Answer:[{name:qn,type:1,TTL:60,data:ip}]}));
+        return;
+      }
+      if(u.pathname==="/rules"){
+        res.writeHead(200,{"content-type":"application/json"});
+        res.end(JSON.stringify({rules:[
+          {index:0,type:"GeoSite",payload:"openai",proxy:"Proxy",extra:{disabled:false}},
+          {index:1,type:"GeoIP",payload:"cn",proxy:"DIRECT",extra:{disabled:false}},
+          {index:2,type:"Match",payload:"",proxy:"Proxy",extra:{disabled:false}},
+        ]}));
+        return;
+      }
+      if(u.pathname==="/configs"){
+        res.writeHead(200,{"content-type":"application/json"});
+        res.end(JSON.stringify({mode:"rule",ipv6:true,"mixed-port":18997,tun:{enable:false}}));
+        return;
+      }
+      if(u.pathname==="/proxies"){
+        res.writeHead(200,{"content-type":"application/json"});
+        res.end(JSON.stringify({proxies:{Proxy:{name:"Proxy",type:"Selector",now:"Node-A",all:["Node-A","Node-B","DIRECT"]},Auto:{name:"Auto",type:"URLTest",now:"Node-A",all:["Node-A","Node-B"]}}}));
+        return;
+      }
+      res.writeHead(404); res.end("{}");
+    });
+    await new Promise(r=>streamServer.listen(0,"127.0.0.1",r));
+    const sp=streamServer.address().port;
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${sp}`;
+    process.env.CLASH_VERGE_SECRET="mock-stream-secret";
+
+    // 1. inspect_runtime_metrics samples /traffic + /memory + /connections process aggregation
+    const metrics=await tool(f.v,"inspect_runtime_metrics",{sample_ms:400});
+    assert.equal(metrics.traffic.sampleCount,2,JSON.stringify(metrics));
+    assert.equal(metrics.traffic.downPeakBps,16384);
+    assert.equal(metrics.memory.inuseMB,50);
+    assert.equal(metrics.connectionsSummary.topProcesses[0].process,"chrome.exe");
+
+    // 2. read_logs source='stream' samples live /logs and redacts credentials
+    const liveLogs=await tool(f.v,"read_logs",{source:"stream",duration_ms:400,level:"info"});
+    assert.equal(liveLogs.source,"stream",JSON.stringify(liveLogs));
+    assert.equal(liveLogs.returnedLines,1);
+    assert.doesNotMatch(JSON.stringify(liveLogs),/secret-stream-tok/);
+    assert.match(JSON.stringify(liveLogs),/REDACTED/);
+
+    // 3. subscription_quota reads cached extra metadata without leaking URL
+    const futureTs=Math.floor(Date.now()/1000)+30*86400;
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: MainSub\n    url: https://sub.secret.example.test/link?token=TopSecretSubUrlToken\n    file: L-main.yaml\n    updated: 1767000000\n    extra:\n      upload: 10737418240\n      download: 42949672960\n      total: 214748364800\n      expire: ${futureTs}\n    option:\n      rules: M-rules\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n`);
+    const quota=await tool(f.v,"subscription_quota",{});
+    assert.equal(quota.subscriptions.length,1,JSON.stringify(quota));
+    assert.equal(quota.subscriptions[0].usedGB,50);
+    assert.equal(quota.subscriptions[0].totalGB,200);
+    assert.equal(quota.subscriptions[0].remainingGB,150);
+    assert.equal(quota.subscriptions[0].usagePercent,25);
+    assert.doesNotMatch(JSON.stringify(quota),/TopSecretSubUrlToken|sub\.secret\.example/);
+
+    // 4. audit_routing batch traces domains + auto-resolved IPs across GeoSite & GeoIP
+    await writeFile(path.join(f.root,"geosite.dat"),makeGeoSiteFixture({OPENAI:[[2,"chatgpt.com"]]}));
+    await writeFile(path.join(f.root,"geoip.dat"),makeGeoIpFixture({CN:[[[223,5,5,0],24]]}));
+    const batch=await tool(f.v,"audit_routing",{domains:["chatgpt.com","www.baidu.com"]});
+    assert.equal(batch.totalDomains,2,JSON.stringify(batch));
+    assert.equal(batch.results[0].target,"Proxy");
+    assert.equal(batch.results[0].ruleType,"GeoSite");
+    assert.equal(batch.results[1].target,"DIRECT");
+    assert.equal(batch.results[1].ruleType,"GeoIP");
+
+    // 5. flush_dns_cache requires confirm and flushes both fakeip and dns caches
+    assert.equal((await tool(f.v,"flush_dns_cache",{cache:"both"})).error,true);
+    const fl=await tool(f.v,"flush_dns_cache",{cache:"both",confirm:"flush stale fakeip after rule edit"});
+    assert.equal(fl.ok,true,JSON.stringify(fl));
+    assert.deepEqual(fl.flushed,["fakeip","dns"]);
+    assert.deepEqual(flushedCalls,["fakeip","dns"]);
+
+    // 6. config.yaml ipv6:true parity eliminates false settingDrifts in diff_runtime
+    await writeFile(path.join(f.root,"config.yaml"),"ipv6: true\nmixed-port: 18997\n");
+    const dr=await tool(f.v,"diff_runtime",{});
+    assert.deepEqual(dr.settingDrifts,[],JSON.stringify(dr.settingDrifts));
+
+    // 7. --print-mcp-config outputs forward-slash zero-secret JSON
+    const snippetOut=await new Promise((res,rej)=>{
+      const p=spawn(process.execPath,[path.join(repo,"dist/cli.js"),"--print-mcp-config","--client","opencode"],{
+        env:{...process.env,CLASH_VERGE_DIR:f.root},
+      });
+      let out=""; p.stdout.on("data",d=>out+=d.toString("utf8"));
+      p.on("exit",code=>res({code,out})); p.on("error",rej);
+    });
+    assert.equal(snippetOut.code,0);
+    const snippetJson=JSON.parse(snippetOut.out);
+    assert.equal(snippetJson.mcp["clash-verge"].type,"local");
+    assert.doesNotMatch(snippetOut.out,/mock-stream-secret|\\\\/);
+  } finally {
+    delete process.env.CLASH_VERGE_SECRET;
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(streamServer) await new Promise(r=>streamServer.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});

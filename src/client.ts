@@ -72,7 +72,92 @@ export class MihomoClient {
     });
   }
   get(p: string) { return this.request("GET", p); }
+  post(p: string, body?: unknown) { return this.request("POST", p, body); }
   patch(p: string, body: unknown) { return this.request("PATCH", p, body); }
   put(p: string, body: unknown) { return this.request("PUT", p, body); }
   delete(p: string) { return this.request("DELETE", p); }
+
+  /**
+   * Bounded newline-delimited JSON stream sampler for mihomo `/traffic`, `/memory`, and `/logs`.
+   * Cuts the stream cleanly after `durationMs` or `maxEvents` and redacts every raw text frame.
+   */
+  async sampleStream(endpoint: string, durationMs = 1500, maxEvents = 50): Promise<any[]> {
+    if (!/^\/(?:traffic|memory|logs)(?:\?[a-zA-Z0-9._&=%+:~-]*)?$/.test(endpoint)) {
+      throw new ControllerError("INVALID_STREAM", "Stream sampling is restricted to /traffic, /memory, and /logs.");
+    }
+    if (this.unixSocket) {
+      const stat = await lstat(this.unixSocket).catch(() => null);
+      if (!stat?.isSocket() && !stat?.isSymbolicLink()) throw new ControllerError("IPC_UNAVAILABLE", "Configured Unix controller socket is absent.");
+      await access(this.unixSocket).catch(() => { throw new ControllerError("IPC_UNAVAILABLE", "Configured Unix controller socket is not readable."); });
+    }
+    const clampedMs = Math.max(200, Math.min(8000, Math.trunc(durationMs)));
+    const clampedMax = Math.max(1, Math.min(200, Math.trunc(maxEvents)));
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (this.options.secret) headers.Authorization = `Bearer ${this.options.secret}`;
+    const ipcPath = this.namedPipe || this.unixSocket;
+
+    return new Promise((resolve, reject) => {
+      let finished = false;
+      const events: any[] = [];
+      let carry = "";
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const done = (err?: Error) => {
+        if (finished) return;
+        finished = true;
+        if (timer) clearTimeout(timer);
+        if (err && events.length === 0) reject(err);
+        else resolve(events);
+      };
+
+      const req = http.request({
+        protocol: this.url.protocol,
+        hostname: this.url.hostname.replace(/^\[|\]$/g, ""),
+        port: this.url.port || undefined,
+        path: endpoint,
+        method: "GET",
+        headers,
+        signal: this.options.signal,
+        ...(ipcPath ? { socketPath: ipcPath } : {}),
+        ...(this.url.protocol === "https:" ? { rejectUnauthorized: true } : {}),
+      }, (res) => {
+        const status = res.statusCode ?? 0;
+        if (status < 200 || status >= 300) {
+          res.destroy();
+          return done(new ControllerError(`CONTROLLER_${status}`, status === 401 || status === 403 ? "Controller rejected authentication." : `Controller stream returned HTTP ${status}.`));
+        }
+        timer = setTimeout(() => {
+          res.destroy();
+          req.destroy();
+          done();
+        }, clampedMs);
+        res.on("data", (chunk: Buffer) => {
+          carry += chunk.toString("utf8");
+          let nl: number;
+          while ((nl = carry.indexOf("\n")) >= 0) {
+            const line = carry.slice(0, nl).trim();
+            carry = carry.slice(nl + 1);
+            if (!line) continue;
+            try {
+              events.push(JSON.parse(line));
+            } catch {
+              events.push({ raw: redactText(line, 400) });
+            }
+            if (events.length >= clampedMax) {
+              res.destroy();
+              req.destroy();
+              return done();
+            }
+          }
+        });
+        res.on("end", () => done());
+        res.on("error", () => done());
+      });
+      req.setTimeout(clampedMs + 3000, () => {
+        req.destroy();
+        done();
+      });
+      req.on("error", (e) => done(e instanceof ControllerError ? e : new ControllerError("UNAVAILABLE", "Local controller stream unavailable.")));
+      req.end();
+    });
+  }
 }

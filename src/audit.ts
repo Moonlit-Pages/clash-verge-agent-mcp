@@ -227,7 +227,7 @@ export async function handleAuditCompanions(
     }
   }
 
-  const shadowedRules: Array<{ index: number; rule: string; shadowedByIndex: number; shadowedByRule: string }> = [];
+  const shadowedRules: Array<{ index: number; rule: string; shadowedByIndex: number; shadowedByRule: string; sameTarget: boolean }> = [];
   for (let i = 1; i < prependParsed.length; i++) {
     for (let j = 0; j < i; j++) {
       if (isRuleShadowedBy(prependParsed[j], prependParsed[i])) {
@@ -236,11 +236,13 @@ export async function handleAuditCompanions(
           rule: prependParsed[i].raw,
           shadowedByIndex: j,
           shadowedByRule: prependParsed[j].raw,
+          sameTarget: prependParsed[j].target === prependParsed[i].target,
         });
         break;
       }
     }
   }
+  const conflictingShadowedRules = shadowedRules.filter((s) => !s.sameTarget);
   if (shadowedRules.length > 0 && danglingRules.length === 0) {
     healChanges.push({
       companion: "rules",
@@ -276,7 +278,7 @@ export async function handleAuditCompanions(
   const healthy = danglingGroupMembers.length === 0
     && danglingGroupProviders.length === 0
     && danglingRules.length === 0
-    && shadowedRules.length === 0
+    && conflictingShadowedRules.length === 0
     && danglingDnsRefs.length === 0
     && droppedProviderPolicies.length === 0;
 
