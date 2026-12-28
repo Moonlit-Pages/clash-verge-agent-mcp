@@ -50,7 +50,7 @@ jobs:
       - name: Publish to npm with SLSA Provenance (OIDC Trusted Publisher or NPM_TOKEN)
         run: |
           PKG_VER="$(node -p "require('./package.json').version")"
-          PUBLISHED_VER="$(npm view clash-verge-agent-mcp@"$PKG_VER" version 2>/dev/null || true)"
+          PUBLISHED_VER="$(npm view --userconfig=/dev/null clash-verge-agent-mcp@"$PKG_VER" version 2>/dev/null || true)"
           if [ "$PUBLISHED_VER" = "$PKG_VER" ]; then
             echo "clash-verge-agent-mcp@$PKG_VER is already live on npm; proceeding to MCP Registry sync."
           elif [ -n "${NODE_AUTH_TOKEN:-}" ]; then
@@ -64,7 +64,7 @@ jobs:
       - name: Publish to Official MCP Registry via GitHub OIDC (after npm publish)
         run: |
           PKG_VER="$(node -p "require('./package.json').version")"
-          PUBLISHED_VER="$(npm view clash-verge-agent-mcp@"$PKG_VER" version 2>/dev/null || true)"
+          PUBLISHED_VER="$(npm view --userconfig=/dev/null clash-verge-agent-mcp@"$PKG_VER" version 2>/dev/null || true)"
           if [ "$PUBLISHED_VER" = "$PKG_VER" ]; then
             curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" | tar -xz mcp-publisher
             chmod +x ./mcp-publisher
