@@ -1673,3 +1673,149 @@ test("v1.4.0: select_optimal_proxy (ASN.mmdb ISP vs Datacenter scoring + latency
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v1.5.0: Multi-Client Profile Driver (Clash Nyanpasu, Mihomo Party +rules/+proxy-groups override & rollback, FlClash config.json), probe_active_exit ASN lookup, and Glama Dockerfile/empty-dir stdio readiness",async()=>{
+  const nyanDir=await mkdtemp(path.join(tmpdir(),"clash-nyan-"));
+  const mpDir=await mkdtemp(path.join(tmpdir(),"mihomo-party-"));
+  const flDir=await mkdtemp(path.join(tmpdir(),"flclash-"));
+  const emptyDir=await mkdtemp(path.join(tmpdir(),"glama-empty-"));
+  let ctrlSrv,proxySrv,stdioClient;
+  try {
+    let mixedPort=0;
+    proxySrv=http.createServer((req,res)=>{
+      res.writeHead(200,{"content-type":"text/plain"});
+      res.end("fl=29f1\nip=119.237.242.10\nloc=HK\n");
+    });
+    await new Promise(r=>proxySrv.listen(0,"127.0.0.1",r));
+    mixedPort=proxySrv.address().port;
+
+    ctrlSrv=http.createServer((req,res)=>{
+      if(req.headers.authorization==="Bearer flclash-auto-secret"||!req.headers.authorization||req.headers.authorization.startsWith("Bearer ")){
+        const u=new URL(req.url,"http://localhost");
+        res.writeHead(200,{"content-type":"application/json"});
+        if(u.pathname==="/version") return res.end(JSON.stringify({version:"v1.19.35",meta:true}));
+        if(u.pathname==="/configs") return res.end(JSON.stringify({mode:"rule",ipv6:false,"mixed-port":mixedPort,tun:{enable:false}}));
+        if(u.pathname==="/rules") return res.end(JSON.stringify({rules:[{index:0,type:"Match",payload:"",proxy:"Proxy"}]}));
+        if(u.pathname==="/proxies") return res.end(JSON.stringify({proxies:{Proxy:{name:"Proxy",type:"Selector",now:"HK-Transit-01",all:["HK-Transit-01","US-DC-01"]}}}));
+        if(u.pathname==="/group/Proxy/delay") return res.end(JSON.stringify({"HK-Transit-01":54,"US-DC-01":48}));
+        return res.end("{}");
+      }
+      res.writeHead(401); res.end("{}");
+    });
+    await new Promise(r=>ctrlSrv.listen(0,"127.0.0.1",r));
+    const ctrlAddr=`127.0.0.1:${ctrlSrv.address().port}`;
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    delete process.env.CLASH_VERGE_SECRET;
+
+    // 1. Clash Nyanpasu driver (array current: [uid] + nyanpasu.yaml)
+    await mkdir(path.join(nyanDir,"profiles"),{recursive:true});
+    await writeFile(path.join(nyanDir,"nyanpasu.yaml"),"enable_tun_mode: false\nenable_system_proxy: true\n");
+    await writeFile(path.join(nyanDir,"profiles","L-nyan.yaml"),config());
+    await writeFile(path.join(nyanDir,"profiles","N-rules.yaml"),"prepend: []\nappend: []\ndelete: []\n");
+    await writeFile(path.join(nyanDir,"profiles.yaml"),`current:\n  - L-nyan\nitems:\n  - uid: L-nyan\n    type: remote\n    name: NyanSub\n    file: L-nyan.yaml\n    option:\n      rules: N-rules\n  - uid: N-rules\n    type: rules\n    file: N-rules.yaml\n`);
+    const vNyan=new Vault(resolvePaths(nyanDir));
+    const lpNyan=await tool(vNyan,"list_profiles",{});
+    assert.equal(lpNyan.clientKind,"clash-nyanpasu",JSON.stringify(lpNyan));
+    assert.equal(lpNyan.current,"L-nyan");
+
+    // 2. Mihomo Party driver (profile.yaml + lazy override/*.yaml in native +rules / +proxy-groups dialect + 2-phase rollback)
+    await mkdir(path.join(mpDir,"profiles"),{recursive:true});
+    await writeFile(path.join(mpDir,"config.yaml"),`external-controller: ${ctrlAddr}\nsecret: mp-secret\nmixed-port: ${mixedPort}\n`);
+    await writeFile(path.join(mpDir,"profiles","mp_sub1.yaml"),config());
+    await writeFile(path.join(mpDir,"profile.yaml"),`current: mp_sub1\nitems:\n  - id: mp_sub1\n    name: PartySub\n    type: remote\n    override: []\n    extra:\n      upload: 1073741824\n      download: 2147483648\n      total: 10737418240\n`);
+    const vMp=new Vault(resolvePaths(mpDir));
+    const lpMp=await tool(vMp,"list_profiles",{});
+    assert.equal(lpMp.clientKind,"mihomo-party",JSON.stringify(lpMp));
+    assert.equal(lpMp.current,"mp_sub1");
+    const quotaMp=await tool(vMp,"subscription_quota",{});
+    assert.equal(quotaMp.clientKind,"mihomo-party");
+    assert.equal(quotaMp.subscriptions[0].usedGB,3);
+
+    const mpPrev=await tool(vMp,"preview_change",{
+      changes:[
+        {companion:"groups",action:"upsert_group",group_spec:{name:"MP-Fallback",type:"fallback",proxies:["Node-A","Node-B"]}},
+        {companion:"rules",action:"prepend_rules",rules:["DOMAIN-SUFFIX,party.example.test,MP-Fallback"]},
+        {companion:"merge",action:"configure_dns",dns:{ipv6:false}},
+      ],
+    });
+    assert.equal(mpPrev.valid,true,JSON.stringify(mpPrev));
+    const mpApp=await tool(vMp,"apply_change",{preview_id:mpPrev.preview_id,confirm_preview:mpPrev.confirm_preview});
+    assert.equal(mpApp.ok,true,JSON.stringify(mpApp));
+
+    // Verify Mihomo Party native +rules / +proxy-groups override files & profile.yaml registration!
+    const mpRulesYaml=parseConfig(await readFile(path.join(mpDir,"override","mp-rules-mp_sub1.yaml"),"utf8")).data;
+    assert.deepEqual(mpRulesYaml["+rules"],["DOMAIN-SUFFIX,party.example.test,MP-Fallback"]);
+    const mpGroupsYaml=parseConfig(await readFile(path.join(mpDir,"override","mp-groups-mp_sub1.yaml"),"utf8")).data;
+    assert.equal(mpGroupsYaml["+proxy-groups"][0].name,"MP-Fallback");
+    const mpProfAfter=parseConfig(await readFile(path.join(mpDir,"profile.yaml"),"utf8")).data;
+    assert.ok(mpProfAfter.items[0].override.includes("mp-rules-mp_sub1"));
+
+    // Rollback cleans virtual override files and restores profile.yaml!
+    const mpRb=await tool(vMp,"rollback_change",{backup_id:mpApp.preview_id,txn:mpApp.rollback_ticket,confirm:"rollback mihomo-party bundle"});
+    assert.equal(mpRb.rolledBack,true,JSON.stringify(mpRb));
+    const mpProfRestored=parseConfig(await readFile(path.join(mpDir,"profile.yaml"),"utf8")).data;
+    assert.deepEqual(mpProfRestored.items[0].override,[]);
+
+    // 3. FlClash driver (config.json with currentProfileId, subscriptionInfo, patchClashConfig + probe_active_exit ASN lookup)
+    await mkdir(path.join(flDir,"profiles"),{recursive:true});
+    // Seed ASN.mmdb where 119.x.x.x -> AS4760 HKT Limited (residential ISP) and 203.x.x.x -> AS46997 Black Mesa (datacenter)
+    const hktAsnRec=mmdbMap([["autonomous_system_number",mmdbUint32(4760)],["autonomous_system_organization",mmdbStr("HKT Limited")]]);
+    await writeFile(path.join(flDir,"ASN.mmdb"),makeIpv4MmdbFixture("GeoLite2-ASN",119,hktAsnRec));
+    const flProfileYaml=`mode: rule\nmixed-port: ${mixedPort}\nproxies:\n  - { name: "HK-Transit-01", type: socks5, server: 120.24.0.1, port: 1080 }\n  - { name: "US-DC-01", type: socks5, server: 198.51.100.9, port: 1081 }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: ["HK-Transit-01", "US-DC-01", DIRECT] }\nrules:\n  - 'MATCH,Proxy'\n`;
+    await writeFile(path.join(flDir,"profiles","fl_01.yaml"),flProfileYaml);
+    await writeFile(path.join(flDir,"config.json"),JSON.stringify({
+      currentProfileId:"fl_01",
+      profiles:[{
+        id:"fl_01",
+        label:"FlClashSub",
+        type:"url",
+        url:"https://secret-sub.example.test/token",
+        subscriptionInfo:{upload:5368709120,download:5368709120,total:21474836480,expire:1893456000},
+      }],
+      patchClashConfig:{"external-controller":ctrlAddr,secret:"flclash-auto-secret","mixed-port":mixedPort},
+    },null,2));
+    const vFl=new Vault(resolvePaths(flDir));
+    const lpFl=await tool(vFl,"list_profiles",{});
+    assert.equal(lpFl.clientKind,"flclash",JSON.stringify(lpFl));
+    assert.equal(lpFl.current,"fl_01");
+    const qFl=await tool(vFl,"subscription_quota",{});
+    assert.equal(qFl.subscriptions[0].usedGB,10);
+
+    // Verify probe_active_exit probes HTTP trace over mixed-port (119.237.242.10 -> AS4760 HKT Limited residential_isp!)
+    const optProbe=await tool(vFl,"select_optimal_proxy",{
+      group:"Proxy",
+      prefer:"residential",
+      probe_active_exit:true,
+      exit_probe_url:"http://trace.example.test/cdn-cgi/trace",
+      dry_run:true,
+    });
+    assert.equal(optProbe.activeExitProbed,true,JSON.stringify(optProbe));
+    assert.equal(optProbe.recommended.name,"HK-Transit-01");
+    assert.equal(optProbe.recommended.asn,4760);
+    assert.equal(optProbe.recommended.reputationTier,"residential_isp");
+
+    // 4. Glama Dockerfile non-root contract & empty-directory MCP stdio handshake
+    const dockerText=await readFile(path.join(repo,"Dockerfile"),"utf8");
+    assert.match(dockerText,/^USER node$/m);
+    assert.match(dockerText,/ENTRYPOINT \["node", "dist\/cli\.js"\]/);
+
+    stdioClient=new Client({name:"glama-inspector",version:"1.0.0"});
+    const transport=new StdioClientTransport({
+      command:process.execPath,
+      args:[path.join(repo,"dist","cli.js")],
+      env:{...process.env,CLASH_VERGE_DIR:emptyDir,CLASH_VERGE_CONTROLLER:"127.0.0.1:1"},
+    });
+    await stdioClient.connect(transport);
+    const [tList,rList,pList]=await Promise.all([stdioClient.listTools(),stdioClient.listResources(),stdioClient.listPrompts()]);
+    assert.equal(tList.tools.length,toolNames.length);
+    assert.equal(rList.resources.length,4);
+    assert.equal(pList.prompts.length,3);
+  } finally {
+    if(stdioClient) await stdioClient.close().catch(()=>{});
+    if(ctrlSrv) await new Promise(r=>ctrlSrv.close(r));
+    if(proxySrv) await new Promise(r=>proxySrv.close(r));
+    await rm(nyanDir,{recursive:true,force:true});
+    await rm(mpDir,{recursive:true,force:true});
+    await rm(flDir,{recursive:true,force:true});
+    await rm(emptyDir,{recursive:true,force:true});
+  }
+});

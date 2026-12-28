@@ -26,6 +26,7 @@ import { CAPTCHA_CHALLENGE_PROBES, computeRuntimeDiff, DEFAULT_IP_CHECK_PROBES, 
 import { extractMmdbSummary, loadMmdb, loadMrsFile, lookupMmdbIp, mrsDomainSetMatches, mrsIpCidrSetMatches, type MmdbDatabase, type MrsRuleSet } from "./mmdb_mrs.js";
 import { handleAuditCompanions } from "./audit.js";
 import { handleCompareProfiles } from "./doctor.js";
+import { readClientRuntimeConfigs } from "./drivers.js";
 
 export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "compare_profiles" | "update_subscription" | "adapter_status";
 export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "compare_profiles", "update_subscription", "adapter_status"];
@@ -139,7 +140,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   const index = () => out.profileIndex();
   if (name === "list_profiles") {
     const i = await index();
-    return { current: i.current, profiles: i.items.map((p: any) => ({ uid: p.uid, name: p.name, type: p.type, current: p.uid === i.current, selected: Array.isArray(p.selected) ? p.selected.length : 0, autoUpdate: p.option?.allow_auto_update ?? null })) };
+    return { clientKind: i.clientKind, current: i.current, profiles: i.items.map((p: any) => ({ uid: p.uid, name: p.name, type: p.type, current: p.uid === i.current, selected: Array.isArray(p.selected) ? p.selected.length : 0, autoUpdate: p.allow_auto_update ?? p.option?.allow_auto_update ?? null })) };
   }
   if (name === "read_config") {
     const i = await index(); const selected = pid(v.profile) || i.current;
@@ -172,10 +173,11 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     return { source: "runtime", profile: selected, config: { mode: (await c.get("/configs")).mode, rules: rules.rules ?? [], groups: Array.isArray(groups.proxies) ? groups.proxies : [] }, names: Object.values(proxies.proxies ?? {}).map((p: any) => p.name), hint: "Rendered runtime view. Redacts endpoint/password/header detail." };
   }
   if (name === "get_status") {
-    let rt: any; try { rt = await runtime(out, v, signal); } catch (e) { return { controllerAvailable: false, error: redactText(e instanceof Error ? e.message : e), configurationEditable: true }; }
+    const clientKind = out.clientKind();
+    let rt: any; try { rt = await runtime(out, v, signal); } catch (e) { return { clientKind, controllerAvailable: false, error: redactText(e instanceof Error ? e.message : e), configurationEditable: true }; }
     const verge = parseConfig(await readFile(out.paths.verge, "utf8").catch(() => "{}")).data;
     const rules = await (await client(out, v, signal)).get("/rules");
-    return { controllerAvailable: true, transport: rt.transport, autoDiscovered: rt.autoDiscovered, version: rt.version, mode: rt.configs.mode, ipv6: rt.configs.ipv6, tunActive: rt.configs.tun?.enable ?? false, systemProxy: typeof verge.enable_system_proxy === "boolean" ? verge.enable_system_proxy : null, mixedPort: rt.configs["mixed-port"], ruleCount: rules.rules?.length, switches: safeHeaders(verge, ["enable_system_proxy", "enable_tun_mode", "enable_auto_launch", "enable_proxy_guard"]) };
+    return { clientKind, controllerAvailable: true, transport: rt.transport, autoDiscovered: rt.autoDiscovered, version: rt.version, mode: rt.configs.mode, ipv6: rt.configs.ipv6, tunActive: rt.configs.tun?.enable ?? false, systemProxy: typeof verge.enable_system_proxy === "boolean" ? verge.enable_system_proxy : null, mixedPort: rt.configs["mixed-port"], ruleCount: rules.rules?.length, switches: safeHeaders(verge, ["enable_system_proxy", "enable_tun_mode", "enable_auto_launch", "enable_proxy_guard"]) };
   }
   if (name === "validate_config") {
     if (v.profile) { const p = await profile(v, out); return await out.validateCandidate((await out.readProject(p.id)).text, true, signal); }
@@ -389,7 +391,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
             try {
               for (const it of [...applyItems].reverse()) {
                 const original = await readFile(path.join(out.paths.backups, `${preview.id}.${it.index}.original`));
-                const file = path.join(out.paths.profiles, await out.profileFilename(it.targetId));
+                const file = await out.profileFilePath(it.targetId);
                 await out.atomic(file, original);
               }
               await out.writeJournal((j) => { const b = j.backups.find((b: any) => b.id === preview.id); b.state = "application-failed"; j.active = null; });
@@ -425,7 +427,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
         try {
           const absolute = await out.profileFilename(targetId);
           if (!absolute || /[\\/]/.test(absolute)) throw new Error("Unsafe profile filename.");
-          const file = path.join(out.paths.profiles, absolute);
+          const file = await out.profileFilePath(targetId);
           changed = await readFile(file);
           if (adapter === "mihomo-reload") {
             const hostId = preview.wholeProfile === false
@@ -445,7 +447,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
           try {
             if (changed) {
               const original = await readFile(path.join(out.paths.backups, `${preview.id}.original`));
-              const file = path.join(out.paths.profiles, await out.profileFilename(targetId));
+              const file = await out.profileFilePath(targetId);
               const current = await readFile(file);
               if (hash(current) !== hash(changed)) throw new Error("CONFLICT: profile was edited while adapter ran.");
               await out.atomic(file, original);
@@ -641,7 +643,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       if (adapterMode === "app-confirm") {
         const bin = process.env.CLASH_VERGE_ADAPTER_BIN;
         if (!bin || !path.isAbsolute(bin)) throw new Error("Missing rollback adapter executable.");
-        const file = path.join(out.paths.profiles, await out.profileFilename(targetId));
+        const file = await out.profileFilePath(targetId);
         const digest = hash(await readFile(file));
         const r = await runProcess(bin, ["rollback", v.backup_id, digest], 15000, { ...process.env, NO_PROXY: "*" }, signal);
         if (!r.ok || !r.stdout.includes(digest)) throw new Error("Adapter did not confirm rollback reload.");
@@ -2171,15 +2173,13 @@ async function reloadMihomoRuntime(
   const rendered = await synthesizeVergeRender(out, indexData, hostId, new Map());
   if (!rendered) throw new Error("Unable to synthesize configuration for mihomo-reload.");
   const data = parseConfig(rendered.yaml).data;
-  for (const fname of ["clash-verge.yaml", "config.yaml"]) {
-    const raw = await readFile(path.join(out.paths.root, fname), "utf8").catch(() => "");
-    if (!raw) continue;
-    let runtimeCfg: Record<string, any>;
-    try { runtimeCfg = parseConfig(raw).data; } catch { continue; }
+  const rtConfigs = await readClientRuntimeConfigs(out.paths.root);
+  for (const runtimeCfg of rtConfigs) {
+    let copied = false;
     for (const k of CONTROL_PLANE_PRESERVE_KEYS) {
-      if (runtimeCfg[k] !== undefined) data[k] = runtimeCfg[k];
+      if (runtimeCfg[k] !== undefined) { data[k] = runtimeCfg[k]; copied = true; }
     }
-    break;
+    if (copied) break;
   }
   const finalPayload = serializeConfig(data);
   const stagedPath = path.join(out.paths.root, "clash-verge-agent.yaml");

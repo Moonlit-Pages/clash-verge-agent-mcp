@@ -6,7 +6,7 @@
 
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
-> **适用版本：1.4.0（正式生产版 GA，遵循 SemVer 1.x 稳定契约）**。100% 纯 Node.js ESM（零 Python 依赖），已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面、完整 MCP `tools`(33) / `resources`(4) / `prompts`(3) 协议、统一结构化错误信封以及 Windows Defender 零误报安全规范；内置 Official MCP Registry (`server.json`)、Smithery (`smithery.yaml`) 与 Glama (`glama.json`) 上架清单，支持 [`SETUP.md`](SETUP.md) 一句话交给 Agent 自动安装。部署前请先阅读[安全边界](#安全边界)与 [`SECURITY.md`](SECURITY.md)。
+> **适用版本：1.5.0（正式生产版 GA，遵循 SemVer 1.x 稳定契约）**。100% 纯 Node.js ESM（零 Python 依赖），支持 `npx -y clash-verge-agent-mcp` 零安装启动，**一套安全闸通吃 Clash Verge Rev、Clash Nyanpasu、Mihomo Party 与 FlClash 四大主流 Mihomo 桌面端**；已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面、完整 MCP `tools`(33) / `resources`(4) / `prompts`(3) 协议、非 root 官方 `Dockerfile`（适配 Glama 安全质量认证）以及 Windows Defender 零误报安全规范。部署前请先阅读[安全边界](#安全边界)与 [`SECURITY.md`](SECURITY.md)。
 
 ## 它能做什么
 
@@ -21,7 +21,7 @@
 
 ## 安全边界
 
-| 层面 | 1.4.0 的行为 |
+| 层面 | 1.5.0 的行为 |
 |---|---|
 | 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile、限定配套项（`rules` / `proxies` / `groups` / `merge`）及 `configure_tun_posture` 下的受控 TUN 块（`strict-route`、`route-exclude-address`、`stack` 等两阶段备份/回滚）；不改订阅 URL。 |
 | 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
@@ -83,7 +83,7 @@ corepack pnpm test
 
 未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
 
-**发布前验证结果（2026-12-29）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，25/25 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、MCP `tools`（33 个工具）/ `resources`（4 个只读 URI）/ `prompts`（3 个引导工作流）、`select_optimal_proxy`（融合 `ASN.mmdb` 家宽 ISP vs 数据中心机房托管商信誉评分 + 实时并发延迟择优）、`AND`/`OR`/`NOT`（`Logic`）三值逻辑复合规则引擎与 `DST-PORT`/`NETWORK` QUIC 诊断、`browser_privacy_shield`（浏览器 QUIC UDP 443 与 WebRTC STUN 复合防泄漏配方）、`select_fastest_proxy`、`upsert_ruleset` HTTPS 规则集沙箱、`configure_tun_posture`、`audit_captcha_friction` + `cloudflare_human_friendly`、`audit_ip_leak`、`selector_snapshot`、统一结构化错误信封、`--doctor` 与 `--print-mcp-config` CLI、`check:hygiene` 防 ClickFix 门禁、`Country.mmdb` + `ASN.mmdb` + `.mrs` 二进制规则集穿透与 Windows Named Pipe 零配置发现。
+**发布前验证结果（2026-12-29）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，26/26 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、**四大同核客户端多驱动层（Clash Verge Rev / Clash Nyanpasu / Mihomo Party `profile.yaml` + `+rules`/`+proxy-groups` `override/` / FlClash `config.json`）**、非 root `Dockerfile` 与空工作区 MCP `stdio` 握手、MCP `tools`（33 个工具）/ `resources`（4 个只读 URI）/ `prompts`（3 个引导工作流）、`select_optimal_proxy`（`ASN.mmdb` 家宽 ISP vs 机房托管商评分 + `probe_active_exit` 实测出口 IP 探测 + 并发延迟择优）、`AND`/`OR`/`NOT`（`Logic`）三值逻辑复合规则引擎、`browser_privacy_shield`（QUIC UDP 443 / WebRTC STUN 复合治理配方）、`select_fastest_proxy`、`upsert_ruleset` HTTPS 沙箱、`configure_tun_posture`、`audit_captcha_friction`、`audit_ip_leak`、`selector_snapshot`、`check:hygiene` 防 ClickFix 门禁与 Windows Named Pipe 零配置发现。
 
 ## 接入 MCP 客户端
 
@@ -111,7 +111,7 @@ corepack pnpm test
 
 | 变量 | 说明 |
 |---|---|
-| `CLASH_VERGE_DIR` | Clash Verge 的 App 数据目录；省略时按系统默认路径解析。 |
+| `CLASH_VERGE_DIR` | 客户端 App 数据目录；省略时自动发现 Clash Verge Rev、Clash Nyanpasu、Mihomo Party 或 FlClash 默认路径（也可用 `CLASH_CLIENT` 指定 `clash-verge-rev\|clash-nyanpasu\|mihomo-party\|flclash`）。 |
 | `CLASH_VERGE_MIHOMO_BIN` | 兼容的 `mihomo` 绝对路径。省略时校验会报告 `CORE_NOT_CONFIGURED`；写入前不应绕过真实内核深测。 |
 | `CLASH_VERGE_SECRET` | 可选，本机控制器密钥。省略时从 `CLASH_VERGE_DIR` 的运行时配置进程内只读自动发现（永不回显）。 |
 | `CLASH_VERGE_CONTROLLER` | 可选，控制器回环地址；省略时自动发现本地 Pipe / Unix Socket / 回环端口，兜底 `127.0.0.1:9097`。 |

@@ -6,7 +6,7 @@
 
 A review-first, local `stdio` **Model Context Protocol (MCP)** server for **Clash Verge Rev / Mihomo**. It strictly separates **configuration review** from **live network mutation**: validate with the real `mihomo -t` core, preview redacted diffs, confirm with single-use cryptographic tokens, and roll back atomically.
 
-> **Version: 1.4.0 (General Availability — SemVer 1.x Stable Contract)**. 100% pure Node.js ESM (zero Python dependencies). Verified on Node.js ≥ 22 with real `mihomo -t` validation, Windows Named Pipe / Unix Domain Socket / Loopback HTTP transports, full MCP `tools` (33) + `resources` (4) + `prompts` (3), Official MCP Registry (`server.json`) / Smithery (`smithery.yaml`) / Glama (`glama.json`) manifests, and Windows Defender (`MpCmdRun`) zero-false-positive compliance. See [`SECURITY.md`](SECURITY.md) for the formal threat model.
+> **Version: 1.5.0 (General Availability — SemVer 1.x Stable Contract)**. 100% pure Node.js ESM (`npx -y clash-verge-agent-mcp`), with a unified **Multi-Client Profile Driver supporting Clash Verge Rev, Clash Nyanpasu, Mihomo Party (`profile.yaml` + `override/`), and FlClash (`config.json`)**. Verified on Node.js ≥ 22 with real `mihomo -t` validation, Windows Named Pipe / Unix Domain Socket / Loopback HTTP transports, full MCP `tools` (33) + `resources` (4) + `prompts` (3), non-root inspection `Dockerfile` (Glama / Official MCP Registry ready), and Windows Defender (`MpCmdRun`) zero-false-positive compliance. See [`SECURITY.md`](SECURITY.md) for the formal threat model.
 
 ---
 
@@ -29,7 +29,7 @@ A review-first, local `stdio` **Model Context Protocol (MCP)** server for **Clas
 
 ## Safety & Privacy Boundaries
 
-| Layer | v1.4.0 Guarantee |
+| Layer | v1.5.0 Guarantee |
 |---|---|
 | **Editable Targets** | Only manifest-registered local profiles and `rules` / `proxies` / `groups` / `merge` companions. Never overwrites subscription URLs or Clash Verge's own `clash-verge.yaml`. |
 | **Two-Phase Commit** | `preview_change` is dry-run only; `apply_change` requires single-use `preview_id` + `confirm_preview` and verifies SHA-256 against concurrent edits. |
@@ -71,7 +71,7 @@ node dist/cli.js --doctor
 
 | Variable | Description |
 |---|---|
-| `CLASH_VERGE_DIR` | Clash Verge data directory (auto-discovered on Windows/macOS/Linux if omitted). |
+| `CLASH_VERGE_DIR` | Host client data directory (auto-discovers Clash Verge Rev, Clash Nyanpasu, Mihomo Party, or FlClash on Windows/macOS/Linux; optional `CLASH_CLIENT` override). |
 | `CLASH_VERGE_MIHOMO_BIN` | Absolute path to compatible `mihomo` / `verge-mihomo` binary for real `-t` deep-tests. |
 | `CLASH_VERGE_CONTROLLER` / `CLASH_VERGE_NAMED_PIPE` / `CLASH_VERGE_UNIX_SOCKET` | Optional explicit loopback/IPC controller override (auto-discovered by default). |
 | `CLASH_VERGE_SECRET` | Optional controller secret (auto-discovered in-memory from local runtime config if omitted). |

@@ -5,7 +5,7 @@ import { parseController, assertLoopbackUrl, redactText } from "./redact.js";
 export interface ClientOptions { endpoint: string; secret?: string; allowRemote?: boolean; timeout?: number; socket?: string; signal?: AbortSignal; }
 export class ControllerError extends Error { constructor(readonly code: string, message: string) { super(redactText(message)); this.name = "ControllerError"; } }
 
-const WIN_PIPE_RE = /^\\\\\.\\pipe\\[A-Za-z0-9._-]+$/;
+const WIN_PIPE_RE = /^\\\\\.\\pipe\\[A-Za-z0-9._-]+(?:\\[A-Za-z0-9._-]+)?$/;
 
 /** mihomo's HTTP and IPC routes share the JSON protocol, not a Tauri IPC channel. */
 export class MihomoClient {

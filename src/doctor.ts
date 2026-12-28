@@ -210,6 +210,7 @@ export async function buildDoctorReport(vault = new Vault(resolvePaths())) {
       ? { rootReadable: rootExists, error: redactText(profilesRes.message, 200) }
       : {
           rootReadable: true,
+          clientKind: profilesRes.clientKind ?? vault.clientKind(),
           hasCurrentProfile: Boolean(profilesRes.current),
           profileCount: Array.isArray(profilesRes.profiles) ? profilesRes.profiles.length : 0,
           currentType: Array.isArray(profilesRes.profiles) ? (profilesRes.profiles.find((p: any) => p.current)?.type ?? null) : null,
@@ -310,7 +311,7 @@ export async function buildDoctorReport(vault = new Vault(resolvePaths())) {
 
   return redact({
     package: "clash-verge-agent-mcp",
-    version: "1.4.0",
+    version: "1.5.0",
     platform: process.platform,
     nodeVersion: process.version,
     healthy: checks.every((c) => c.ok),

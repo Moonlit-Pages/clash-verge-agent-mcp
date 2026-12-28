@@ -9,6 +9,7 @@ import { MihomoClient } from "./client.js";
 import { isLoopback, redact, redactText } from "./redact.js";
 import { classifyNodeReputation, RESIDENTIAL_NODE_RE, type ReputationTier } from "./recipes.js";
 import { extractMmdbSummary, loadMmdb, lookupMmdbIp } from "./mmdb_mrs.js";
+import { readClientRuntimeConfigs, resolveItemAbsolutePath } from "./drivers.js";
 
 export interface ControllerTarget {
   controller?: string;
@@ -50,16 +51,18 @@ export async function resolveControllerClient(
   const discoveredCandidates: string[] = [];
   let discoveredSecret: string | undefined;
   if (!explicitEndpoint || !process.env.CLASH_VERGE_SECRET) {
-    for (const fname of ["clash-verge.yaml", "config.yaml"]) {
-      const raw = await readFile(path.join(out.paths.root, fname), "utf8").catch(() => "");
-      if (!raw) continue;
-      let data: Record<string, any>;
-      try { data = parseConfig(raw).data; } catch { continue; }
+    const rtConfigs = await readClientRuntimeConfigs(out.paths.root);
+    for (const data of rtConfigs) {
       if (!discoveredSecret && typeof data.secret === "string" && data.secret.length > 0) {
         discoveredSecret = data.secret;
       }
       if (!explicitEndpoint) {
-        if (process.platform === "win32" && typeof data["external-controller-pipe"] === "string" && /^\\\\\.\\pipe\\[A-Za-z0-9._-]+$/.test(data["external-controller-pipe"])) {
+        if (
+          process.platform === "win32"
+          && typeof data["external-controller-pipe"] === "string"
+          && /^\\\\\.\\pipe\\[A-Za-z0-9._-]+(?:\\[A-Za-z0-9._-]+)?$/.test(data["external-controller-pipe"])
+          && !data["external-controller-pipe"].includes("..")
+        ) {
           const ep = `pipe:${data["external-controller-pipe"]}`;
           if (!discoveredCandidates.includes(ep)) discoveredCandidates.push(ep);
         }
@@ -383,8 +386,8 @@ export async function handleListBackups(out: Vault, v: Record<string, any>) {
   const j = await out.readJournal();
   const includePreviews = v.include_previews !== false;
   const limit = Math.max(1, Math.min(40, Math.trunc(v.limit ?? 20)));
-  const manifestText = await readFile(path.join(out.paths.root, "profiles.yaml"), "utf8").catch(() => "{}");
-  const manifestItems: any[] = Array.isArray(parseConfig(manifestText).data.items) ? parseConfig(manifestText).data.items : [];
+  const manifest = await out.profileIndex().catch(() => ({ items: [] as any[] }));
+  const manifestItems: any[] = Array.isArray(manifest.items) ? manifest.items : [];
   const diskHashCache = new Map<string, string | null>();
   const currentDiskSha = async (uid: string): Promise<string | null> => {
     if (diskHashCache.has(uid)) return diskHashCache.get(uid)!;
@@ -393,7 +396,9 @@ export async function handleListBackups(out: Vault, v: Record<string, any>) {
       diskHashCache.set(uid, null);
       return null;
     }
-    const bytes = await readFile(path.join(out.paths.profiles, item.file)).catch(() => null);
+    let fullPath: string;
+    try { fullPath = resolveItemAbsolutePath(out.paths.root, item); } catch { diskHashCache.set(uid, null); return null; }
+    const bytes = await readFile(fullPath).catch(() => null);
     const h = bytes ? hash(bytes) : null;
     diskHashCache.set(uid, h);
     return h;
@@ -551,6 +556,7 @@ export async function handleSubscriptionQuota(out: Vault, requestedProfile?: str
   };
 
   return {
+    clientKind: idx.clientKind,
     current: idx.current ?? null,
     subscriptions: items.map(formatItem),
     privacyNote: "Subscription URLs and tokens are intentionally omitted.",
@@ -887,6 +893,87 @@ export async function handleSelectFastestProxy(out: Vault, v: Record<string, any
 
 const OVERSEAS_LABEL_RE = /🇭🇰|香港|\bHK\b|🇺🇸|美国|\bUS\b|🇹🇼|台湾|\bTW\b|🇯🇵|日本|\bJP\b|🇸🇬|新加坡|狮城|\bSG\b|🇬🇧|英国|\bUK\b|🇩🇪|德国|\bDE\b|🇰🇷|韩国|\bKR\b/i;
 
+function extractPublicIpFromProbeBody(body: string): string | null {
+  const traceMatch = body.match(/(?:^|\n)ip=([0-9a-fA-F:.]+)(?:\r|\n|$)/);
+  if (traceMatch && isIP(traceMatch[1]) > 0 && !isLoopback(traceMatch[1])) return traceMatch[1];
+  const trimmed = body.trim();
+  if (isIP(trimmed) > 0 && !isLoopback(trimmed)) return trimmed;
+  return null;
+}
+
+async function probeExitIpViaMixedPort(
+  mixedPort: number,
+  rawUrl: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  let u: URL;
+  try { u = new URL(rawUrl); } catch { return null; }
+  if (!["http:", "https:"].includes(u.protocol) || u.username || u.password || isLoopback(u.hostname)) return null;
+  const host = u.hostname;
+  const targetPort = Number(u.port) || (u.protocol === "https:" ? 443 : 80);
+  const reqPath = `${u.pathname || "/"}${u.search || ""}`;
+
+  return await new Promise<string | null>((resolve) => {
+    let settled = false;
+    const finish = (ip: string | null) => { if (!settled) { settled = true; resolve(ip); } };
+
+    if (u.protocol === "http:") {
+      const req = http.request({
+        host: "127.0.0.1",
+        port: mixedPort,
+        method: "GET",
+        path: u.toString(),
+        headers: { Host: u.host, "User-Agent": "clash-verge-agent-mcp/1.5.0", Connection: "close" },
+        signal,
+      }, (res) => {
+        const chunks: Buffer[] = [];
+        let len = 0;
+        res.on("data", (c: Buffer) => {
+          if (len < 4096) { chunks.push(c); len += c.length; }
+        });
+        res.on("end", () => finish(extractPublicIpFromProbeBody(Buffer.concat(chunks).toString("utf8"))));
+        res.on("error", () => finish(null));
+      });
+      req.setTimeout(timeoutMs, () => { req.destroy(); finish(null); });
+      req.on("error", () => finish(null));
+      req.end();
+      return;
+    }
+
+    const connectReq = http.request({
+      host: "127.0.0.1",
+      port: mixedPort,
+      method: "CONNECT",
+      path: `${host}:${targetPort}`,
+      headers: { Host: `${host}:${targetPort}` },
+      signal,
+    });
+    connectReq.setTimeout(timeoutMs, () => { connectReq.destroy(); finish(null); });
+    connectReq.on("error", () => finish(null));
+    connectReq.on("connect", (res, socket) => {
+      if (res.statusCode !== 200) { socket.destroy(); finish(null); return; }
+      const tlsSock = tls.connect({ socket, servername: host, timeout: timeoutMs }, () => {
+        tlsSock.write(`GET ${reqPath} HTTP/1.1\r\nHost: ${u.host}\r\nUser-Agent: clash-verge-agent-mcp/1.5.0\r\nConnection: close\r\n\r\n`);
+      });
+      const chunks: Buffer[] = [];
+      let len = 0;
+      tlsSock.on("data", (c: Buffer) => {
+        if (len < 8192) { chunks.push(c); len += c.length; }
+      });
+      tlsSock.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const bodyIdx = raw.indexOf("\r\n\r\n");
+        const body = bodyIdx >= 0 ? raw.slice(bodyIdx + 4) : raw;
+        finish(extractPublicIpFromProbeBody(body));
+      });
+      tlsSock.on("timeout", () => { tlsSock.destroy(); finish(null); });
+      tlsSock.on("error", () => { tlsSock.destroy(); finish(null); });
+    });
+    connectReq.end();
+  });
+}
+
 export async function handleSelectOptimalProxy(out: Vault, v: Record<string, any>, signal?: AbortSignal) {
   const groupName = String(v.group ?? "").trim();
   if (!groupName || groupName === "GLOBAL") {
@@ -956,7 +1043,30 @@ export async function handleSelectOptimalProxy(out: Vault, v: Record<string, any
     throw new Error("select_optimal_proxy matched zero candidate members in this Selector (check filter_regex).");
   }
 
-  const exitIpsInput = object(v.exit_ips);
+  const exitIpsInput: Record<string, any> = { ...object(v.exit_ips) };
+  let activeExitProbed = false;
+  if (v.probe_active_exit === true && typeof grp.now === "string" && grp.now) {
+    let activeLeaf = grp.now;
+    for (let depth = 0; depth < 8; depth++) {
+      const nextNow = proxiesMap[activeLeaf]?.now;
+      if (typeof nextNow === "string" && nextNow) activeLeaf = nextNow;
+      else break;
+    }
+    if (!exitIpsInput[activeLeaf] && !["DIRECT", "REJECT", "REJECT-DROP", "PASS"].includes(activeLeaf)) {
+      const liveCfg = await client.get("/configs").catch(() => null);
+      const mixedPort = Number(liveCfg?.["mixed-port"]);
+      if (Number.isInteger(mixedPort) && mixedPort >= 1 && mixedPort <= 65535) {
+        const probeUrl = typeof v.exit_probe_url === "string" && v.exit_probe_url.trim()
+          ? v.exit_probe_url.trim()
+          : "https://www.cloudflare.com/cdn-cgi/trace";
+        const probedIp = await probeExitIpViaMixedPort(mixedPort, probeUrl, Math.min(timeout, 3500), signal);
+        if (probedIp) {
+          exitIpsInput[activeLeaf] = probedIp;
+          activeExitProbed = true;
+        }
+      }
+    }
+  }
   const aliveRaw: Array<{ name: string; delayMs: number }> = [];
   const deadNodes: string[] = [];
   for (const n of candidatePool) {
@@ -973,6 +1083,7 @@ export async function handleSelectOptimalProxy(out: Vault, v: Record<string, any
       group: groupName,
       previous: grp.now ?? null,
       testedCount: candidatePool.length,
+      activeExitProbed,
       mmdbAvailable: { asn: Boolean(asnMmdb), country: Boolean(countryMmdb) },
       top5: [],
       deadNodes,
@@ -1055,6 +1166,7 @@ export async function handleSelectOptimalProxy(out: Vault, v: Record<string, any
       current: grp.now ?? null,
       recommended: best,
       testedCount: candidatePool.length,
+      activeExitProbed,
       mmdbAvailable: { asn: Boolean(asnMmdb), country: Boolean(countryMmdb) },
       top5: scored.slice(0, 5),
       deadNodes,

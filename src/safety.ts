@@ -6,6 +6,18 @@ import { homedir, platform, tmpdir } from "node:os";
 import path from "node:path";
 import { redactText } from "./redact.js";
 import { parseConfig, serializeConfig, validateConfig, type Finding } from "./schema.js";
+import {
+  detectClientKind,
+  discoverClientDataDir,
+  parseMihomoPartyOverrideAsSeq,
+  readNormalizedManifest,
+  registerMihomoPartyOverrides,
+  removeIfVirtualCreated,
+  resolveItemAbsolutePath,
+  serializeSeqToMihomoPartyOverride,
+  type ClientKind,
+  type NormalizedProfileItem,
+} from "./drivers.js";
 
 export const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 export const safeStringEqual = (a: string, b: string) => {
@@ -17,38 +29,12 @@ const stamp = (d: Date) => d.toISOString().replace(/[-:.]/g, "");
 const message = (e: unknown) => redactText(e instanceof Error ? e.message : e, 800);
 
 export interface Paths { root: string; profiles: string; cli: string; config: string; verge: string; backups: string; }
-function discoverVergeDataDir(): string {
-  const home = homedir();
-  const appNames = [
-    "io.github.clash-verge-rev.clash-verge-rev",
-    "io.github.clash-verge-rev.clash-verge",
-    "clash-verge",
-    "clash-nyanpasu",
-  ];
-  const bases = platform() === "win32"
-    ? [process.env.APPDATA || path.join(home, "AppData", "Roaming")]
-    : platform() === "darwin"
-      ? [path.join(home, "Library", "Application Support")]
-      : [
-          process.env.XDG_DATA_HOME || path.join(home, ".local", "share"),
-          process.env.XDG_CONFIG_HOME || path.join(home, ".config"),
-        ];
-  const candidates: string[] = [];
-  for (const base of bases) {
-    for (const name of appNames) candidates.push(path.join(base, name));
-  }
-  for (const dir of candidates) {
-    try {
-      if (existsSync(path.join(dir, "profiles.yaml")) || existsSync(path.join(dir, "clash-verge.yaml")) || existsSync(path.join(dir, "config.yaml"))) {
-        return dir;
-      }
-    } catch { /* try next */ }
-  }
-  return candidates[0];
-}
 export function resolvePaths(input?: string): Paths {
-  const root = path.resolve(input || process.env.CLASH_VERGE_DIR || discoverVergeDataDir());
-  return { root, profiles: path.join(root, "profiles"), cli: path.join(root, "config.yaml"), config: path.join(root, "config.yaml"), verge: path.join(root, "verge.yaml"), backups: path.join(root, "agent-backups") };
+  const root = path.resolve(input || process.env.CLASH_VERGE_DIR || discoverClientDataDir());
+  const vergeFile = !existsSync(path.join(root, "verge.yaml")) && existsSync(path.join(root, "nyanpasu.yaml"))
+    ? path.join(root, "nyanpasu.yaml")
+    : path.join(root, "verge.yaml");
+  return { root, profiles: path.join(root, "profiles"), cli: path.join(root, "config.yaml"), config: path.join(root, "config.yaml"), verge: vergeFile, backups: path.join(root, "agent-backups") };
 }
 
 async function exists(p: string) { try { await access(p, fsConstants.R_OK); return true; } catch { return false; } }
@@ -75,33 +61,38 @@ export class Vault {
     try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
     try { await rename(tmp, file); } catch (e) { await unlink(tmp).catch(() => {}); throw e; }
   }
+  clientKind(): ClientKind {
+    return detectClientKind(this.paths.root);
+  }
   async readProject(pid: string): Promise<{ data: Record<string, any>; text: string; sha: string; doc?: unknown }> {
-    const manifestPath = path.join(this.paths.root, "profiles.yaml");
-    if (!await isPlainFileOrMissing(manifestPath)) throw new Error("profiles.yaml is not a regular file.");
-    const manifest = parseYaml(await readFile(manifestPath, "utf8"));
-    const item = (manifest.data.items ?? []).find((i: any) => i.uid === pid);
+    const manifest = await readNormalizedManifest(this.paths.root);
+    if (!await isPlainFileOrMissing(manifest.manifestPath)) throw new Error("Manifest is not a regular file.");
+    const item = manifest.items.find((i) => i.uid === pid);
     if (!item || !item.file || /[\\/]|(^|[.]{2})($|[.]{2})/.test(item.file) || (!item.file.endsWith(".yaml") && !item.file.endsWith(".yml"))) throw new Error("Project is not a regular YAML profile.");
-    const file = path.resolve(this.paths.profiles, item.file);
-    if (path.dirname(file) !== path.resolve(this.paths.profiles) || !await isPlainFileOrMissing(file)) throw new Error("Profile source is not a regular file in profiles directory.");
+    const file = resolveItemAbsolutePath(this.paths.root, item);
+    if (!await isPlainFileOrMissing(file)) throw new Error("Profile source is not a regular file in profiles directory.");
     const bytes = await readFile(file);
     const parsed = parseConfig(bytes.toString("utf8"));
     return { data: parsed.data, sha: hash(bytes), text: bytes.toString("utf8") };
   }
   async relatedProfile(companionId: string): Promise<{ id: string; item: any; data: Record<string, any>; text: string; sha: string }> {
     const manifest = await this.profileIndex();
-    const item = manifest.items.find((i: any) => i.uid === companionId);
+    const item = manifest.items.find((i: any) => i.uid === companionId) as NormalizedProfileItem | undefined;
     if (!item || !item.file || /[\\/]/.test(item.file) || (!item.file.endsWith(".yaml") && !item.file.endsWith(".yml"))) throw new Error("Unknown or unsafe companion profile.");
-    const file = path.resolve(this.paths.profiles, item.file);
-    if (path.dirname(file) !== path.resolve(this.paths.profiles) || !await isPlainFileOrMissing(file)) throw new Error("Companion profile is not a regular file.");
+    const file = resolveItemAbsolutePath(this.paths.root, item);
+    if (!await isPlainFileOrMissing(file)) throw new Error("Companion profile is not a regular file.");
+    if (item.virtual && !await exists(file)) {
+      const emptyData = item.type === "merge" ? {} : { prepend: [], append: [], delete: [] };
+      return { id: companionId, item, text: "", data: emptyData, sha: hash("") };
+    }
     const text = await readFile(file, "utf8");
-    return { id: companionId, item, text, data: parseConfig(text).data, sha: hash(text) };
+    const data = item.dialect === "mihomo-party-override" && (item.type === "rules" || item.type === "groups" || item.type === "proxies")
+      ? parseMihomoPartyOverrideAsSeq(text, item.type)
+      : parseConfig(text).data;
+    return { id: companionId, item, text, data, sha: hash(text) };
   }
-  async profileIndex(): Promise<{ items: any[]; current?: string; raw: string }> {
-    const p = path.join(this.paths.root, "profiles.yaml");
-    if (!await exists(p)) throw new Error("profiles.yaml does not exist; install and start Clash Verge Rev first.");
-    const text = await readFile(p, "utf8");
-    const { data } = parseConfig(text);
-    return { items: Array.isArray(data.items) ? data.items : [], current: data.current, raw: text };
+  async profileIndex(): Promise<{ clientKind: ClientKind; manifestPath: string; items: any[]; current?: string; raw: string }> {
+    return await readNormalizedManifest(this.paths.root);
   }
   async withLock<T>(work: () => Promise<T>): Promise<T> {
     await this.lock();
@@ -249,50 +240,66 @@ export class Vault {
     return { id, sha: combinedSha, bundle: bundleItems, validation };
   }
   async writeBundleApplied(items: Array<{ index: number; targetId: string; baseSha: string; text: string }>, backupId: string, record: Record<string, any> = {}) {
-    const manifestPath = path.join(this.paths.root, "profiles.yaml");
-    const manifestBefore = await readFile(manifestPath, "utf8");
-    const manifestData = parseConfig(manifestBefore).data;
-    const resolved: Array<{ index: number; targetId: string; file: string; old: Buffer; oldHash: string; text: string; newHash: string }> = [];
+    const manifest = await readNormalizedManifest(this.paths.root);
+    const manifestPath = manifest.manifestPath;
+    const manifestBefore = manifest.raw;
+    const resolved: Array<{ index: number; targetId: string; item: NormalizedProfileItem; file: string; wasVirtual: boolean; old: Buffer; oldHash: string; text: string; newHash: string }> = [];
     const seenTargets = new Set<string>();
     for (const it of items) {
       if (seenTargets.has(it.targetId)) throw new Error(`Duplicate target ${it.targetId} in bundle.`);
       seenTargets.add(it.targetId);
-      const item = manifestData.items?.find((i: any) => i.uid === it.targetId);
-      const relative = item?.file;
-      if (typeof relative !== "string" || relative.includes("/") || relative.includes("\\") || relative.startsWith(".") || !/\.ya?ml$/.test(relative)) throw new Error("Profile filename is unsafe.");
-      const file = path.join(this.paths.profiles, relative);
-      const old = await readFile(file);
+      const item = manifest.items.find((i) => i.uid === it.targetId);
+      if (!item) throw new Error(`Unknown bundle target '${it.targetId}'.`);
+      const file = resolveItemAbsolutePath(this.paths.root, item);
+      const fileExists = await exists(file);
+      const wasVirtual = Boolean(item.virtual && !fileExists);
+      const old = wasVirtual ? Buffer.alloc(0) : await readFile(file);
       const oldHash = hash(old);
       if (oldHash !== it.baseSha) throw new Error("PREVIEW_CHANGED: one or more bundle targets changed since preview. Generate a new preview.");
       await this.atomic(path.join(this.paths.backups, `${backupId}.${it.index}.original`), old);
-      resolved.push({ index: it.index, targetId: it.targetId, file, old, oldHash, text: it.text, newHash: hash(it.text) });
+      const diskText = item.dialect === "mihomo-party-override" && (item.type === "rules" || item.type === "groups" || item.type === "proxies")
+        ? serializeSeqToMihomoPartyOverride(it.text, item.type)
+        : it.text;
+      resolved.push({ index: it.index, targetId: it.targetId, item, file, wasVirtual, old, oldHash, text: diskText, newHash: hash(diskText) });
     }
     const previous = await this.readJournal();
-    const tx = { kind: "bundle", targets: resolved.map((r) => ({ index: r.index, targetId: r.targetId, file: r.file, expectedSha: r.oldHash })), manifest: manifestPath, manifestSha: hash(manifestBefore), backupId, at: Date.now(), ...record };
+    const tx = { kind: "bundle", targets: resolved.map((r) => ({ index: r.index, targetId: r.targetId, file: r.file, expectedSha: r.oldHash, wasVirtual: r.wasVirtual })), manifest: manifestPath, manifestSha: hash(manifestBefore), backupId, at: Date.now(), ...record };
     await this.writeJournal((j) => { j.active = backupId; j.pending = tx; });
     const written: typeof resolved = [];
     try {
-      if (hash(await readFile(manifestPath)) !== hash(manifestBefore)) throw new Error("CONFLICT: manifest changed while bundle was being applied.");
+      if (hash(await readFile(manifestPath, "utf8")) !== hash(manifestBefore)) throw new Error("CONFLICT: manifest changed while bundle was being applied.");
       for (const r of resolved) {
-        if (hash(await readFile(r.file)) !== r.oldHash) throw new Error(`CONFLICT: ${r.targetId} changed while bundle was being prepared.`);
+        const curDiskHash = r.wasVirtual && !(await exists(r.file)) ? hash("") : hash(await readFile(r.file));
+        if (curDiskHash !== r.oldHash) throw new Error(`CONFLICT: ${r.targetId} changed while bundle was being prepared.`);
       }
       for (const r of resolved) {
+        await mkdir(path.dirname(r.file), { recursive: true, mode: 0o700 });
         await this.atomic(r.file, r.text);
         written.push(r);
         if (hash(await readFile(r.file)) !== r.newHash) throw new Error(`WRITE_VERIFY_FAILED: ${r.targetId}`);
       }
+      let mpMeta: { prevProfileYaml?: string; prevOverrideYaml?: string } = {};
+      if (manifest.clientKind === "mihomo-party") {
+        mpMeta = await registerMihomoPartyOverrides(this.paths.root, record.pid ?? manifest.current, resolved.map((r) => r.item), (f, c) => this.atomic(f, c));
+        if (mpMeta.prevProfileYaml !== undefined) await this.atomic(path.join(this.paths.backups, `${backupId}.mp-profile.original`), mpMeta.prevProfileYaml);
+        if (mpMeta.prevOverrideYaml !== undefined) await this.atomic(path.join(this.paths.backups, `${backupId}.mp-override.original`), mpMeta.prevOverrideYaml);
+      }
       const combinedSha = hash(resolved.map((x) => `${x.targetId}:${x.newHash}`).join("|"));
       await this.writeJournal((j) => {
         j.pending = null;
-        j.applied = { backupId, pid: record.pid ?? resolved[0]?.targetId, sha: combinedSha, bundle: resolved.map((x) => ({ index: x.index, targetId: x.targetId, sha: x.newHash })), at: Date.now() };
+        j.applied = { backupId, pid: record.pid ?? resolved[0]?.targetId, clientKind: manifest.clientKind, sha: combinedSha, bundle: resolved.map((x) => ({ index: x.index, targetId: x.targetId, sha: x.newHash, wasVirtual: x.wasVirtual })), at: Date.now() };
       });
       return { backupId, sha: combinedSha, targets: resolved.map((x) => ({ index: x.index, targetId: x.targetId, sha: x.newHash })) };
     } catch (e) {
       try {
         for (const r of [...written].reverse()) {
-          const now = await readFile(r.file);
-          if (hash(now) === r.newHash) await this.atomic(r.file, r.old);
-          else if (hash(now) !== r.oldHash) throw new Error(`Recovery conflict on ${r.targetId}: file changed again.`);
+          if (r.wasVirtual) {
+            await removeIfVirtualCreated(r.file, true);
+          } else {
+            const now = await readFile(r.file);
+            if (hash(now) === r.newHash) await this.atomic(r.file, r.old);
+            else if (hash(now) !== r.oldHash) throw new Error(`Recovery conflict on ${r.targetId}: file changed again.`);
+          }
         }
         await this.writeJournal((j) => { j.pending = null; j.applied = previous.applied; j.active = previous.active ?? null; });
       } catch (rollback) { throw new Error(`${message(e)}; rollback failed: ${message(rollback)}. Retain app-data copy; see pending journal.`); }
@@ -300,30 +307,49 @@ export class Vault {
     }
   }
   async writeApplied(pid: string, text: string, backupId: string, record: Record<string, any> = {}) {
-    const manifestPath = path.join(this.paths.root, "profiles.yaml");
-    const manifestBefore = await readFile(manifestPath, "utf8");
-    const item = parseConfig(manifestBefore).data.items?.find((i: any) => i.uid === pid);
-    const relative = item?.file;
-    if (typeof relative !== "string" || relative.includes("/") || relative.includes("\\") || relative.startsWith(".") || !/\.ya?ml$/.test(relative)) throw new Error("Profile filename is unsafe.");
-    const old = await readFile(path.join(this.paths.profiles, relative));
+    const manifest = await readNormalizedManifest(this.paths.root);
+    const manifestPath = manifest.manifestPath;
+    const manifestBefore = manifest.raw;
+    const item = manifest.items.find((i) => i.uid === pid);
+    if (!item) throw new Error("Profile filename is unsafe.");
+    const targetFile = resolveItemAbsolutePath(this.paths.root, item);
+    const fileExists = await exists(targetFile);
+    const wasVirtual = Boolean(item.virtual && !fileExists);
+    const old = wasVirtual ? Buffer.alloc(0) : await readFile(targetFile);
     const oldHash = hash(old);
     await this.atomic(path.join(this.paths.backups, `${backupId}.original`), old);
+    const diskText = item.dialect === "mihomo-party-override" && (item.type === "rules" || item.type === "groups" || item.type === "proxies")
+      ? serializeSeqToMihomoPartyOverride(text, item.type)
+      : text;
+    const newHash = hash(diskText);
     const previous = await this.readJournal();
-    const tx = { pid, file: path.join(this.paths.profiles, relative), manifest: manifestPath, expectedSha: oldHash, manifestSha: hash(manifestBefore), backupId, at: Date.now(), ...record };
+    const tx = { pid, file: targetFile, manifest: manifestPath, expectedSha: oldHash, manifestSha: hash(manifestBefore), wasVirtual, backupId, at: Date.now(), ...record };
     await this.writeJournal((j) => { j.active = backupId; j.pending = tx; });
     try {
-      if (hash(await readFile(path.join(this.paths.profiles, relative))) !== oldHash || hash(await readFile(manifestPath)) !== hash(manifestBefore)) throw new Error("CONFLICT: source changed while preview was being prepared. Generate a new preview.");
-      await this.atomic(path.join(this.paths.profiles, relative), text);
-      const check = await this.readProject(pid);
-      if (check.sha !== hash(text)) throw new Error("WRITE_VERIFY_FAILED");
-      await this.writeJournal((j) => { j.pending = null; j.applied = { backupId, pid, sha: check.sha, at: Date.now() }; });
-      return { backupId, pid, sha: check.sha };
+      const curDiskHash = wasVirtual && !(await exists(targetFile)) ? hash("") : hash(await readFile(targetFile));
+      if (curDiskHash !== oldHash || hash(await readFile(manifestPath, "utf8")) !== hash(manifestBefore)) throw new Error("CONFLICT: source changed while preview was being prepared. Generate a new preview.");
+      await mkdir(path.dirname(targetFile), { recursive: true, mode: 0o700 });
+      await this.atomic(targetFile, diskText);
+      const writtenSha = hash(await readFile(targetFile));
+      if (writtenSha !== newHash) throw new Error("WRITE_VERIFY_FAILED");
+      if (manifest.clientKind === "mihomo-party" && item.dir === "override") {
+        const mpMeta = await registerMihomoPartyOverrides(this.paths.root, manifest.current, [item], (f, c) => this.atomic(f, c));
+        if (mpMeta.prevProfileYaml !== undefined) await this.atomic(path.join(this.paths.backups, `${backupId}.mp-profile.original`), mpMeta.prevProfileYaml);
+        if (mpMeta.prevOverrideYaml !== undefined) await this.atomic(path.join(this.paths.backups, `${backupId}.mp-override.original`), mpMeta.prevOverrideYaml);
+      }
+      await this.writeJournal((j) => { j.pending = null; j.applied = { backupId, pid, clientKind: manifest.clientKind, sha: writtenSha, wasVirtual, at: Date.now() }; });
+      return { backupId, pid, sha: writtenSha };
     } catch (e) {
       try {
-        const now = await readFile(path.join(this.paths.profiles, relative));
-        if (hash(now) === oldHash) { await this.writeJournal((j) => { j.pending = null; }); }
-        else if (hash(now) === hash(text)) { await this.atomic(path.join(this.paths.profiles, relative), old); await this.writeJournal((j) => { j.pending = null; j.applied = previous.applied; }); }
-        else throw new Error("Recovery conflict: profile changed again.");
+        if (wasVirtual) {
+          await removeIfVirtualCreated(targetFile, true);
+          await this.writeJournal((j) => { j.pending = null; j.applied = previous.applied; });
+        } else {
+          const now = await readFile(targetFile);
+          if (hash(now) === oldHash) { await this.writeJournal((j) => { j.pending = null; }); }
+          else if (hash(now) === newHash) { await this.atomic(targetFile, old); await this.writeJournal((j) => { j.pending = null; j.applied = previous.applied; }); }
+          else throw new Error("Recovery conflict: profile changed again.");
+        }
       } catch (rollback) { throw new Error(`${message(e)}; rollback failed: ${message(rollback)}. Retain app-data copy; see pending journal.`); }
       throw new Error(`SAFE_EXIT: ${message(e)}; previous file restored. Runtime was not reloaded.`);
     }
@@ -335,29 +361,52 @@ export class Vault {
       const entry = j.backups.find((b: any) => b.id === id);
       const issuedHere = j.applied?.backupId === id && j.applied?.sha === entry?.appliedSha;
       if (!entry || !entry.validated || !entry.originalBackup || entry.txn !== txn || !issuedHere || j.active !== id) throw new Error("Rollback requires an applied, issued transaction ID for this backup.");
+      const restoreMpManifestsIfSaved = async () => {
+        const mpProfOrig = path.join(this.paths.backups, `${id}.mp-profile.original`);
+        const mpOvOrig = path.join(this.paths.backups, `${id}.mp-override.original`);
+        if (await exists(mpProfOrig)) {
+          await this.atomic(path.join(this.paths.root, "profile.yaml"), await readFile(mpProfOrig, "utf8"));
+        }
+        if (await exists(mpOvOrig)) {
+          const rawOv = await readFile(mpOvOrig, "utf8");
+          if (rawOv) await this.atomic(path.join(this.paths.root, "override.yaml"), rawOv);
+          else await unlink(path.join(this.paths.root, "override.yaml")).catch(() => {});
+        }
+      };
       if (entry.kind === "bundle" && Array.isArray(entry.bundle)) {
-        const appliedMap = new Map<string, string>((j.applied?.bundle ?? []).map((x: any) => [String(x.targetId), String(x.sha)]));
-        const items: Array<{ index: number; targetId: string; activeFile: string; current: Buffer; original: Buffer }> = [];
+        const appliedBundleItems: any[] = j.applied?.bundle ?? [];
+        const appliedMap = new Map<string, { sha: string; wasVirtual: boolean }>(
+          appliedBundleItems.map((x: any) => [String(x.targetId), { sha: String(x.sha), wasVirtual: Boolean(x.wasVirtual) }]),
+        );
+        const items: Array<{ index: number; targetId: string; activeFile: string; wasVirtual: boolean; current: Buffer; original: Buffer }> = [];
         for (const it of entry.bundle) {
-          const activeFile = path.join(this.paths.profiles, path.basename(await this.profileFilename(it.targetId)));
+          const activeFile = await this.profileFilePath(it.targetId);
           const current = await readFile(activeFile);
-          const expectedApplied = appliedMap.get(it.targetId);
-          if (!expectedApplied || hash(current) !== expectedApplied) throw new Error("Rollback_CONFLICT: profile changed since apply; restore the full app backup instead.");
+          const expectedInfo = appliedMap.get(it.targetId);
+          if (!expectedInfo || hash(current) !== expectedInfo.sha) throw new Error("Rollback_CONFLICT: profile changed since apply; restore the full app backup instead.");
           const original = await readFile(path.join(this.paths.backups, `${id}.${it.index}.original`));
           if (hash(original) !== it.baseSha) throw new Error("Original artifact digest mismatch.");
-          const check = await this.validateCandidate(original.toString("utf8"));
-          if (!check.valid) throw new Error("Original backup no longer passes validation.");
-          items.push({ index: it.index, targetId: it.targetId, activeFile, current, original });
+          if (!expectedInfo.wasVirtual && original.length > 0) {
+            const check = await this.validateCandidate(original.toString("utf8"));
+            if (!check.valid) throw new Error("Original backup no longer passes validation.");
+          }
+          items.push({ index: it.index, targetId: it.targetId, activeFile, wasVirtual: expectedInfo.wasVirtual, current, original });
         }
         const restored: typeof items = [];
         try {
           for (const it of [...items].reverse()) {
-            await this.atomic(it.activeFile, it.original);
-            restored.push(it);
-            if (hash(await readFile(it.activeFile)) !== hash(it.original)) throw new Error(`Rollback write verification failed on ${it.targetId}`);
+            if (it.wasVirtual) {
+              await unlink(it.activeFile).catch(() => {});
+              restored.push(it);
+            } else {
+              await this.atomic(it.activeFile, it.original);
+              restored.push(it);
+              if (hash(await readFile(it.activeFile)) !== hash(it.original)) throw new Error(`Rollback write verification failed on ${it.targetId}`);
+            }
           }
+          await restoreMpManifestsIfSaved();
           for (const it of [...items].reverse()) {
-            await apply(it.original.toString("utf8"), it.targetId);
+            if (!it.wasVirtual) await apply(it.original.toString("utf8"), it.targetId);
           }
         } catch (e) {
           for (const it of restored) await this.atomic(it.activeFile, it.current).catch(() => {});
@@ -367,28 +416,44 @@ export class Vault {
         return;
       }
       const targetId = entry.targetId || entry.pid;
-      const activeFile = path.join(this.paths.profiles, path.basename(await this.profileFilename(targetId)));
+      const activeFile = await this.profileFilePath(targetId);
       const current = await readFile(activeFile);
       const currentHash = hash(current);
       if (!entry.appliedSha || currentHash !== entry.appliedSha) throw new Error("Rollback_CONFLICT: profile changed since apply; restore the full app backup instead.");
       const original = await readFile(path.join(this.paths.backups, `${id}.original`));
       if (hash(original) !== entry.originalSha) throw new Error("Original artifact digest mismatch.");
-      const candidate = await this.validateCandidate(original.toString("utf8"));
-      if (!candidate.valid) throw new Error("Original backup no longer passes validation.");
-      await this.atomic(activeFile, original);
-      if (hash(await readFile(activeFile)) !== hash(original)) {
-        await this.atomic(activeFile, current); throw new Error("Rollback write verification failed; safety copy restored.");
-      }
-      try { await apply(original.toString("utf8"), targetId); }
-      catch (e) {
-        await this.atomic(activeFile, current);
-        try { await apply(current.toString("utf8"), targetId); } catch (inner) { throw new Error(`Rollback apply failed; files restored, runtime reapply failed: ${message(inner)}`); }
-        throw new Error(`Rollback core rejected; previous runtime configuration restored: ${message(e)}`);
+      const wasVirtual = Boolean(j.applied?.wasVirtual && original.length === 0);
+      if (wasVirtual) {
+        await unlink(activeFile).catch(() => {});
+        await restoreMpManifestsIfSaved();
+      } else {
+        const candidate = await this.validateCandidate(original.toString("utf8"));
+        if (!candidate.valid) throw new Error("Original backup no longer passes validation.");
+        await this.atomic(activeFile, original);
+        if (hash(await readFile(activeFile)) !== hash(original)) {
+          await this.atomic(activeFile, current); throw new Error("Rollback write verification failed; safety copy restored.");
+        }
+        await restoreMpManifestsIfSaved();
+        try { await apply(original.toString("utf8"), targetId); }
+        catch (e) {
+          await this.atomic(activeFile, current);
+          try { await apply(current.toString("utf8"), targetId); } catch (inner) { throw new Error(`Rollback apply failed; files restored, runtime reapply failed: ${message(inner)}`); }
+          throw new Error(`Rollback core rejected; previous runtime configuration restored: ${message(e)}`);
+        }
       }
       await this.writeJournal((j) => { const b = j.backups.find((x: any) => x.id === id); b.applied = false; b.rollbackTxn = txn; b.rolledBackAt = Date.now(); j.active = null; });
     });
   }
-  async profileFilename(pid: string): Promise<string> { const manifest = parseConfig(await readFile(path.join(this.paths.root, "profiles.yaml"), "utf8")); return manifest.data.items.find((i: any) => i.uid === pid)?.file; }
+  async profileFilePath(pid: string): Promise<string> {
+    const manifest = await readNormalizedManifest(this.paths.root);
+    const item = manifest.items.find((i) => i.uid === pid);
+    if (!item) throw new Error(`Unknown profile '${pid}'.`);
+    return resolveItemAbsolutePath(this.paths.root, item);
+  }
+  async profileFilename(pid: string): Promise<string> {
+    const manifest = await readNormalizedManifest(this.paths.root);
+    return manifest.items.find((i) => i.uid === pid)?.file ?? "";
+  }
 }
 
 function parseYaml(raw: string) { return parseConfig(raw); }

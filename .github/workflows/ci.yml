@@ -66,3 +66,18 @@ jobs:
         run: |
           corepack pnpm build
           node --test test/*.test.mjs
+
+      - name: Verify non-root Glama Dockerfile & MCP stdio metadata (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          docker build -t clash-verge-agent-mcp:ci .
+          WHOAMI="$(docker run --rm --entrypoint id clash-verge-agent-mcp:ci -un)"
+          test "$WHOAMI" = "node"
+          RESP="$(printf '%s\n%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"glama-ci","version":"1.0.0"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+            | docker run --rm -i clash-verge-agent-mcp:ci)"
+          echo "$RESP" | grep -q '"select_optimal_proxy"'
+          echo "$RESP" | grep -q '"configure_tun_posture"'
