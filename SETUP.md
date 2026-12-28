@@ -24,13 +24,17 @@ corepack pnpm build
 
 Run the built-in config generator (uses forward-slash paths automatically on Windows to avoid JSON escaping errors):
 
-- **Claude Code / Cursor / Claude Desktop / Codex**:
+- **Claude Code / Cursor / Claude Desktop**:
   ```bash
-  node dist/cli.js --print-mcp-config --client standard
+  node dist/cli.js --print-mcp-config --client claude
   ```
 - **OpenCode**:
   ```bash
   node dist/cli.js --print-mcp-config --client opencode
+  ```
+- **Codex (`~/.codex/config.toml`)**:
+  ```bash
+  node dist/cli.js --print-mcp-config --client codex
   ```
 
 Merge the printed JSON entry into the host client's configuration file (e.g., `~/.claude.json`, `~/.cursor/mcp.json`, or `~/.config/opencode/opencode.json`).

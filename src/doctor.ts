@@ -310,7 +310,7 @@ export async function buildDoctorReport(vault = new Vault(resolvePaths())) {
 
   return redact({
     package: "clash-verge-agent-mcp",
-    version: "0.9.0",
+    version: "0.9.1",
     platform: process.platform,
     nodeVersion: process.version,
     healthy: checks.every((c) => c.ok),
@@ -363,6 +363,30 @@ function discoverMihomoBinary(): string | null {
     if (c && existsSync(c)) return c;
   }
   return null;
+}
+
+export function formatMcpConfigOutput(clientKind = "standard", vault = new Vault(resolvePaths())): string {
+  const normalized = clientKind.trim().toLowerCase();
+  if (!["standard", "claude", "cursor", "opencode", "codex"].includes(normalized)) {
+    throw new Error(`Unsupported --client '${clientKind}'. Use standard, claude, cursor, opencode, or codex.`);
+  }
+  const cliEntry = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "cli.js").replace(/\\/g, "/");
+  const vergeDir = vault.paths.root.replace(/\\/g, "/");
+  const mihomoBin = discoverMihomoBinary()?.replace(/\\/g, "/") ?? null;
+
+  if (normalized === "codex") {
+    const lines = [
+      "[mcp_servers.clash-verge]",
+      'command = "node"',
+      `args = [${JSON.stringify(cliEntry)}]`,
+      "",
+      "[mcp_servers.clash-verge.env]",
+      `CLASH_VERGE_DIR = ${JSON.stringify(vergeDir)}`,
+    ];
+    if (mihomoBin) lines.push(`CLASH_VERGE_MIHOMO_BIN = ${JSON.stringify(mihomoBin)}`);
+    return lines.join("\n");
+  }
+  return JSON.stringify(buildMcpConfigSnippet(normalized === "opencode" ? "opencode" : "standard", vault), null, 2);
 }
 
 export function buildMcpConfigSnippet(clientKind = "standard", vault = new Vault(resolvePaths())): Record<string, any> {

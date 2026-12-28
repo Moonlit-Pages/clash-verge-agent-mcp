@@ -1164,3 +1164,58 @@ test("v0.9.0: stream telemetry (inspect_runtime_metrics & read_logs stream), sub
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v0.9.1: structured [CODE] error envelope with Recovery hints, Codex TOML & Claude/Cursor --print-mcp-config, and bilingual README parity",async()=>{
+  const f=await fixture();
+  try {
+    // 1. Structured error envelope across validation, confirmation, policy, and profile errors
+    const e1=await tool(f.v,"read_config",{profile:"NoSuchProfile"});
+    assert.equal(e1.error,true);
+    assert.match(e1.message,/^\[UNKNOWN_PROFILE\] .* \(Recovery: .*\)$/);
+
+    const e2=await tool(f.v,"apply_change",{preview_id:"b-missing"});
+    assert.equal(e2.error,true);
+    assert.match(e2.message,/^\[APPLY_REQUIRES_CONFIRMATION\] .* \(Recovery: .*\)$/);
+
+    const e3=await tool(f.v,"flush_dns_cache",{cache:"fakeip"});
+    assert.equal(e3.error,true);
+    assert.match(e3.message,/^\[CONFIRMATION_REQUIRED\] .* \(Recovery: .*\)$/);
+
+    const e4=await tool(f.v,"query_dns",{name:"example.com",controller:"127.0.0.1:1"});
+    assert.equal(e4.error,true);
+    assert.match(e4.message,/^\[UNAVAILABLE\] .* \(Recovery: .*\)$/);
+
+    // 2. --print-mcp-config supports claude, cursor, and codex (TOML)
+    const runCfg=(clientName)=>new Promise((res,rej)=>{
+      const p=spawn(process.execPath,[path.join(repo,"dist/cli.js"),"--print-mcp-config","--client",clientName],{
+        env:{...process.env,CLASH_VERGE_DIR:f.root},
+      });
+      let out="",err="";
+      p.stdout.on("data",d=>out+=d.toString("utf8"));
+      p.stderr.on("data",d=>err+=d.toString("utf8"));
+      p.on("exit",code=>res({code,out,err}));
+      p.on("error",rej);
+    });
+
+    const codexToml=await runCfg("codex");
+    assert.equal(codexToml.code,0,codexToml.err);
+    assert.match(codexToml.out,/\[mcp_servers\.clash-verge\]/);
+    assert.match(codexToml.out,/\[mcp_servers\.clash-verge\.env\]/);
+    assert.doesNotMatch(codexToml.out,/\\\\/);
+
+    const claudeJson=await runCfg("claude");
+    assert.equal(claudeJson.code,0);
+    assert.equal(JSON.parse(claudeJson.out).mcpServers["clash-verge"].command,"node");
+
+    const cursorJson=await runCfg("cursor");
+    assert.equal(cursorJson.code,0);
+    assert.equal(JSON.parse(cursorJson.out).mcpServers["clash-verge"].type,"stdio");
+
+    // 3. Bilingual documentation exists & cross-links
+    const zh=await readFile(path.join(repo,"README.md"),"utf8");
+    const en=await readFile(path.join(repo,"README.en.md"),"utf8");
+    assert.match(zh,/README\.en\.md/);
+    assert.match(en,/README\.md/);
+  } finally {
+    await rm(f.root,{recursive:true,force:true});
+  }
+});

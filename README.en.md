@@ -1,0 +1,111 @@
+# Clash Verge Agent MCP
+
+**[简体中文](README.md) | English**
+
+![Clash Verge Agent MCP Overview: Review-first safety gates with validation, preview, single-use confirmation, and guarded rollback](docs/assets/overview.png)
+
+A review-first, local `stdio` **Model Context Protocol (MCP)** server for **Clash Verge Rev / Mihomo**. It strictly separates **configuration review** from **live network mutation**: validate with the real `mihomo -t` core, preview redacted diffs, confirm with single-use cryptographic tokens, and roll back atomically.
+
+> **Version: 0.9.1 (Release Candidate)**. Verified on Node.js ≥ 22 with real `mihomo -t` validation, Windows Named Pipe / Unix Domain Socket / Loopback HTTP transports, full MCP `tools` (27) + `resources` (4) + `prompts` (3), and Windows Defender (`MpCmdRun`) zero-false-positive compliance.
+
+---
+
+## Key Capabilities
+
+- **Zero-Config Local Discovery**: Automatically discovers Clash Verge Rev data directories across Windows, macOS, and Linux, connects over **Windows Named Pipe** (`\\.\pipe\verge-mihomo`), **Unix Socket**, or **Loopback HTTP** (with automatic fallback when a Windows Service pipe is owned by `NT AUTHORITY\SYSTEM`), and keeps controller secrets strictly in-memory.
+- **Two-Phase Atomic Bundles & Declarative Recipes**:
+  - Edit `groups`, `rules`, `proxies`, and `merge` companions together in one atomic transaction (`preview_change({ changes: [...] })`) so remote subscription updates never overwrite your customizations.
+  - Built-in declarative recipes (`service_egress` for multi-service fallback groups + anti-poisoning `#Group` DoH DNS while preserving provider `nameserver-policy`; `tun_safe_guard` for RFC1918/IPv6/CGNAT/Link-Local + process offload).
+- **FullClash Verge Render Simulator & Real `mihomo -t` Gate**: Simulates sequence companions, `config.yaml` defaults, `use_tun`, `dns_config.yaml` (`DNS_OVERRIDE_SHADOWED` detection), Global/Profile `Merge`, and non-passthrough `Script` warnings (`SCRIPT_LAYER_UNVERIFIED`)—never executing untrusted user JavaScript.
+- **Zero-Dependency Binary Geodata & Rule-Set Penetration**:
+  - Pure TypeScript readers for **`geosite.dat`**, **`geoip.dat`**, **`Country.mmdb`**, **`ASN.mmdb`**, and **`.mrs` v1** binary rule-sets (Node built-in Zstd + LOUDS Succinct Trie & IPv6-mapped binary search).
+  - Batch-trace up to 30 domains (`audit_routing`) with automatic core DNS resolution across explicit rules, `GEOSITE`, `GEOIP`, `IP-ASN`, and `RULE-SET`.
+- **Live Stream Telemetry, Subscription Quota & Companion Self-Healing**:
+  - Bounded NDJSON stream sampling over Pipe/Unix/HTTP for real-time speed & memory (`inspect_runtime_metrics`) and live core logs (`read_logs({ source: "stream" })`).
+  - Privacy-preserving subscription quota & expiry check (`subscription_quota`) without outbound HTTP calls or URL exposure.
+  - Post-update companion health audit & similarity-ranked node rename self-healing (`audit_companions`) plus disk-vs-runtime drift detection (`diff_runtime`).
+
+---
+
+## Safety & Privacy Boundaries
+
+| Layer | v0.9.1 Guarantee |
+|---|---|
+| **Editable Targets** | Only manifest-registered local profiles and `rules` / `proxies` / `groups` / `merge` companions. Never overwrites subscription URLs or Clash Verge's own `clash-verge.yaml`. |
+| **Two-Phase Commit** | `preview_change` is dry-run only; `apply_change` requires single-use `preview_id` + `confirm_preview` and verifies SHA-256 against concurrent edits. |
+| **Guarded Runtime Controls** | Rejects `GLOBAL` mode; prohibits indiscriminate `close_all_connections` (supports single `close_id` or `drain_domains` for 1–5 concrete domain suffixes, capped at 50 connections, with `confirm`). |
+| **Deep Redaction** | Redacts passwords, UUIDs, Bearer tokens, PEM private keys, embedded DoH path tokens (`/dns-query/<token>`), and URL query secrets across all tool outputs, diffs, errors, and logs. |
+| **Structured Error Envelope** | Every error returns `[ERROR_CODE] message (Recovery: ...)` so LLM agents can recover deterministically without blind retries. |
+| **AV / Defender Safe** | Pure Node `stdio` + `execFile(..., { shell: false })`; zero PowerShell inline script droppers (`check:hygiene` CI gate). |
+
+---
+
+## Quick Start
+
+### One-Sentence Agent Install
+
+Give [`SETUP.md`](SETUP.md) to Claude Code, OpenCode, Cursor, or Codex:
+
+> Read `https://raw.githubusercontent.com/Moonlit-Pages/clash-verge-agent-mcp/main/SETUP.md`, install `clash-verge-agent-mcp`, and run `--doctor` to verify.
+
+### Manual Build & CLI Utilities
+
+Requires **Node.js ≥ 22** and **pnpm** (or `corepack pnpm`):
+
+```bash
+git clone https://github.com/Moonlit-Pages/clash-verge-agent-mcp.git
+cd clash-verge-agent-mcp
+corepack pnpm install --frozen-lockfile
+corepack pnpm build
+
+# Generate ready-to-paste, zero-secret client config (standard | claude | cursor | opencode | codex)
+node dist/cli.js --print-mcp-config --client claude
+node dist/cli.js --print-mcp-config --client opencode
+node dist/cli.js --print-mcp-config --client codex
+
+# Run privacy-redacted local health check (safe to paste in GitHub Issues)
+node dist/cli.js --doctor
+```
+
+### Environment Variables (Optional)
+
+| Variable | Description |
+|---|---|
+| `CLASH_VERGE_DIR` | Clash Verge data directory (auto-discovered on Windows/macOS/Linux if omitted). |
+| `CLASH_VERGE_MIHOMO_BIN` | Absolute path to compatible `mihomo` / `verge-mihomo` binary for real `-t` deep-tests. |
+| `CLASH_VERGE_CONTROLLER` / `CLASH_VERGE_NAMED_PIPE` / `CLASH_VERGE_UNIX_SOCKET` | Optional explicit loopback/IPC controller override (auto-discovered by default). |
+| `CLASH_VERGE_SECRET` | Optional controller secret (auto-discovered in-memory from local runtime config if omitted). |
+| `CLASH_VERGE_ADAPTER_MODE` | `none` (default, file-write only), `mihomo-reload` (stages `clash-verge-agent.yaml` and hot-reloads via `PUT /configs?force=true`), or `app-confirm` (custom `CLASH_VERGE_ADAPTER_BIN`). |
+
+---
+
+## Tools (27), Resources (4) & Prompts (3)
+
+| Category | Tools |
+|---|---|
+| **Read & Inventory** | `get_status`, `list_profiles`, `read_config`, `subscription_quota`, `compare_profiles`, `adapter_status` |
+| **Validate, Preview, Apply & Rollback** | `validate_config`, `preview_change` (single / `changes[]` bundle / `service_egress` & `tun_safe_guard` recipes), `apply_change`, `rollback_change`, `list_backups` |
+| **Geodata, Rule Penetration & Drift Audit** | `inspect_geodata` (`geosite.dat` / `geoip.dat` / `Country.mmdb` / `ASN.mmdb`), `inspect_rules` (with `.mrs` v1 binary `RULE-SET` & `IP-ASN`), `audit_routing` (batch trace), `diff_runtime`, `audit_companions` (self-heal) |
+| **Live Telemetry & Verification** | `query_dns`, `test_delay`, `verify_route` (loopback `mixed-port` probe + `/connections` correlation), `inspect_runtime_metrics` (`/traffic` + `/memory` + top processes), `read_logs` (file & live `/logs` stream) |
+| **Guarded Runtime Controls** | `set_proxy`, `set_mode` (`rule` / `direct` temporary), `set_network_switch`, `inspect_connections` (read / single `close_id` / scoped `drain_domains`), `flush_dns_cache` (`fakeip` / `dns` / `both`), `update_subscription` |
+
+- **MCP Resources**: `clash-verge://status`, `clash-verge://profiles`, `clash-verge://companions/audit`, `clash-verge://backups`
+- **MCP Prompts**: `route-services`, `diagnose-domain`, `heal-after-update`
+
+---
+
+## Running Tests
+
+```bash
+# Linux / macOS
+CLASH_VERGE_TEST_MIHOMO=/absolute/path/to/mihomo corepack pnpm test
+
+# Windows PowerShell
+$env:CLASH_VERGE_TEST_MIHOMO = 'C:\Program Files\Clash Verge\verge-mihomo.exe'
+corepack pnpm test
+node scripts/check-hygiene.mjs
+```
+
+## License
+
+[MIT](LICENSE)

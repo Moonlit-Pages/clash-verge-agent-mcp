@@ -1,10 +1,12 @@
 # Clash Verge Agent MCP
 
+**简体中文 | [English](README.en.md)**
+
 ![Clash Verge Agent MCP 信息图：手改 YAML 怕写错、让 Agent 直接改怕乱来；通过校验、预览、确认与回滚组成的安全闸，让配置改动可审阅、可回溯](docs/assets/overview.png)
 
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
-> **适用版本：0.9.0（源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面、完整 MCP `tools` / `resources` / `prompts` 协议以及 Windows Defender 零误报安全规范；支持 [`SETUP.md`](SETUP.md) 一句话交给 Agent 自动安装。部署前请先阅读[安全边界](#安全边界)。
+> **适用版本：0.9.1（1.0 候选版 RC，源码安装）**。当前未发布到 npm。已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面、完整 MCP `tools` / `resources` / `prompts` 协议、统一结构化错误信封以及 Windows Defender 零误报安全规范；支持 [`SETUP.md`](SETUP.md) 一句话交给 Agent 自动安装。部署前请先阅读[安全边界](#安全边界)。
 
 ## 它能做什么
 
@@ -19,7 +21,7 @@
 
 ## 安全边界
 
-| 层面 | 0.9.0 的行为 |
+| 层面 | 0.9.1 的行为 |
 |---|---|
 | 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile 和限定配套项（`rules` / `proxies` / `groups` / `merge`）；不改订阅 URL、不直接写 App 生成的运行时 `config.yaml`。 |
 | 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
@@ -28,6 +30,7 @@
 | 运行时变更 | `set_proxy` 改变整个共享 Selector，可能影响同组其他流量；`set_mode` 不接受 `global`；禁止无条件批量断流（仅允许按单个 `close_id` 或最多 5 个明确域名后缀 `drain_domains` 且上限 ≤50 条受控排空），不强杀外部进程。 |
 | 数据暴露 | 工具输出与日志读取对密码、token、订阅 URL、DoH 路径内嵌 token（`/dns-query/<token>`）、URL query 密钥参数及 PEM 私钥块全量脱敏；控制器只允许本机回环、Unix socket 或 Windows Named Pipe（`\\.\pipe\*`），自动发现的密钥仅驻留进程内存。 |
 | 人工确认 | 破坏性工具要求显式 `confirm` 参数，但这只是调用协议的一部分，**不能替代用户的真实授权**。 |
+| 结构化错误 | 所有工具失败统一返回 `[ERROR_CODE] message (Recovery: ...)`，便于不同大模型确定性恢复，避免盲目重试。 |
 
 仍存在以下限制：
 
@@ -56,7 +59,7 @@ git clone https://github.com/Moonlit-Pages/clash-verge-agent-mcp.git
 cd clash-verge-agent-mcp
 corepack pnpm install --frozen-lockfile
 corepack pnpm build
-node dist/cli.js --print-mcp-config
+node dist/cli.js --print-mcp-config --client claude    # 支持 standard | claude | cursor | opencode | codex(TOML)
 node dist/cli.js --doctor
 ```
 
@@ -80,7 +83,7 @@ corepack pnpm test
 
 未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
 
-**发布前验证结果（2026-12-29）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，19/19 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、MCP `tools`（27 个工具）/ `resources`（4 个只读 URI）/ `prompts`（3 个引导工作流）、`--doctor` 与 `--print-mcp-config` CLI、`inspect_runtime_metrics`（`/traffic`+`/memory` 流采样与进程流量聚合）、`read_logs` 实时流模式、`subscription_quota` 零泄露额度读取、`audit_routing` 批量域名+IP 追踪、`flush_dns_cache`、`check:hygiene` 防 ClickFix 门禁、`compare_profiles`、`audit_companions`、`Country.mmdb` + `ASN.mmdb` + `.mrs` 二进制规则集穿透、声明式配方、Windows Named Pipe 零配置发现与 `mihomo-reload` 独立文件热生效。
+**发布前验证结果（2026-12-29）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，20/20 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、MCP `tools`（27 个工具）/ `resources`（4 个只读 URI）/ `prompts`（3 个引导工作流）、统一结构化错误信封 `[CODE] ... (Recovery: ...)`、`--doctor` 与 `--print-mcp-config`（JSON + Codex TOML）CLI、`inspect_runtime_metrics`、`read_logs` 实时流模式、`subscription_quota`、`audit_routing`、`flush_dns_cache`、`check:hygiene` 防 ClickFix 门禁、`compare_profiles`、`audit_companions`、`Country.mmdb` + `ASN.mmdb` + `.mrs` 二进制规则集穿透、声明式配方、Windows Named Pipe 零配置发现与 `mihomo-reload` 独立文件热生效。
 
 ## 接入 MCP 客户端
 

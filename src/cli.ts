@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { buildDoctorReport, buildMcpConfigSnippet, formatDoctorMarkdown } from "./doctor.js";
+import { buildDoctorReport, formatDoctorMarkdown, formatMcpConfigOutput } from "./doctor.js";
 import { createServer } from "./index.js";
 
 const args = process.argv.slice(2);
 if (args.includes("--help") || args.includes("-h")) {
-  console.log("clash-verge-agent-mcp — stdio MCP server (Node >=22).\nUsage:\n  clash-verge-agent-mcp                              Start stdio MCP server\n  clash-verge-agent-mcp --doctor [--json]            Run privacy-redacted local health check\n  clash-verge-agent-mcp --print-mcp-config [--client standard|opencode]  Print ready-to-paste zero-secret MCP config JSON");
+  console.log("clash-verge-agent-mcp — stdio MCP server (Node >=22).\nUsage:\n  clash-verge-agent-mcp                              Start stdio MCP server\n  clash-verge-agent-mcp --doctor [--json]            Run privacy-redacted local health check\n  clash-verge-agent-mcp --print-mcp-config [--client standard|claude|cursor|opencode|codex]  Print ready-to-paste zero-secret MCP config");
 } else if (args.includes("--print-mcp-config")) {
   const idx = args.indexOf("--client");
   const clientKind = idx >= 0 && args[idx + 1] ? args[idx + 1] : "standard";
-  console.log(JSON.stringify(buildMcpConfigSnippet(clientKind), null, 2));
+  console.log(formatMcpConfigOutput(clientKind));
 } else if (args.includes("--doctor")) {
   const report = await buildDoctorReport();
   if (args.includes("--json")) console.log(JSON.stringify(report, null, 2));

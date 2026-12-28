@@ -58,6 +58,63 @@ async function runtime(out: Vault, target: ControllerTarget, signal?: AbortSigna
 const R = (result: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(redact(result)) }] });
 const timeoutSignal = (signal?: AbortSignal) => (signal ? AbortSignal.any([signal, AbortSignal.timeout(Number(process.env.CLASH_VERGE_TOOL_TIMEOUT_MS || 55000))]) : AbortSignal.timeout(Number(process.env.CLASH_VERGE_TOOL_TIMEOUT_MS || 55000)));
 
+const ERROR_RECOVERY_HINTS: Record<string, string> = {
+  TIMEOUT: "Call get_status and list_backups to inspect whether a write completed before retrying.",
+  CONFIRMATION_REQUIRED: "Ask the user for explicit approval, then pass a non-credential confirm string.",
+  APPLY_REQUIRES_CONFIRMATION: "Run preview_change first, show the diff to the user, then pass its single-use preview_id and confirm_preview.",
+  PREVIEW_INVALID: "Generate a fresh preview via preview_change; confirmation tokens are single-use.",
+  PREVIEW_CHANGED: "Re-read the profile/companion and run preview_change again; the underlying file changed since preview.",
+  CONFLICT: "Inspect current configuration via read_config and list_backups instead of forcing an overwrite.",
+  Rollback_CONFLICT: "Target file was modified after apply; inspect list_backups or restore from a full app backup.",
+  SAFE_EXIT: "Previous file bytes were restored automatically; inspect the reported validation/adapter error before retrying.",
+  YAML_SYNTAX: "Fix YAML syntax, duplicate keys, or indentation and re-validate.",
+  CORE_REJECTED: "Fix the rule, proxy-group, or DNS field rejected by mihomo -t and run preview_change again.",
+  CORE_UNAVAILABLE: "Verify CLASH_VERGE_MIHOMO_BIN points to a working mihomo/verge-mihomo executable.",
+  CORE_NOT_CONFIGURED: "Set CLASH_VERGE_MIHOMO_BIN to the local mihomo/verge-mihomo binary path.",
+  POLICY_REJECTED: "Global mode is disabled for safety; route specific domains or services to a named selector/fallback group instead.",
+  MODE_MUTATION_REJECTED: "Keep persistent mode as 'rule' or 'direct'.",
+  DOMAIN_VERIFICATION_DISABLED: "Use preview_change for per-domain routing, or omit domain in set_proxy after confirming group-wide impact.",
+  TUN_REQUIRES_SCOPE: "Pass scope='explicit_offload' and 1..5 process basenames after installing PROCESS-NAME DIRECT rules.",
+  TUN_REQUIRES_DIRECT: "Install PROCESS-NAME,<proc>,DIRECT rules via preview_change and reload before toggling TUN.",
+  SYSTEM_PROXY_SCOPE: "Pass scope='explicit_offload' after verifying system bypass rules.",
+  DNS_CONSTRAINT: "Either set respect-rules:false or configure a non-empty proxy-server-nameserver list.",
+  SCOPED_DRAIN_LIMIT: "Pass 1..5 concrete second-level domain suffixes (max_close <= 50) with confirm.",
+  PROVIDER_NAME_REQUIRED: "Pass an existing provider name visible in the live controller, never a subscription URL.",
+  LOCK_ACTIVE: "Wait for the active operation to complete; stale locks from dead PIDs are reclaimed automatically.",
+  UNAVAILABLE: "Ensure Clash Verge Rev is running and the local controller (Pipe/Unix/Loopback) is reachable.",
+  IPC_UNAVAILABLE: "Verify Clash Verge Rev is running or fall back to loopback HTTP controller.",
+  CONTROLLER_401: "Verify local controller secret or clear stale CLASH_VERGE_SECRET so auto-discovery reads the active runtime secret.",
+  CONTROLLER_403: "Verify local controller secret permissions.",
+  CONTROLLER_404: "Verify target group, proxy, connection ID, or controller route exists.",
+  INVALID_INPUT: "Check tool parameter types, profile UIDs (via list_profiles), and domain/IP formatting.",
+};
+
+export function formatStructuredError(err: unknown): string {
+  if (err instanceof ControllerError) {
+    const code = err.code || "CONTROLLER_ERROR";
+    const hint = ERROR_RECOVERY_HINTS[code] || "Check get_status and controller reachability.";
+    return `[${code}] ${redactText(err.message, 1600)} (Recovery: ${hint})`;
+  }
+  const raw = redactText(err instanceof Error ? err.message : err, 1800);
+  const prefixMatch = raw.match(/^([A-Za-z][A-Za-z0-9_-]{2,40}):\s*([\s\S]*)$/);
+  if (prefixMatch) {
+    const rawCode = prefixMatch[1];
+    const normalizedCode = rawCode.replace(/-/g, "_");
+    const hint = ERROR_RECOVERY_HINTS[rawCode] || ERROR_RECOVERY_HINTS[normalizedCode] || "Inspect current state with get_status / read_config before retrying.";
+    return `[${normalizedCode}] ${raw} (Recovery: ${hint})`;
+  }
+  if (/Another configuration operation is active/i.test(raw)) {
+    return `[LOCK_ACTIVE] ${raw} (Recovery: ${ERROR_RECOVERY_HINTS.LOCK_ACTIVE})`;
+  }
+  if (/Unknown(?: or unsafe)? profile|No current profile/i.test(raw)) {
+    return `[UNKNOWN_PROFILE] ${raw} (Recovery: Call list_profiles to obtain a valid profile UID.)`;
+  }
+  if (/does not exist in local geo(?:site|ip)\.dat/i.test(raw)) {
+    return `[GEODATA_CATEGORY_MISSING] ${raw} (Recovery: Call inspect_geodata to search valid category names on this machine.)`;
+  }
+  return `[INVALID_INPUT] ${raw} (Recovery: ${ERROR_RECOVERY_HINTS.INVALID_INPUT})`;
+}
+
 export async function callTool(name: ToolName, raw: Record<string, any>, vault: Vault, signal?: AbortSignal) {
   const own = timeoutSignal(signal);
   const request = <T>(p: Promise<T>) => new Promise<T>((resolve, reject) => {
@@ -70,8 +127,10 @@ export async function callTool(name: ToolName, raw: Record<string, any>, vault: 
     const body = await request(dispatch(name, raw, vault, own));
     return R(body);
   } catch (e) {
-    if (own.aborted && !(e instanceof ControllerError)) return { content: [{ type: "text" as const, text: "TIMEOUT: tool deadline reached; inspect state before retrying." }], isError: true };
-    return { content: [{ type: "text" as const, text: redactText(e instanceof Error ? e.message : e, 2000) }], isError: true };
+    if (own.aborted && !(e instanceof ControllerError)) {
+      return { content: [{ type: "text" as const, text: formatStructuredError(new Error("TIMEOUT: tool deadline reached; inspect state before retrying.")) }], isError: true };
+    }
+    return { content: [{ type: "text" as const, text: formatStructuredError(e) }], isError: true };
   }
 }
 
