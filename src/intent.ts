@@ -22,13 +22,13 @@ import {
   type GeoSiteIndex,
 } from "./geodata.js";
 import { handleFlushDnsCache, handleInspectRuntimeMetrics, handleListBackups, handleQueryDns, handleReadLogs, handleSelectorSnapshot, handleSubscriptionQuota, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
-import { computeRuntimeDiff, expandPolicyRecipe } from "./recipes.js";
+import { computeRuntimeDiff, DEFAULT_IP_CHECK_PROBES, expandPolicyRecipe } from "./recipes.js";
 import { extractMmdbSummary, loadMmdb, loadMrsFile, lookupMmdbIp, mrsDomainSetMatches, mrsIpCidrSetMatches, type MmdbDatabase, type MrsRuleSet } from "./mmdb_mrs.js";
 import { handleAuditCompanions } from "./audit.js";
 import { handleCompareProfiles } from "./doctor.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "compare_profiles" | "update_subscription" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "compare_profiles", "update_subscription", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "set_mode" | "set_network_switch" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "compare_profiles" | "update_subscription" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "set_mode", "set_network_switch", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "compare_profiles", "update_subscription", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -870,6 +870,147 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   }
   if (name === "audit_companions") {
     return await handleAuditCompanions(out, pid(v.profile), loadCachedProviderCatalog);
+  }
+  if (name === "audit_ip_leak") {
+    const idx = await out.profileIndex();
+    const sel = pid(v.profile) || idx.current;
+    if (!sel) throw new Error("No current profile; call list_profiles.");
+    const rendered = await synthesizeVergeRender(out, idx, sel, new Map());
+    const synthData = rendered ? parseConfig(rendered.yaml).data : (await out.readProject(sel)).data;
+    const c = await client(out, v, signal);
+    const [liveConfigs, liveRulesResp, liveProxiesResp] = await Promise.all([
+      c.get("/configs"),
+      c.get("/rules"),
+      c.get("/proxies"),
+    ]);
+    const rules: any[] = Array.isArray(liveRulesResp?.rules) ? liveRulesResp.rules : [];
+    const proxiesMap = object(liveProxiesResp?.proxies);
+    const extraDomains: string[] = Array.isArray(v.extra_domains)
+      ? v.extra_domains.map((d: unknown) => {
+          const clean = typeof d === "string" ? ensureDomain(d.trim().replace(/\.$/, "")) : null;
+          if (!clean) throw new Error(`Invalid domain '${String(d)}' in extra_domains.`);
+          return clean;
+        })
+      : [];
+    const probes = [...new Set([...DEFAULT_IP_CHECK_PROBES, ...extraDomains])];
+    const [geo, ruleSets] = await Promise.all([
+      loadGeoSite(out.paths.root),
+      loadProfileRuleSets(out, sel),
+    ]);
+
+    const resolveChainLeaf = (startTarget: string): { finalOutbound: string; chain: string[] } => {
+      const chain: string[] = [startTarget];
+      let cur = startTarget;
+      for (let depth = 0; depth < 8; depth++) {
+        if (["DIRECT", "REJECT", "REJECT-DROP", "PASS"].includes(cur)) break;
+        const g = proxiesMap[cur];
+        if (!g || typeof g.now !== "string" || !g.now) break;
+        chain.push(g.now);
+        cur = g.now;
+      }
+      return { finalOutbound: cur, chain };
+    };
+
+    const leakedSites: Array<{ domain: string; ruleIndex: number | null; ruleType: string | null; rulePayload: string | null; target: string; chain: string[] }> = [];
+    const protectedSites: Array<{ domain: string; ruleIndex: number | null; ruleType: string | null; target: string; finalOutbound: string }> = [];
+
+    for (const dom of probes) {
+      const hit = rules.find((r) => !r.extra?.disabled && runtimeRuleMatchesTarget(r, dom, undefined, geo, undefined, undefined, undefined, ruleSets.sets));
+      const target = hit?.proxy ?? "DIRECT";
+      const resolved = resolveChainLeaf(target);
+      if (resolved.finalOutbound === "DIRECT") {
+        leakedSites.push({
+          domain: dom,
+          ruleIndex: hit?.index ?? null,
+          ruleType: hit?.type ?? null,
+          rulePayload: hit?.payload ?? null,
+          target,
+          chain: resolved.chain,
+        });
+      } else {
+        protectedSites.push({
+          domain: dom,
+          ruleIndex: hit?.index ?? null,
+          ruleType: hit?.type ?? null,
+          target,
+          finalOutbound: resolved.finalOutbound,
+        });
+      }
+    }
+
+    const tunObj = object(liveConfigs?.tun);
+    const tunEnabled = Boolean(tunObj.enable);
+    const strictRoute = Boolean(tunObj["strict-route"]);
+    const dnsObj = object(synthData.dns);
+    const enhancedMode = String(dnsObj["enhanced-mode"] ?? "normal");
+    const hasProxyFallback = Array.isArray(dnsObj.fallback) && dnsObj.fallback.some((s: unknown) => typeof s === "string" && s.includes("#"));
+
+    const vectors: Array<{ code: string; severity: "high" | "medium" | "info"; detail: string; remediation: string }> = [];
+    if (leakedSites.length > 0) {
+      vectors.push({
+        code: "IP_CHECK_DIRECT_RULE_LEAK",
+        severity: "high",
+        detail: `${leakedSites.length} IP-check/leak-test domains (including ${leakedSites.slice(0, 4).map((x) => x.domain).join(", ")}) resolve to DIRECT and expose your real ISP IP.`,
+        remediation: "Prepend high-priority proxy rules for these IP-check domains via preview_change (see suggestedPreviewArgs).",
+      });
+    }
+    if (tunEnabled && !strictRoute) {
+      vectors.push({
+        code: "TUN_SOFT_ROUTE_INTERFACE_LEAK",
+        severity: "medium",
+        detail: "TUN is active with strict-route:false. Applications or WebRTC STUN sockets that bind directly to your physical Wi-Fi/Ethernet IP can bypass the TUN default route and reveal your real IP.",
+        remediation: "Enable 'Strict Route' in Clash Verge Rev Settings -> TUN Settings, and set Browser WebRTC IP handling policy to 'Disable non-proxied UDP' if needed.",
+      });
+    }
+    if (enhancedMode !== "fake-ip") {
+      vectors.push({
+        code: "DNS_NOT_FAKE_IP",
+        severity: "medium",
+        detail: `DNS enhanced-mode is '${enhancedMode}' rather than 'fake-ip'; real IP connections may trigger GEOIP,CN,DIRECT or physical interface binding leaks.`,
+        remediation: "Use enhanced-mode: fake-ip in merge DNS configuration.",
+      });
+    }
+    if (!hasProxyFallback) {
+      vectors.push({
+        code: "DNS_FALLBACK_NOT_TUNNELED",
+        severity: "info",
+        detail: "DNS fallback servers do not specify a '#ProxyGroup' outbound fragment; overseas DNS queries could egress directly.",
+        remediation: "Configure DoH fallback servers with '#<ProxyGroup>' in merge companion.",
+      });
+    }
+
+    const defaultGroup = typeof v.target_group === "string" && v.target_group.trim()
+      ? v.target_group.trim()
+      : (proxiesMap["US-Fallback"] ? "US-Fallback" : (proxiesMap["Proxy"] ? "Proxy" : Object.keys(proxiesMap).find((k) => proxiesMap[k]?.type === "Selector" && k !== "GLOBAL") || "Proxy"));
+
+    const fixSuffixes = [...new Set(leakedSites.map((s) => {
+      const parts = s.domain.split(".");
+      return parts.length > 2 && parts[0] === "www" ? parts.slice(1).join(".") : (s.ruleType?.toUpperCase().replace(/-/g, "") === "DOMAINSUFFIX" && s.rulePayload ? String(s.rulePayload) : s.domain);
+    }))];
+    const fixRules = fixSuffixes.map((suf) => `DOMAIN-SUFFIX,${suf},${defaultGroup}`);
+
+    return {
+      profile: sel,
+      leakDetected: leakedSites.length > 0 || (tunEnabled && !strictRoute),
+      posture: {
+        mode: liveConfigs?.mode ?? null,
+        tunEnabled,
+        strictRoute,
+        dnsEnhancedMode: enhancedMode,
+        dnsFallbackTunneled: hasProxyFallback,
+      },
+      vectors,
+      leakedSites,
+      protectedCount: protectedSites.length,
+      suggestedPreviewArgs: fixRules.length > 0
+        ? {
+            profile: sel,
+            action: "prepend_rules",
+            label: `Route ${fixRules.length} IP-check domains through ${defaultGroup} to prevent real-IP exposure`,
+            rules: fixRules,
+          }
+        : null,
+    };
   }
   if (name === "compare_profiles") {
     return await handleCompareProfiles(out, pid(v.base_profile), String(v.target_profile ?? ""), loadCachedProviderCatalog);

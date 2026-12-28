@@ -22,6 +22,9 @@ const SERVICE_ALIASES: Record<string, string> = {
   claude: "anthropic",
   github: "github",
   telegram: "telegram",
+  ip_check: "ip_check",
+  "ip-check": "ip_check",
+  whatismyip: "ip_check",
 };
 
 const SERVICE_CATALOG: Record<string, ServiceCatalogEntry> = {
@@ -178,7 +181,56 @@ const SERVICE_CATALOG: Record<string, ServiceCatalogEntry> = {
     ],
     fallbackDomains: ["+.t.me", "+.telegram.org", "+.telegram.me"],
   },
+  ip_check: {
+    geosite: "",
+    extraRules: (g) => [
+      `DOMAIN-SUFFIX,whatismyip.com,${g}`,
+      `DOMAIN-SUFFIX,whatismyipaddress.com,${g}`,
+      `DOMAIN-SUFFIX,ipip.net,${g}`,
+      `DOMAIN-SUFFIX,ip.la,${g}`,
+      `DOMAIN-SUFFIX,ip-cdn.com,${g}`,
+      `DOMAIN-SUFFIX,ip.sb,${g}`,
+      `DOMAIN-SUFFIX,ipinfo.io,${g}`,
+      `DOMAIN-SUFFIX,ipify.org,${g}`,
+      `DOMAIN-SUFFIX,ipapi.co,${g}`,
+      `DOMAIN-SUFFIX,ifconfig.me,${g}`,
+      `DOMAIN-SUFFIX,icanhazip.com,${g}`,
+      `DOMAIN-SUFFIX,ipleak.net,${g}`,
+      `DOMAIN-SUFFIX,browserleaks.com,${g}`,
+      `DOMAIN-SUFFIX,whoer.net,${g}`,
+      `DOMAIN-SUFFIX,ip-api.com,${g}`,
+      `DOMAIN-SUFFIX,ipv6-test.com,${g}`,
+      `DOMAIN-SUFFIX,test-ipv6.com,${g}`,
+      `DOMAIN,checkip.amazonaws.com,${g}`,
+    ],
+    fallbackDomains: [
+      "+.whatismyip.com", "+.whatismyipaddress.com", "+.ip.sb", "+.ipinfo.io",
+      "+.ipify.org", "+.ipapi.co", "+.ipleak.net", "+.browserleaks.com", "+.whoer.net",
+    ],
+  },
 };
+
+export const DEFAULT_IP_CHECK_PROBES = [
+  "whatismyip.com",
+  "www.whatismyip.com",
+  "whatismyipaddress.com",
+  "ipip.net",
+  "myip.ipip.net",
+  "ip.la",
+  "ip-cdn.com",
+  "ip.sb",
+  "ipinfo.io",
+  "api.ipify.org",
+  "ipapi.co",
+  "ifconfig.me",
+  "icanhazip.com",
+  "ipleak.net",
+  "browserleaks.com",
+  "whoer.net",
+  "ipv6-test.com",
+  "test-ipv6.com",
+  "checkip.amazonaws.com",
+];
 
 const DEFAULT_FAKE_IP_FILTER = [
   "*.lan",
@@ -251,7 +303,7 @@ export async function expandPolicyRecipe(
 
     for (const item of resolvedEntries) {
       if (item.entry) {
-        if (!geo || geo.categories.has(item.entry.geosite)) {
+        if (item.entry.geosite && (!geo || geo.categories.has(item.entry.geosite))) {
           pushRule(`GEOSITE,${item.entry.geosite},${groupName}`);
         }
         for (const r of item.entry.extraRules(groupName)) pushRule(r);

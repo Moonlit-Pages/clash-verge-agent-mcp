@@ -1267,15 +1267,62 @@ test("v1.0.0 GA: guarded selector_snapshot (save/list/restore/delete, GLOBAL rej
     const pkg=JSON.parse(await readFile(path.join(repo,"package.json"),"utf8"));
     const srv=JSON.parse(await readFile(path.join(repo,"server.json"),"utf8"));
     const sec=await readFile(path.join(repo,"SECURITY.md"),"utf8");
-    assert.equal(pkg.version,"1.0.0");
-    assert.equal(srv.version,"1.0.0");
-    assert.equal(srv.packages[0].version,"1.0.0");
+    assert.equal(pkg.version,srv.version);
+    assert.equal(srv.version,srv.packages[0].version);
+    assert.match(pkg.version,/^1\.\d+\.\d+$/);
     assert.match(sec,/Threat Model/);
     await assert.rejects(readFile(path.join(repo,"scripts","verifier.py")));
     await assert.rejects(readFile(path.join(repo,"adapters","loopback-probe.mjs")));
   } finally {
     delete process.env.CLASH_VERGE_SECRET;
     await m.close();
+    await rm(f.root,{recursive:true,force:true});
+  }
+});
+test("v1.1.0: audit_ip_leak detects subscription DIRECT IP-check bypasses (whatismyip.com) + TUN strict-route:false risk, and ip_check service recipe",async()=>{
+  const f=await fixture();
+  let leakServer;
+  try {
+    leakServer=http.createServer((req,res)=>{
+      const u=new URL(req.url,"http://localhost");
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/configs") return res.end(JSON.stringify({mode:"rule",ipv6:true,"mixed-port":18997,tun:{enable:true,"auto-route":true,"strict-route":false}}));
+      if(u.pathname==="/proxies") return res.end(JSON.stringify({proxies:{"US-Fallback":{name:"US-Fallback",type:"Fallback",now:"Node-A",all:["Node-A","Node-B"]},Proxy:{name:"Proxy",type:"Selector",now:"Node-A",all:["Node-A","Node-B"]}}}));
+      if(u.pathname==="/rules") return res.end(JSON.stringify({rules:[
+        {index:0,type:"DomainSuffix",payload:"whatismyip.com",proxy:"DIRECT",extra:{disabled:false}},
+        {index:1,type:"DomainSuffix",payload:"ipip.net",proxy:"DIRECT",extra:{disabled:false}},
+        {index:2,type:"Match",payload:"",proxy:"Proxy",extra:{disabled:false}},
+      ]}));
+      res.end("{}");
+    });
+    await new Promise(r=>leakServer.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${leakServer.address().port}`;
+
+    const leak=await tool(f.v,"audit_ip_leak",{});
+    assert.equal(leak.leakDetected,true,JSON.stringify(leak));
+    const codes=leak.vectors.map(v=>v.code);
+    assert.ok(codes.includes("IP_CHECK_DIRECT_RULE_LEAK"),JSON.stringify(codes));
+    assert.ok(codes.includes("TUN_SOFT_ROUTE_INTERFACE_LEAK"),JSON.stringify(codes));
+    assert.ok(leak.leakedSites.some(s=>s.domain==="whatismyip.com"));
+    assert.ok(leak.suggestedPreviewArgs.rules.includes("DOMAIN-SUFFIX,whatismyip.com,US-Fallback"));
+    assert.ok(leak.suggestedPreviewArgs.rules.includes("DOMAIN-SUFFIX,ipip.net,US-Fallback"));
+
+    // Verify suggestedPreviewArgs passes real mihomo -t when US-Fallback group companion is present
+    await writeFile(path.join(f.root,"profiles","M-groups.yaml"),`prepend:\n  - name: US-Fallback\n    type: fallback\n    proxies: [Node-A, Node-B]\n    url: https://www.gstatic.com/generate_204\n    interval: 300\nappend: []\ndelete: []\n`);
+    await writeFile(path.join(f.root,"profiles","M-merge.yaml"),"# merge\n\n");
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: Sub\n    file: L-main.yaml\n    option:\n      rules: M-rules\n      groups: M-groups\n      merge: M-merge\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-groups\n    type: groups\n    file: M-groups.yaml\n  - uid: M-merge\n    type: merge\n    file: M-merge.yaml\n`);
+    const pv=await tool(f.v,"preview_change",leak.suggestedPreviewArgs);
+    assert.equal(pv.valid,true,JSON.stringify(pv));
+
+    // Also verify ip_check service catalog works in service_egress recipe
+    const rec=await tool(f.v,"preview_change",{
+      recipe:"service_egress",
+      recipe_spec:{services:["ip_check"],group_name:"US-Fallback",filter_regex:"^Node-"},
+    });
+    assert.equal(rec.valid,true,JSON.stringify(rec));
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(leakServer) await new Promise(r=>leakServer.close(r));
     await rm(f.root,{recursive:true,force:true});
   }
 });
