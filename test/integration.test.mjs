@@ -702,16 +702,20 @@ test("v0.5.0: declarative policy recipes (service_egress & tun_safe_guard) and d
     await writeFile(path.join(f.root,"profiles","M-groups.yaml"),groupsCompanion);
     await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: RecipeSub\n    file: L-main.yaml\n    option:\n      rules: M-rules\n      groups: M-groups\n      merge: M-merge\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-groups\n    type: groups\n    file: M-groups.yaml\n  - uid: M-merge\n    type: merge\n    file: M-merge.yaml\n`);
 
-    // Seed geosite.dat in both root and agent-mcp-core so mihomo -t loads GEOSITE,openai / google / meta / linkedin
+    // Seed geosite.dat (including CN for mihomo's built-in VerifyGeoSite check) & Country.mmdb in both root and agent-mcp-core
     const geoBuf=makeGeoSiteFixture({
+      CN:[[2,"baidu.com"],[2,"qq.com"]],
       OPENAI:[[2,"openai.com"],[2,"chatgpt.com"]],
       GOOGLE:[[2,"google.com"],[2,"youtube.com"]],
       META:[[2,"facebook.com"],[2,"instagram.com"]],
       LINKEDIN:[[2,"linkedin.com"],[2,"licdn.com"]],
     });
+    const cnMmdb=makeIpv4MmdbFixture("GeoLite2-Country",223,mmdbMap([["country",mmdbMap([["iso_code",mmdbStr("CN")]])]]));
     await mkdir(path.join(f.root,"agent-mcp-core"),{recursive:true});
     await writeFile(path.join(f.root,"geosite.dat"),geoBuf);
     await writeFile(path.join(f.root,"agent-mcp-core","geosite.dat"),geoBuf);
+    await writeFile(path.join(f.root,"Country.mmdb"),cnMmdb);
+    await writeFile(path.join(f.root,"agent-mcp-core","Country.mmdb"),cnMmdb);
 
     // 1. Unknown service / geosite is rejected cleanly before preview write
     const badRecipe=await tool(f.v,"preview_change",{
