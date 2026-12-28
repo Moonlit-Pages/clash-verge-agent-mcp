@@ -47,14 +47,26 @@ jobs:
           node --test test/*.test.mjs
           npm pack --dry-run
 
-      - name: Publish to npm with SLSA Provenance (when NPM_TOKEN is configured)
-        if: ${{ env.NODE_AUTH_TOKEN != '' }}
-        run: npm publish --provenance --access public
+      - name: Publish to npm with SLSA Provenance (when NPM_TOKEN or OIDC is active)
+        run: |
+          PKG_VER="$(node -p "require('./package.json').version")"
+          PUBLISHED_VER="$(npm view clash-verge-agent-mcp@"$PKG_VER" version 2>/dev/null || true)"
+          if [ "$PUBLISHED_VER" = "$PKG_VER" ]; then
+            echo "clash-verge-agent-mcp@$PKG_VER is already live on npm; proceeding to MCP Registry sync."
+          elif [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            npm publish --provenance --access public
+          else
+            echo "NPM_TOKEN not set; attempting keyless OIDC Trusted Publisher..."
+            npm publish --provenance --access public || echo "Configure NPM_TOKEN or npm Trusted Publisher to publish new versions."
+          fi
 
       - name: Publish to Official MCP Registry via GitHub OIDC (after npm publish)
-        if: ${{ env.NODE_AUTH_TOKEN != '' }}
         run: |
-          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" | tar -xz mcp-publisher
-          chmod +x ./mcp-publisher
-          ./mcp-publisher login github-oidc
-          ./mcp-publisher publish
+          PKG_VER="$(node -p "require('./package.json').version")"
+          PUBLISHED_VER="$(npm view clash-verge-agent-mcp@"$PKG_VER" version 2>/dev/null || true)"
+          if [ "$PUBLISHED_VER" = "$PKG_VER" ]; then
+            curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" | tar -xz mcp-publisher
+            chmod +x ./mcp-publisher
+            ./mcp-publisher login github-oidc
+            ./mcp-publisher publish
+          fi

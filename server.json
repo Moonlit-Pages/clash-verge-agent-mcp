@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
   "name": "io.github.Moonlit-Pages/clash-verge-agent-mcp",
-  "description": "Review-first MCP server for Clash Verge Rev / Mihomo with 2-phase atomic bundles, GeoSite/GeoIP/MMDB/.mrs penetration, live telemetry & zero-secret auto-discovery.",
+  "description": "Review-first Clash Verge Rev & Mihomo MCP server with 2-phase bundles, MMDB/.mrs & live telemetry.",
   "status": "active",
   "repository": {
     "url": "https://github.com/Moonlit-Pages/clash-verge-agent-mcp",
