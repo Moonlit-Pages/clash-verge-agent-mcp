@@ -1,6 +1,6 @@
 import path from "node:path";
 import { clip, hash, runProcess, type Vault } from "./safety.js";
-import { serializeConfig, validateConfig, parseConfig, object, type Finding } from "./schema.js";
+import { serializeConfig, splitTopLevelRule, validateConfig, parseConfig, object, type Finding } from "./schema.js";
 import { ControllerError, MihomoClient } from "./client.js";
 import { redact, redactText } from "./redact.js";
 import { readFile } from "node:fs/promises";
@@ -21,14 +21,14 @@ import {
   type GeoIpIndex,
   type GeoSiteIndex,
 } from "./geodata.js";
-import { handleConfigureTunPosture, handleFlushDnsCache, handleInspectRuntimeMetrics, handleListBackups, handleQueryDns, handleReadLogs, handleSelectFastestProxy, handleSelectorSnapshot, handleSubscriptionQuota, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
+import { handleConfigureTunPosture, handleFlushDnsCache, handleInspectRuntimeMetrics, handleListBackups, handleQueryDns, handleReadLogs, handleSelectFastestProxy, handleSelectOptimalProxy, handleSelectorSnapshot, handleSubscriptionQuota, handleTestDelay, handleVerifyRoute, resolveControllerClient, type ControllerTarget } from "./diagnostics.js";
 import { CAPTCHA_CHALLENGE_PROBES, computeRuntimeDiff, DEFAULT_IP_CHECK_PROBES, expandPolicyRecipe, RESIDENTIAL_NODE_RE } from "./recipes.js";
 import { extractMmdbSummary, loadMmdb, loadMrsFile, lookupMmdbIp, mrsDomainSetMatches, mrsIpCidrSetMatches, type MmdbDatabase, type MrsRuleSet } from "./mmdb_mrs.js";
 import { handleAuditCompanions } from "./audit.js";
 import { handleCompareProfiles } from "./doctor.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "compare_profiles" | "update_subscription" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "compare_profiles", "update_subscription", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "compare_profiles" | "update_subscription" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "compare_profiles", "update_subscription", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns", "upsert_ruleset", "remove_ruleset"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -673,6 +673,9 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   if (name === "select_fastest_proxy") {
     return await handleSelectFastestProxy(out, v, signal);
   }
+  if (name === "select_optimal_proxy") {
+    return await handleSelectOptimalProxy(out, v, signal);
+  }
   if (name === "configure_tun_posture") {
     return await handleConfigureTunPosture(out, v);
   }
@@ -772,14 +775,22 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     const query = typeof v.domain === "string" ? v.domain.toLowerCase().replace(/\.$/, "") : undefined; if (v.domain && !ensureDomain(v.domain)) throw new Error("Invalid domain.");
     const ipQuery = typeof v.ip === "string" && v.ip.trim() ? v.ip.trim() : undefined;
     if (ipQuery && !ipToBytes(ipQuery)) throw new Error("Invalid IP literal.");
+    const netQuery = typeof v.network === "string" ? v.network.toLowerCase() as "tcp" | "udp" : undefined;
+    if (netQuery && netQuery !== "tcp" && netQuery !== "udp") throw new Error("Invalid network; expected 'tcp' or 'udp'.");
+    const dstPort = v.dst_port !== undefined ? Number(v.dst_port) : undefined;
+    if (dstPort !== undefined && (!Number.isInteger(dstPort) || dstPort < 1 || dstPort > 65535)) throw new Error("Invalid dst_port.");
+    const srcPort = v.src_port !== undefined ? Number(v.src_port) : undefined;
+    if (srcPort !== undefined && (!Number.isInteger(srcPort) || srcPort < 1 || srcPort > 65535)) throw new Error("Invalid src_port.");
+    const procQuery = typeof v.process_name === "string" && v.process_name.trim() ? v.process_name.trim() : undefined;
     const offset = Math.max(0, Math.trunc(v.offset || 0));
-    const hasFilter = Boolean(query || ipQuery);
+    const hasFilter = Boolean(query || ipQuery || netQuery || dstPort !== undefined || srcPort !== undefined || procQuery);
     const geo = query && v.include_geosite !== false ? await loadGeoSite(out.paths.root) : undefined;
     const geoip = ipQuery && v.include_geoip !== false ? await loadGeoIp(out.paths.root) : undefined;
     const countryMmdb = ipQuery && v.include_geoip !== false ? await loadMmdb(out.paths.root, "country") : undefined;
     const asnMmdb = ipQuery && v.include_geoip !== false ? await loadMmdb(out.paths.root, "asn") : undefined;
     const ruleSets = hasFilter && v.include_ruleset !== false ? await loadProfileRuleSets(out, v.profile) : undefined;
-    const matched = hasFilter ? rules.filter((r: any) => runtimeRuleMatchesTarget(r, query, ipQuery, geo, geoip, countryMmdb, asnMmdb, ruleSets?.sets)) : rules;
+    const extraDims: RuleQueryDims = { network: netQuery, dstPort, srcPort, processName: procQuery };
+    const matched = hasFilter ? rules.filter((r: any) => runtimeRuleMatchesTarget(r, query, ipQuery, geo, geoip, countryMmdb, asnMmdb, ruleSets?.sets, extraDims)) : rules;
     const formatRule = (r: any) => ({ index: r.index, type: r.type, payload: r.payload, proxy: r.proxy, extra: r.extra ? { hitCount: r.extra.hitCount, disabled: r.extra.disabled, hitAt: r.extra.hitAt } : null });
     const firstActive = hasFilter ? matched.find((r: any) => !r.extra?.disabled) : undefined;
     return {
@@ -790,11 +801,12 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       geoipEvaluated: Boolean(ipQuery && (geoip || countryMmdb)),
       asnEvaluated: Boolean(ipQuery && asnMmdb),
       rulesetEvaluated: Boolean(hasFilter && ruleSets && ruleSets.loadedCount > 0),
+      compoundEvaluated: hasFilter,
       ...(ruleSets && ruleSets.unverifiedBinary.length ? { binaryRuleSetsSkipped: ruleSets.unverifiedBinary } : {}),
       ...(hasFilter ? { firstMatch: firstActive ? formatRule(firstActive) : null } : {}),
       truncated: matched.slice(offset, offset + limit).length < matched.length && offset + limit < matched.length,
       rules: clip(matched.slice(offset, offset + limit).map(formatRule), limit),
-      note: "Rule index/order comes from runtime where available. Evaluation covers explicit domain/CIDR rules, GEOSITE (geosite.dat), GEOIP (geoip.dat & Country.mmdb), IP-ASN (ASN.mmdb), cached YAML/text/.mrs RULE-SET files, and final MATCH.",
+      note: "Rule index/order comes from runtime where available. Evaluation covers explicit domain/CIDR/port/network/process rules, compound AND/OR/NOT (Logic) rules, GEOSITE, GEOIP, IP-ASN, cached YAML/text/.mrs RULE-SET files, and final MATCH.",
     };
   }
   if (name === "query_dns") return await handleQueryDns(out, v, signal);
@@ -839,10 +851,13 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       }
     }
 
+    const netQuery = typeof v.network === "string" ? v.network.toLowerCase() as "tcp" | "udp" : undefined;
+    const dstPort = v.dst_port !== undefined ? Number(v.dst_port) : undefined;
+    const extraDims: RuleQueryDims = { network: netQuery, dstPort };
     const byTarget: Record<string, number> = {};
     const results = cleanDomains.map((dom) => {
       const ip = resolvedIps.get(dom) ?? undefined;
-      const hit = rules.find((r) => !r.extra?.disabled && runtimeRuleMatchesTarget(r, dom, ip, geo, geoip, countryMmdb, asnMmdb, ruleSets.sets));
+      const hit = rules.find((r) => !r.extra?.disabled && runtimeRuleMatchesTarget(r, dom, ip, geo, geoip, countryMmdb, asnMmdb, ruleSets.sets, extraDims));
       const target = hit?.proxy ?? "UNMATCHED";
       byTarget[target] = (byTarget[target] ?? 0) + 1;
       return {
@@ -1400,7 +1415,7 @@ async function applyCompanionAction(
     const geo = await loadGeoSite(out.paths.root);
     const geoip = await loadGeoIp(out.paths.root);
     for (const r of inputRules) {
-      const parts = r.split(/\s*,\s*/);
+      const parts = splitTopLevelRule(r);
       if (parts.length < 3 || parts[0].toUpperCase() === "MATCH") throw new Error(`prepend_rules rejects malformed or MATCH rule: ${r}`);
       if (parts[0].toUpperCase() === "GEOSITE" && geo) {
         const sel = parseGeoSiteSelector(parts[1]);
@@ -1636,6 +1651,211 @@ async function loadProfileRuleSets(out: Vault, requestedProfile?: string): Promi
   return { sets, loadedCount: sets.size, unverifiedBinary };
 }
 
+interface RuleQueryDims {
+  network?: "tcp" | "udp";
+  dstPort?: number;
+  srcPort?: number;
+  processName?: string;
+}
+
+type KleeneVal = true | false | "unknown";
+
+function portExprMatches(expr: string, port: number): boolean {
+  const tokens = expr.split(/[\/,]/).map((s) => s.trim()).filter(Boolean);
+  for (const tok of tokens) {
+    if (tok.includes("-")) {
+      const [lo, hi] = tok.split("-").map((n) => Number(n.trim()));
+      if (Number.isInteger(lo) && Number.isInteger(hi) && port >= lo && port <= hi) return true;
+    } else {
+      const n = Number(tok);
+      if (Number.isInteger(n) && port === n) return true;
+    }
+  }
+  return false;
+}
+
+function unwrapOuterParens(raw: string): string {
+  let s = raw.trim();
+  while (s.length >= 2 && s[0] === "(" && s[s.length - 1] === ")") {
+    let depth = 0;
+    let wrapsEntire = true;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === "(") depth++;
+      else if (s[i] === ")") {
+        depth--;
+        if (depth === 0 && i < s.length - 1) {
+          wrapsEntire = false;
+          break;
+        }
+      }
+    }
+    if (!wrapsEntire || depth !== 0) break;
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function splitDepthZeroClauses(body: string): { op: "AND" | "OR" | null; clauses: string[] } {
+  const groups: string[] = [];
+  const separators: string[] = [];
+  let depth = 0;
+  let segStart = 0;
+  let inGroup = false;
+  let lastGroupEnd = 0;
+
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch === "(") {
+      if (depth === 0) {
+        if (groups.length > 0) separators.push(body.slice(lastGroupEnd, i).trim());
+        segStart = i;
+        inGroup = true;
+      }
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0 && inGroup) {
+        groups.push(body.slice(segStart, i + 1).trim());
+        lastGroupEnd = i + 1;
+        inGroup = false;
+      }
+    }
+  }
+  if (groups.length >= 2) {
+    const sepJoined = separators.join(" ").toUpperCase();
+    const detectedOp: "AND" | "OR" | null = /\bOR\b|\|\|/.test(sepJoined)
+      ? "OR"
+      : (/\bAND\b|&&/.test(sepJoined) ? "AND" : null);
+    return { op: detectedOp, clauses: groups };
+  }
+  return { op: null, clauses: splitTopLevelRule(body).filter(Boolean) };
+}
+
+function evaluateRuleKleene(
+  r: { type: string; payload?: string },
+  domain: string | undefined,
+  ipStr: string | undefined,
+  geo?: GeoSiteIndex,
+  geoip?: GeoIpIndex,
+  countryMmdb?: MmdbDatabase,
+  asnMmdb?: MmdbDatabase,
+  ruleSets?: Map<string, LoadedRuleSet>,
+  dims?: RuleQueryDims,
+  depth = 0,
+): KleeneVal {
+  if (depth > 8) return false;
+  const rawType = String(r.type ?? "").trim();
+  const t = rawType.toUpperCase().replace(/[\s-]+/g, "");
+  const payload = String(r.payload ?? "").trim();
+
+  if (["AND", "OR", "NOT", "LOGIC"].includes(t)) {
+    let inner = unwrapOuterParens(payload);
+    if (t === "NOT" || inner.startsWith("!") || /^NOT\s*\(/i.test(inner)) {
+      const stripped = inner.startsWith("!") ? inner.slice(1).trim() : (inner.replace(/^NOT\b/i, "").trim());
+      const sub = evaluateRuleKleene({ type: "LOGIC", payload: stripped }, domain, ipStr, geo, geoip, countryMmdb, asnMmdb, ruleSets, dims, depth + 1);
+      return sub === "unknown" ? "unknown" : !sub;
+    }
+    if (/^(AND|OR|NOT)\s*,/i.test(inner)) {
+      const subParts = splitTopLevelRule(inner);
+      return evaluateRuleKleene({ type: subParts[0], payload: subParts.slice(1).join(",") }, domain, ipStr, geo, geoip, countryMmdb, asnMmdb, ruleSets, dims, depth + 1);
+    }
+    if (!inner.includes("(")) {
+      const leafParts = splitTopLevelRule(inner);
+      if (leafParts.length >= 2) {
+        return evaluateRuleKleene({ type: leafParts[0], payload: leafParts.slice(1).join(",") }, domain, ipStr, geo, geoip, countryMmdb, asnMmdb, ruleSets, dims, depth + 1);
+      }
+      return "unknown";
+    }
+    const split = splitDepthZeroClauses(inner);
+    const op: "AND" | "OR" = split.op ?? (t === "OR" ? "OR" : "AND");
+    const subResults = split.clauses.map((cl) =>
+      evaluateRuleKleene({ type: "LOGIC", payload: cl }, domain, ipStr, geo, geoip, countryMmdb, asnMmdb, ruleSets, dims, depth + 1),
+    );
+    if (op === "AND") {
+      if (subResults.some((v) => v === false)) return false;
+      if (subResults.some((v) => v === "unknown")) return "unknown";
+      return subResults.length > 0;
+    }
+    // op === "OR"
+    if (subResults.some((v) => v === true)) return true;
+    if (subResults.every((v) => v === false)) return false;
+    return "unknown";
+  }
+
+  if (["DOMAIN", "DOMAINSUFFIX", "DOMAINKEYWORD", "DOMAINWILDCARD", "DOMAINREGEX"].includes(t)) {
+    if (!domain) return "unknown";
+    return jsonRuleMatches(r, domain);
+  }
+  if (t === "GEOSITE") {
+    if (!domain || !geo || !payload) return "unknown";
+    return geoSiteMatchesDomain(geo, payload, domain);
+  }
+  if (t === "IPCIDR" || t === "IPCIDR6") {
+    if (!ipStr) return "unknown";
+    return ipMatchesCidrString(ipStr, payload);
+  }
+  if (t === "GEOIP") {
+    if (!ipStr || !payload) return "unknown";
+    let checked = false;
+    if (geoip) {
+      checked = true;
+      const targetBytes = ipToBytes(ipStr);
+      if (targetBytes && geoIpCategoryMatchesIp(geoip, payload, targetBytes)) return true;
+    }
+    if (countryMmdb) {
+      checked = true;
+      const rec = lookupMmdbIp(countryMmdb, ipStr);
+      const iso = extractMmdbSummary(rec, null).countryCode;
+      if (iso && iso.toLowerCase() === payload.toLowerCase()) return true;
+    }
+    return checked ? false : "unknown";
+  }
+  if (t === "IPASN") {
+    if (!ipStr || !asnMmdb || !payload) return "unknown";
+    const rec = lookupMmdbIp(asnMmdb, ipStr);
+    const asn = extractMmdbSummary(null, rec).asn;
+    return asn !== null && String(asn) === payload.replace(/^AS/i, "");
+  }
+  if (t === "NETWORK") {
+    if (!dims?.network || !payload) return "unknown";
+    return dims.network === payload.toLowerCase();
+  }
+  if (t === "DSTPORT" || t === "INPORT") {
+    if (dims?.dstPort === undefined || !payload) return "unknown";
+    return portExprMatches(payload, dims.dstPort);
+  }
+  if (t === "SRCPORT") {
+    if (dims?.srcPort === undefined || !payload) return "unknown";
+    return portExprMatches(payload, dims.srcPort);
+  }
+  if (t === "PROCESSNAME") {
+    if (!dims?.processName || !payload) return "unknown";
+    return dims.processName.toLowerCase() === payload.toLowerCase();
+  }
+  if (t === "PROCESSNAMEREGEX") {
+    if (!dims?.processName || !payload) return "unknown";
+    return safeRegex(payload, dims.processName);
+  }
+  if (t === "RULESET") {
+    if (!ruleSets || !payload) return "unknown";
+    const rs = ruleSets.get(payload.toLowerCase());
+    if (!rs) return "unknown";
+    if (rs.mrs) {
+      if (rs.mrs.behavior === "domain") return domain ? mrsDomainSetMatches(rs.mrs, domain) : "unknown";
+      if (rs.mrs.behavior === "ipcidr") return ipStr ? mrsIpCidrSetMatches(rs.mrs, ipStr) : "unknown";
+      return "unknown";
+    }
+    if (rs.behavior === "domain") return domain ? rs.entries.some((e) => ruleSetEntryMatchesDomain(rs.behavior, e, domain)) : "unknown";
+    if (rs.behavior === "ipcidr") return ipStr ? rs.entries.some((e) => ruleSetEntryMatchesIp(rs.behavior, e, ipStr)) : "unknown";
+    const domHit = domain ? rs.entries.some((e) => ruleSetEntryMatchesDomain(rs.behavior, e, domain)) : false;
+    const ipHit = ipStr ? rs.entries.some((e) => ruleSetEntryMatchesIp(rs.behavior, e, ipStr)) : false;
+    if (domHit || ipHit) return true;
+    return domain || ipStr ? false : "unknown";
+  }
+  if (t === "MATCH") return true;
+  return "unknown";
+}
+
 function runtimeRuleMatchesTarget(
   r: any,
   domain: string | undefined,
@@ -1645,46 +1865,9 @@ function runtimeRuleMatchesTarget(
   countryMmdb?: MmdbDatabase,
   asnMmdb?: MmdbDatabase,
   ruleSets?: Map<string, LoadedRuleSet>,
+  dims?: RuleQueryDims,
 ): boolean {
-  const t = String(r.type).toUpperCase().replace(/[\s-]+/g, "");
-  const payload = String(r.payload ?? "").trim();
-  if (domain && jsonRuleMatches(r, domain)) return true;
-  if (domain && t === "GEOSITE" && geo && payload) {
-    if (geoSiteMatchesDomain(geo, payload, domain)) return true;
-  }
-  if (ipStr && (t === "IPCIDR" || t === "IPCIDR6")) {
-    if (ipMatchesCidrString(ipStr, payload)) return true;
-  }
-  if (ipStr && t === "GEOIP" && payload) {
-    if (geoip) {
-      const targetBytes = ipToBytes(ipStr);
-      if (targetBytes && geoIpCategoryMatchesIp(geoip, payload, targetBytes)) return true;
-    }
-    if (countryMmdb) {
-      const rec = lookupMmdbIp(countryMmdb, ipStr);
-      const iso = extractMmdbSummary(rec, null).countryCode;
-      if (iso && iso.toLowerCase() === payload.toLowerCase()) return true;
-    }
-  }
-  if (ipStr && t === "IPASN" && asnMmdb && payload) {
-    const rec = lookupMmdbIp(asnMmdb, ipStr);
-    const asn = extractMmdbSummary(null, rec).asn;
-    if (asn !== null && String(asn) === payload.replace(/^AS/i, "")) return true;
-  }
-  if (t === "RULESET" && ruleSets && payload) {
-    const rs = ruleSets.get(payload.toLowerCase());
-    if (rs) {
-      if (rs.mrs) {
-        if (domain && rs.mrs.behavior === "domain" && mrsDomainSetMatches(rs.mrs, domain)) return true;
-        if (ipStr && rs.mrs.behavior === "ipcidr" && mrsIpCidrSetMatches(rs.mrs, ipStr)) return true;
-      } else {
-        if (domain && rs.entries.some((e) => ruleSetEntryMatchesDomain(rs.behavior, e, domain))) return true;
-        if (ipStr && rs.entries.some((e) => ruleSetEntryMatchesIp(rs.behavior, e, ipStr))) return true;
-      }
-    }
-  }
-  if (t === "MATCH") return true;
-  return false;
+  return evaluateRuleKleene(r, domain, ipStr, geo, geoip, countryMmdb, asnMmdb, ruleSets, dims) === true;
 }
 function safeRegex(p: string, q: string) { try { return new RegExp(p, "i").test(q); } catch { return false; } }
 function applyPatch(text: string, patch: string | Record<string, unknown>) {
@@ -2102,5 +2285,5 @@ function expandRulesetBundleSteps(
 }
 
 export function runSummary(name: ToolName, args: Record<string, any>) {
-  return { name, mayModifyFiles: ["preview_change", "apply_change", "rollback_change", "set_network_switch", "configure_tun_posture", "selector_snapshot", "update_subscription"].includes(name), canModifyLive: ["apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "set_mode", "set_network_switch", "inspect_connections", "flush_dns_cache", "selector_snapshot", "update_subscription"].includes(name), args: redact(args) };
+  return { name, mayModifyFiles: ["preview_change", "apply_change", "rollback_change", "set_network_switch", "configure_tun_posture", "selector_snapshot", "update_subscription"].includes(name), canModifyLive: ["apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "inspect_connections", "flush_dns_cache", "selector_snapshot", "update_subscription"].includes(name), args: redact(args) };
 }

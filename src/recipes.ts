@@ -1,5 +1,6 @@
 import { loadGeoSite, type GeoSiteIndex } from "./geodata.js";
 import type { Vault } from "./safety.js";
+import { splitTopLevelRule } from "./schema.js";
 
 export interface ServiceCatalogEntry {
   geosite: string;
@@ -222,7 +223,100 @@ export const CAPTCHA_CHALLENGE_PROBES = [
   "www.recaptcha.net",
 ];
 
-export const RESIDENTIAL_NODE_RE = /家宽|home|residential|isp|原生|hinet|hkt/i;
+export const RESIDENTIAL_NODE_RE = /家宽|宽带|home|residential|isp|原生|hinet|hkt|pccw|hkbn|comcast|verizon|att|starhub|singtel/i;
+
+export type ReputationTier = "residential_isp" | "standard_isp" | "datacenter_hosting" | "unknown";
+
+const KNOWN_RESIDENTIAL_ASNS = new Set<number>([
+  4760,  // HKT Limited (PCCW Hong Kong broadband)
+  9269,  // Hong Kong Broadband Network (HKBN)
+  9304,  // HGC Global Communications (HK broadband)
+  3462,  // Data Communication Business Group (Chunghwa Telecom HiNet)
+  9924,  // Taiwan Fixed Network / Taiwan Mobile
+  4780,  // Digital United / Seednet (TW)
+  7922,  // Comcast Cable Communications
+  7018,  // AT&T Services
+  701,   // Verizon Business / Fios
+  20115, // Charter / Spectrum
+  22773, // Cox Communications
+  2516,  // KDDI Corporation
+  17676, // SoftBank BB / Broadband
+  4713,  // NTT Communications / OCN
+  4766,  // Korea Telecom (KT)
+  9318,  // SK Broadband
+  3786,  // LG Dacom / LG Uplus
+  3758,  // SingNet / Singtel
+  4657,  // StarHub
+  2856,  // British Telecommunications (BT)
+  5089,  // Virgin Media
+  3320,  // Deutsche Telekom
+  3215,  // Orange S.A.
+  12322, // Free SAS (Proxad)
+]);
+
+const KNOWN_DATACENTER_ASNS = new Set<number>([
+  46997,  // Black Mesa Corporation
+  20473,  // The Constant Company / Vultr / Choopa
+  14061,  // DigitalOcean
+  24940,  // Hetzner Online
+  9009,   // M247 Europe
+  60068,  // Datacamp Limited (CDN77)
+  16276,  // OVH SAS
+  16509,  // Amazon.com (AWS)
+  14618,  // Amazon AES
+  15169,  // Google LLC / GCP
+  396982, // Google Cloud
+  8075,   // Microsoft Azure
+  31898,  // Oracle Cloud
+  63949,  // Akamai / Linode
+  13335,  // Cloudflare
+  51167,  // Contabo
+  36352,  // ColoCrossing
+  8100,   // QuadraNet
+  40676,  // Psychz Networks
+  46844,  // Sharktech
+  35916,  // Multacom
+  21859,  // Zenlayer
+  54574,  // DMIT Cloud Services
+  25820,  // IT7 Networks (BandwagonHost)
+  53667,  // FranTech Solutions (BuyVM)
+  136787, // Packethub / Surfshark DC
+  212238, // Datacamp / CDNext
+]);
+
+const RESIDENTIAL_ASN_ORG_RE = /\b(HKT|PCCW|HKBN|Hong Kong Broadband|HGC|SmarTone|HiNet|Chunghwa Telecom|Data Communication Business Group|Taiwan Mobile|Far EasTone|Comcast|AT&T|Verizon|Charter|Spectrum|Cox Communications|KDDI|SoftBank|OCN|So-net|Korea Telecom|KT Corp|SK Broadband|LG Uplus|SingNet|Singtel|StarHub|British Telecom|Virgin Media|Deutsche Telekom|Vodafone|Orange|Free SAS|Bell Canada|Rogers|Telstra|Optus)\b/i;
+
+const DATACENTER_ASN_ORG_RE = /\b(Black Mesa|Choopa|Vultr|Constant Company|DigitalOcean|Hetzner|M247|Datacamp|CDN77|OVH|Amazon|AWS|Google Cloud|Microsoft|Oracle|Linode|Akamai Connected Cloud|Cloudflare|Contabo|ColoCrossing|QuadraNet|Psychz|Sharktech|Multacom|Zenlayer|DMIT|IT7 Networks|FranTech|RackNerd|Spartan Host|GreenCloud|LeaseWeb|HostRoyale|Alibaba|Aliyun|Tencent Cloud|UCloud|Kamatera|Scaleway|UpCloud|Hivelocity|Hostinger)\b/i;
+
+export function classifyNodeReputation(
+  nodeName: string,
+  asn: number | null | undefined,
+  asnOrg: string | null | undefined,
+): { reputationTier: ReputationTier; reason: string } {
+  const org = typeof asnOrg === "string" ? asnOrg.trim() : "";
+  if (typeof asn === "number" && KNOWN_DATACENTER_ASNS.has(asn)) {
+    return { reputationTier: "datacenter_hosting", reason: `ASN.mmdb AS${asn} (${org || "known hosting"}) is a datacenter/hosting provider` };
+  }
+  if (org && DATACENTER_ASN_ORG_RE.test(org)) {
+    return { reputationTier: "datacenter_hosting", reason: `ASN.mmdb org '${org}'${asn ? ` (AS${asn})` : ""} matched datacenter/cloud hosting` };
+  }
+  if (typeof asn === "number" && KNOWN_RESIDENTIAL_ASNS.has(asn)) {
+    return { reputationTier: "residential_isp", reason: `ASN.mmdb AS${asn} (${org || "verified ISP"}) is a residential/broadband ISP` };
+  }
+  if (org && RESIDENTIAL_ASN_ORG_RE.test(org)) {
+    return { reputationTier: "residential_isp", reason: `ASN.mmdb org '${org}'${asn ? ` (AS${asn})` : ""} matched broadband/consumer ISP` };
+  }
+  if (RESIDENTIAL_NODE_RE.test(nodeName)) {
+    return { reputationTier: "residential_isp", reason: `Node label indicates residential/ISP line${asn ? ` (AS${asn} ${org})` : ""}` };
+  }
+  if (org && /\b(Telecom|Communications|Broadband|Cable|Mobile|Cellular|ISP|Telefonica)\b/i.test(org)) {
+    return { reputationTier: "standard_isp", reason: `ASN.mmdb org '${org}'${asn ? ` (AS${asn})` : ""} appears to be a telecom carrier` };
+  }
+  if (/\b(datacenter|hosting|vps|cloud|机房|专线|BGP)\b/i.test(nodeName)) {
+    return { reputationTier: "datacenter_hosting", reason: "Node label indicates datacenter/BGP hosting" };
+  }
+  return { reputationTier: "unknown", reason: asn ? `ASN.mmdb AS${asn} (${org || "unclassified"})` : "No exit ASN metadata available" };
+}
 
 export const DEFAULT_IP_CHECK_PROBES = [
   "whatismyip.com",
@@ -505,26 +599,110 @@ export async function expandPolicyRecipe(
     };
   }
 
-  throw new Error(`Unknown recipe '${recipeName}'. Supported recipes: service_egress, tun_safe_guard, cloudflare_human_friendly.`);
+  if (recipeName === "browser_privacy_shield") {
+    const quicPolicy = String(spec.quic_policy ?? "reject_domains");
+    if (!["reject_domains", "reject_all", "off"].includes(quicPolicy)) {
+      throw new Error("browser_privacy_shield quic_policy must be 'reject_domains', 'reject_all', or 'off'.");
+    }
+    const blockWebrtcStun = spec.block_webrtc_stun !== false;
+    const rules: string[] = [];
+    const seen = new Set<string>();
+    const push = (r: string) => { if (!seen.has(r)) { seen.add(r); rules.push(r); } };
+
+    if (quicPolicy === "reject_all") {
+      push("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
+    } else if (quicPolicy === "reject_domains") {
+      const geo: GeoSiteIndex | undefined = await loadGeoSite(out.paths.root);
+      const rawGeosites: string[] = Array.isArray(spec.quic_geosites)
+        ? spec.quic_geosites.map((s: unknown) => String(s ?? "").trim().toLowerCase()).filter(Boolean)
+        : [];
+      for (const gs of rawGeosites) {
+        const canonical = SERVICE_ALIASES[gs] ?? gs;
+        if (!/^[a-z0-9!@_-]{2,64}$/.test(canonical)) throw new Error(`Invalid geosite '${gs}' in quic_geosites.`);
+        if (geo && !geo.categories.has(canonical.split("@")[0])) {
+          throw new Error(`GEOSITE category '${canonical}' in quic_geosites does not exist in local geosite.dat.`);
+        }
+        push(`AND,((NETWORK,UDP),(DST-PORT,443),(GEOSITE,${canonical})),REJECT`);
+      }
+      const rawDomains: string[] = Array.isArray(spec.quic_domains)
+        ? spec.quic_domains.map((d: unknown) => String(d ?? "").trim().toLowerCase().replace(/^\+\./, "").replace(/^\./, "")).filter(Boolean)
+        : (rawGeosites.length === 0 ? ["chatgpt.com", "openai.com", "claude.ai", "challenges.cloudflare.com"] : []);
+      for (const dom of rawDomains) {
+        if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$/.test(dom)) {
+          throw new Error(`Invalid domain '${dom}' in quic_domains.`);
+        }
+        push(`AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,${dom})),REJECT`);
+      }
+    }
+
+    if (blockWebrtcStun) {
+      const ports: number[] = Array.isArray(spec.stun_ports) && spec.stun_ports.length > 0
+        ? spec.stun_ports.map((p: unknown) => Number(p))
+        : [3478, 5349, 19302];
+      for (const pt of ports) {
+        if (!Number.isInteger(pt) || pt < 1 || pt > 65535) throw new Error(`Invalid STUN port '${String(pt)}'.`);
+        push(`AND,((NETWORK,UDP),(DST-PORT,${pt})),REJECT`);
+      }
+    }
+
+    if (rules.length === 0) {
+      throw new Error("browser_privacy_shield produced zero rules; enable quic_policy or block_webrtc_stun.");
+    }
+
+    const changes: Record<string, any>[] = [
+      {
+        companion: "rules",
+        action: "prepend_rules",
+        rules,
+      },
+    ];
+    if (spec.prefer_ipv4_dns === true) {
+      changes.push({
+        companion: "merge",
+        action: "configure_dns",
+        preserve_provider_dns: true,
+        dns: { ipv6: false },
+      });
+    }
+    return {
+      changes,
+      label: `recipe:browser_privacy_shield (quic=${quicPolicy}, webrtc_stun=${blockWebrtcStun}, ${rules.length} compound rules)`,
+    };
+  }
+
+  throw new Error(`Unknown recipe '${recipeName}'. Supported recipes: service_egress, tun_safe_guard, cloudflare_human_friendly, browser_privacy_shield.`);
 }
 
 function canonicalizeRuleType(rawType: string): string {
   const t = rawType.toUpperCase().replace(/[\s-]+/g, "");
   if (t === "IPCIDR6") return "IPCIDR";
+  if (["AND", "OR", "NOT", "LOGIC"].includes(t)) return "LOGIC";
   return t;
 }
 
+function canonicalizeLogicPayload(op: string, payload: string): string {
+  const norm = payload.trim().toLowerCase().replace(/\s+/g, " ");
+  const upperOp = op.toUpperCase().replace(/[\s-]+/g, "");
+  if (upperOp === "AND") return norm.replace(/\)\s*,\s*\(/g, ") and (");
+  if (upperOp === "OR") return norm.replace(/\)\s*,\s*\(/g, ") or (");
+  if (upperOp === "NOT" && !norm.startsWith("(!") && !norm.startsWith("not ")) return `(!${norm})`;
+  return norm;
+}
+
 function normalizeRuleSignature(raw: string): string {
-  const parts = raw.trim().split(/\s*,\s*/);
+  const parts = splitTopLevelRule(raw.trim());
   if (parts.length < 2) return raw.trim();
   const t = canonicalizeRuleType(parts[0]);
   if (t === "MATCH") return `MATCH||${parts[1]}`;
+  if (t === "LOGIC") return `LOGIC|${canonicalizeLogicPayload(parts[0], parts[1] ?? "")}|${parts[2] ?? ""}`;
   return `${t}|${(parts[1] ?? "").toLowerCase()}|${parts[2] ?? ""}`;
 }
 
 function normalizeRuntimeRuleSignature(r: any): string {
-  const t = canonicalizeRuleType(String(r?.type ?? ""));
+  const rawType = String(r?.type ?? "");
+  const t = canonicalizeRuleType(rawType);
   if (t === "MATCH") return `MATCH||${r?.proxy ?? ""}`;
+  if (t === "LOGIC") return `LOGIC|${canonicalizeLogicPayload(rawType, String(r?.payload ?? ""))}|${r?.proxy ?? ""}`;
   return `${t}|${String(r?.payload ?? "").toLowerCase()}|${r?.proxy ?? ""}`;
 }
 

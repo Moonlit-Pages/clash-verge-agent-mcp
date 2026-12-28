@@ -6,7 +6,7 @@
 
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
-> **适用版本：1.3.0（正式生产版 GA，遵循 SemVer 1.x 稳定契约）**。100% 纯 Node.js ESM（零 Python 依赖），已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面、完整 MCP `tools`(32) / `resources`(4) / `prompts`(3) 协议、统一结构化错误信封以及 Windows Defender 零误报安全规范；内置 Official MCP Registry (`server.json`)、Smithery (`smithery.yaml`) 与 Glama (`glama.json`) 上架清单，支持 [`SETUP.md`](SETUP.md) 一句话交给 Agent 自动安装。部署前请先阅读[安全边界](#安全边界)与 [`SECURITY.md`](SECURITY.md)。
+> **适用版本：1.4.0（正式生产版 GA，遵循 SemVer 1.x 稳定契约）**。100% 纯 Node.js ESM（零 Python 依赖），已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面、完整 MCP `tools`(33) / `resources`(4) / `prompts`(3) 协议、统一结构化错误信封以及 Windows Defender 零误报安全规范；内置 Official MCP Registry (`server.json`)、Smithery (`smithery.yaml`) 与 Glama (`glama.json`) 上架清单，支持 [`SETUP.md`](SETUP.md) 一句话交给 Agent 自动安装。部署前请先阅读[安全边界](#安全边界)与 [`SECURITY.md`](SECURITY.md)。
 
 ## 它能做什么
 
@@ -21,7 +21,7 @@
 
 ## 安全边界
 
-| 层面 | 1.3.0 的行为 |
+| 层面 | 1.4.0 的行为 |
 |---|---|
 | 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile、限定配套项（`rules` / `proxies` / `groups` / `merge`）及 `configure_tun_posture` 下的受控 TUN 块（`strict-route`、`route-exclude-address`、`stack` 等两阶段备份/回滚）；不改订阅 URL。 |
 | 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
@@ -83,7 +83,7 @@ corepack pnpm test
 
 未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
 
-**发布前验证结果（2026-12-29）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，24/24 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、MCP `tools`（32 个工具）/ `resources`（4 个只读 URI）/ `prompts`（3 个引导工作流）、`select_fastest_proxy`（按正则并发测速展示 Top 5 候选、经确认切换并可选受控排空 `drain_domains`）、`upsert_ruleset` / `remove_ruleset`（仅允许公开 `https://` 与 `./ruleset/` 沙箱的第三方 `.mrs` / `.yaml` 规则集跨层原子挂载）、`configure_tun_posture`（`strict-route` / `route-exclude-address` 等 TUN 姿态两阶段持久化与一键回滚）、`audit_captcha_friction` + `cloudflare_human_friendly`、`audit_ip_leak`、`selector_snapshot`、统一结构化错误信封、`--doctor` 与 `--print-mcp-config` CLI、`check:hygiene` 防 ClickFix 门禁、`Country.mmdb` + `ASN.mmdb` + `.mrs` 二进制规则集穿透与 Windows Named Pipe 零配置发现。
+**发布前验证结果（2026-12-29）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，25/25 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、MCP `tools`（33 个工具）/ `resources`（4 个只读 URI）/ `prompts`（3 个引导工作流）、`select_optimal_proxy`（融合 `ASN.mmdb` 家宽 ISP vs 数据中心机房托管商信誉评分 + 实时并发延迟择优）、`AND`/`OR`/`NOT`（`Logic`）三值逻辑复合规则引擎与 `DST-PORT`/`NETWORK` QUIC 诊断、`browser_privacy_shield`（浏览器 QUIC UDP 443 与 WebRTC STUN 复合防泄漏配方）、`select_fastest_proxy`、`upsert_ruleset` HTTPS 规则集沙箱、`configure_tun_posture`、`audit_captcha_friction` + `cloudflare_human_friendly`、`audit_ip_leak`、`selector_snapshot`、统一结构化错误信封、`--doctor` 与 `--print-mcp-config` CLI、`check:hygiene` 防 ClickFix 门禁、`Country.mmdb` + `ASN.mmdb` + `.mrs` 二进制规则集穿透与 Windows Named Pipe 零配置发现。
 
 ## 接入 MCP 客户端
 
@@ -119,7 +119,7 @@ corepack pnpm test
 | `CLASH_VERGE_UNIX_SOCKET` | 可选，Unix socket 的绝对路径；用于支持该控制方式的系统。 |
 | `CLASH_VERGE_ADAPTER_MODE` / `CLASH_VERGE_ADAPTER_BIN` | 可选重载模式：默认 `none`（仅写盘）；设为 `mihomo-reload` 启用内置控制器平滑热重载；设为 `app-confirm` 调用 `CLASH_VERGE_ADAPTER_BIN` 外部适配器。 |
 
-Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入（可用 `node dist/cli.js --print-mcp-config` 自动生成零密钥正斜杠配置），并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 32 个工具，且只读调用 `get_status` / `list_profiles`（或终端运行 `node dist/cli.js --doctor`）能成功。
+Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入（可用 `node dist/cli.js --print-mcp-config` 自动生成零密钥正斜杠配置），并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 33 个工具，且只读调用 `get_status` / `list_profiles`（或终端运行 `node dist/cli.js --doctor`）能成功。
 
 ## 推荐工作流
 
@@ -138,7 +138,7 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 
 ## 工具、资源与提示模板一览
 
-共 32 个工具、4 个只读 MCP Resources（`clash-verge://status`、`clash-verge://profiles`、`clash-verge://companions/audit`、`clash-verge://backups`）与 3 个引导式 MCP Prompts（`route-services`、`diagnose-domain`、`heal-after-update`）。完整契约见[工具契约](docs/TOOLS.md)。
+共 33 个工具、4 个只读 MCP Resources（`clash-verge://status`、`clash-verge://profiles`、`clash-verge://companions/audit`、`clash-verge://backups`）与 3 个引导式 MCP Prompts（`route-services`、`diagnose-domain`、`heal-after-update`）。完整契约见[工具契约](docs/TOOLS.md)。
 
 | 工具 | 作用 | 性质 |
 |---|---|---|
@@ -151,6 +151,7 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 | `rollback_change` | 原子恢复指定已应用的单文件或 Bundle 备份（可选同步热恢复） | 破坏性、需确认 |
 | `set_proxy` | 切换一个已有显式 Selector | 影响共享选择器、需确认 |
 | `select_fastest_proxy` | 受控单组并发测速择优：支持 `filter_regex`（如仅测 `🇺🇸\|家宽`），默认 `dry_run:true` 返回 Top 5 候选与离线节点；确认后切换并可选配合 `drain_domains` 窄范围刷新旧连接池 | `dry_run:false` 时需确认 |
+| `select_optimal_proxy` | 基于 `ASN.mmdb` 信誉评分（自动区分真实宽带 ISP 与机房托管 Hosting ASN，识别国内 IEPL 中转入口）与实测延迟的多维择优，支持 `balanced`/`residential`/`lowest_latency` | `dry_run:false` 时需确认 |
 | `set_mode` | 临时切换 `rule` / `direct` | 影响运行时路由、需确认 |
 | `set_network_switch` | 备份并写入 `system_proxy` / `tun` 开关 | 仅写 App 开关、需确认 |
 | `configure_tun_posture` | 两阶段受控管理 `config.yaml` 的 TUN 深度隐私参数（`strict-route`、`route-exclude-address` 局域网排除、`stack`、`mtu`），支持 `inspect` / `preview` / `apply` / `rollback` | `apply`/`rollback` 需确认 |

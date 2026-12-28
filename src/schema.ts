@@ -27,6 +27,21 @@ export function serializeConfig(data: Record<string, any>, proto?: string): stri
 }
 const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+export function splitTopLevelRule(rule: string): string[] {
+  const parts: string[] = [];
+  let cur = "";
+  let depth = 0;
+  for (let i = 0; i < rule.length; i++) {
+    const ch = rule[i];
+    if (ch === "(") { depth++; cur += ch; }
+    else if (ch === ")") { if (depth > 0) depth--; cur += ch; }
+    else if (ch === "," && depth === 0) { parts.push(cur.trim()); cur = ""; }
+    else cur += ch;
+  }
+  parts.push(cur.trim());
+  return parts;
+}
+
 export interface Finding { code: string; level: string; message: string; path?: string; }
 const nonGlobalModes = new Set(["rule", "direct"]);
 const groupTypes = new Set(["select", "url-test", "fallback", "load-balance", "relay"]);
@@ -144,7 +159,7 @@ export function validateConfig(data: Record<string, any>): Finding[] {
   const localDomains = new Set<string>();
   for (const rule of data.rules ?? []) {
     if (typeof rule !== "string") { fail("INVALID_RULE", "Rules must be Clash policy strings."); continue; }
-    const parts = rule.trim().split(/\s*,\s*/);
+    const parts = splitTopLevelRule(rule.trim());
     if (parts.length < 2 || parts.some((p) => !p)) { fail("INVALID_RULE", "A rule needs a type, payload, and destination."); continue; }
     const type = parts[0].toUpperCase();
     const isMatch = type === "MATCH";
@@ -154,7 +169,14 @@ export function validateConfig(data: Record<string, any>): Finding[] {
     if (destination === "REJECT" || destination === "REJECT-DROP") warning("BLOCK_RULE", "Block rules are preserved as-is and need scope review.");
     const expected = { "DOMAIN": 3, "DOMAIN-SUFFIX": 3, "DOMAIN-KEYWORD": 3, "DOMAIN-REGEX": 3, "DOMAIN-WILDCARD": 3, "IP-CIDR": 3, "IP-CIDR6": 3, "IP-SUFFIX": 3, "IP-ASN": 3, "GEOIP": 3, "GEOSITE": 3, "PROCESS-NAME": 3, "PROCESS-PATH": 3, "PROCESS-NAME-REGEX": 3, "PROCESS-PATH-REGEX": 3, "DST-PORT": 3, "SRC-PORT": 3, "SRC-IP-CIDR": 3, "IN-PORT": 3, "NETWORK": 3, "DSCP": 3, "RULE-SET": 3, "MATCH": 2, "AND": 3, "OR": 3, "NOT": 3 } as Record<string, number>;
     if (!(type in expected) || parts.length < expected[type]) { fail("RULE_FORMAT", "Unrecognized or incomplete rule syntax; use the target core version's syntax.", `rules[${data.rules.indexOf(rule)}]`); continue; }
-    if (["AND", "OR", "NOT"].includes(type)) { warning("NESTED_RULE", "Nested rule syntax is left to the core deep-test; check its specificity and side effects.", `rules[${data.rules.indexOf(rule)}]`); continue; }
+    if (["AND", "OR", "NOT"].includes(type)) {
+      if (!["DIRECT", "REJECT", "REJECT-DROP", "PASS"].includes(destination) && !policy.includes(destination)) {
+        fail("UNKNOWN_RULE_TARGET", "Undeclared destination.", `rules[${data.rules.indexOf(rule)}]`);
+      } else {
+        warning("NESTED_RULE", "Nested rule syntax is left to the core deep-test; check its specificity and side effects.", `rules[${data.rules.indexOf(rule)}]`);
+      }
+      continue;
+    }
     if (["IP-CIDR", "IP-CIDR6", "SRC-IP-CIDR"].includes(type) && isIP(payload.split("/")[0]) === 0) fail("INVALID_CIDR", "CIDR rule has a non-IP prefix.");
     if (["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD", "DOMAIN-REGEX"].includes(type) && (!payload || /[\s\/]/.test(payload))) fail("INVALID_DOMAIN", "Domain rule payload is empty or illegal.");
     if (type === "DOMAIN" && !isDomain(payload)) fail("INVALID_DOMAIN", "DOMAIN payload is not a hostname.", `rules[${data.rules.indexOf(rule)}]`);

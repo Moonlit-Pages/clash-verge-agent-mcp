@@ -1554,3 +1554,118 @@ test("v1.3.0: select_fastest_proxy (dry_run Top5 + filter_regex + scoped drain),
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v1.4.0: select_optimal_proxy (ASN.mmdb ISP vs Datacenter scoring + latency), compound AND/OR/NOT Logic rule penetration, and browser_privacy_shield QUIC/STUN recipe",async()=>{
+  const f=await fixture();
+  let optServer;
+  try {
+    // Seed ASN.mmdb where 203.x.x.x -> AS46997 Black Mesa Corporation (datacenter hosting)
+    const dcAsnRec=mmdbMap([["autonomous_system_number",mmdbUint32(46997)],["autonomous_system_organization",mmdbStr("Black Mesa Corporation")]]);
+    const usCountryRec=mmdbMap([["country",mmdbMap([["iso_code",mmdbStr("US")]])]]);
+    await writeFile(path.join(f.root,"ASN.mmdb"),makeIpv4MmdbFixture("GeoLite2-ASN",203,dcAsnRec));
+    await writeFile(path.join(f.root,"Country.mmdb"),makeIpv4MmdbFixture("GeoLite2-Country",203,usCountryRec));
+
+    const mainCfg=`mode: rule\nmixed-port: 18997\ndns:\n  enable: true\n  nameserver:\n    - 223.5.5.5\nproxies:\n  - { name: "US-FastDC", type: socks5, server: 203.0.113.10, port: 1080 }\n  - { name: "HK-08(家宽)", type: socks5, server: 198.51.100.20, port: 1081 }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: ["US-FastDC", "HK-08(家宽)", DIRECT] }\nrules:\n  - 'MATCH,Proxy'\n`;
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),mainCfg);
+    await writeFile(path.join(f.root,"profiles","M-rules.yaml"),"prepend: []\nappend: []\ndelete: []\n");
+    await writeFile(path.join(f.root,"profiles","M-merge.yaml"),"# merge\n\n");
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: Sub\n    file: L-main.yaml\n    option:\n      rules: M-rules\n      merge: M-merge\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-merge\n    type: merge\n    file: M-merge.yaml\n`);
+
+    let currentProxy="US-FastDC";
+    optServer=http.createServer(async(req,res)=>{
+      const chunks=[]; for await(const c of req) chunks.push(c);
+      let body; try{body=JSON.parse(Buffer.concat(chunks).toString("utf8"));}catch{}
+      const u=new URL(req.url,"http://localhost");
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/proxies"&&req.method==="GET"){
+        return res.end(JSON.stringify({proxies:{Proxy:{name:"Proxy",type:"Selector",now:currentProxy,all:["US-FastDC","HK-08(家宽)","DIRECT"]}}}));
+      }
+      if(u.pathname==="/proxies/Proxy"&&req.method==="GET"){
+        return res.end(JSON.stringify({name:"Proxy",type:"Selector",now:currentProxy,all:["US-FastDC","HK-08(家宽)","DIRECT"]}));
+      }
+      if(u.pathname==="/proxies/Proxy"&&req.method==="PUT"){
+        currentProxy=body.name; return res.end("{}");
+      }
+      if(u.pathname==="/group/Proxy/delay"){
+        // US-FastDC has slightly lower ping (45ms) than HK-08(家宽) (60ms), but US-FastDC is AS46997 datacenter hosting!
+        return res.end(JSON.stringify({"US-FastDC":45,"HK-08(家宽)":60}));
+      }
+      if(u.pathname==="/rules"){
+        return res.end(JSON.stringify({rules:[
+          {index:0,type:"Logic",payload:"((NETWORK,UDP) AND (DST-PORT,443) AND (DOMAIN-SUFFIX,chatgpt.example.test))",proxy:"REJECT",extra:{disabled:false}},
+          {index:1,type:"OR",payload:"((DST-PORT,3478),(DST-PORT,19302))",proxy:"REJECT",extra:{disabled:false}},
+          {index:2,type:"NOT",payload:"((NETWORK,UDP))",proxy:"Proxy",extra:{disabled:false}},
+          {index:3,type:"DomainSuffix",payload:"chatgpt.example.test",proxy:"Proxy",extra:{disabled:false}},
+          {index:4,type:"Match",payload:"",proxy:"Proxy",extra:{disabled:false}},
+        ]}));
+      }
+      if(u.pathname==="/dns/query"){
+        return res.end(JSON.stringify({Status:0,Answer:[{name:"chatgpt.example.test.",type:1,TTL:60,data:"198.51.100.5"}]}));
+      }
+      if(u.pathname==="/configs") return res.end(JSON.stringify({mode:"rule",ipv6:false,"mixed-port":18997}));
+      res.end("{}");
+    });
+    await new Promise(r=>optServer.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${optServer.address().port}`;
+
+    // 1. select_optimal_proxy: balanced/residential prefers HK-08(家宽) (60ms residential_isp) over US-FastDC (45ms AS46997 datacenter_hosting)
+    const optBal=await tool(f.v,"select_optimal_proxy",{group:"Proxy",prefer:"balanced",dry_run:true});
+    assert.equal(optBal.recommended.name,"HK-08(家宽)",JSON.stringify(optBal));
+    assert.equal(optBal.recommended.reputationTier,"residential_isp");
+    const dcEntry=optBal.top5.find(x=>x.name==="US-FastDC");
+    assert.equal(dcEntry.reputationTier,"datacenter_hosting");
+    assert.equal(dcEntry.asn,46997);
+
+    // lowest_latency prefers US-FastDC (45ms)
+    const optLow=await tool(f.v,"select_optimal_proxy",{group:"Proxy",prefer:"lowest_latency",dry_run:true});
+    assert.equal(optLow.recommended.name,"US-FastDC");
+
+    // Apply optimal switch with confirm
+    const optSw=await tool(f.v,"select_optimal_proxy",{group:"Proxy",prefer:"residential",dry_run:false,confirm:"prefer residential ISP"});
+    assert.equal(optSw.selected,"HK-08(家宽)");
+    assert.equal(currentProxy,"HK-08(家宽)");
+
+    // 2. Compound AND/OR/NOT (Logic) rule simulation in inspect_rules & audit_routing
+    // 2a. When network & dst_port are omitted, Kleene 3-valued logic prevents UDP QUIC rule (#0) and NOT((NETWORK,UDP)) (#2) from misfiring!
+    const plainDom=await tool(f.v,"inspect_rules",{domain:"api.chatgpt.example.test"});
+    assert.equal(plainDom.firstMatch.index,3,JSON.stringify(plainDom.firstMatch));
+    assert.equal(plainDom.firstMatch.proxy,"Proxy");
+
+    // 2b. QUIC HTTP/3 trace (network="udp", dst_port=443) hits Logic rule #0 -> REJECT
+    const quicDom=await tool(f.v,"inspect_rules",{domain:"api.chatgpt.example.test",network:"udp",dst_port:443});
+    assert.equal(quicDom.firstMatch.index,0,JSON.stringify(quicDom.firstMatch));
+    assert.equal(quicDom.firstMatch.proxy,"REJECT");
+
+    // 2c. WebRTC STUN UDP 19302 hits OR rule #1 -> REJECT
+    const stunHit=await tool(f.v,"inspect_rules",{network:"udp",dst_port:19302});
+    assert.equal(stunHit.firstMatch.index,1,JSON.stringify(stunHit.firstMatch));
+
+    // 2d. TCP 443 hits NOT((NETWORK,UDP)) rule #2 -> Proxy
+    const tcpHit=await tool(f.v,"inspect_rules",{domain:"api.chatgpt.example.test",network:"tcp",dst_port:443});
+    assert.equal(tcpHit.firstMatch.index,2,JSON.stringify(tcpHit.firstMatch));
+
+    // 2e. audit_routing with network="udp", dst_port=443 diagnoses QUIC rejection
+    const audQuic=await tool(f.v,"audit_routing",{domains:["api.chatgpt.example.test"],network:"udp",dst_port:443});
+    assert.equal(audQuic.results[0].target,"REJECT",JSON.stringify(audQuic));
+
+    // 3. browser_privacy_shield recipe passes real verge-mihomo -t validation!
+    const shieldPrev=await tool(f.v,"preview_change",{
+      recipe:"browser_privacy_shield",
+      recipe_spec:{
+        quic_policy:"reject_domains",
+        quic_domains:["chatgpt.example.test","youtube.example.test"],
+        block_webrtc_stun:true,
+        prefer_ipv4_dns:true,
+      },
+    });
+    assert.equal(shieldPrev.valid,true,JSON.stringify(shieldPrev));
+    const shieldApp=await tool(f.v,"apply_change",{preview_id:shieldPrev.preview_id,confirm_preview:shieldPrev.confirm_preview});
+    assert.equal(shieldApp.ok,true,JSON.stringify(shieldApp));
+    const savedShieldRules=parseConfig(await readFile(path.join(f.root,"profiles","M-rules.yaml"),"utf8")).data;
+    assert.ok(savedShieldRules.prepend.includes("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,chatgpt.example.test)),REJECT"));
+    assert.ok(savedShieldRules.prepend.includes("AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT"));
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(optServer) await new Promise(r=>optServer.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});

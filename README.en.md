@@ -6,7 +6,7 @@
 
 A review-first, local `stdio` **Model Context Protocol (MCP)** server for **Clash Verge Rev / Mihomo**. It strictly separates **configuration review** from **live network mutation**: validate with the real `mihomo -t` core, preview redacted diffs, confirm with single-use cryptographic tokens, and roll back atomically.
 
-> **Version: 1.3.0 (General Availability — SemVer 1.x Stable Contract)**. 100% pure Node.js ESM (zero Python dependencies). Verified on Node.js ≥ 22 with real `mihomo -t` validation, Windows Named Pipe / Unix Domain Socket / Loopback HTTP transports, full MCP `tools` (32) + `resources` (4) + `prompts` (3), Official MCP Registry (`server.json`) / Smithery (`smithery.yaml`) / Glama (`glama.json`) manifests, and Windows Defender (`MpCmdRun`) zero-false-positive compliance. See [`SECURITY.md`](SECURITY.md) for the formal threat model.
+> **Version: 1.4.0 (General Availability — SemVer 1.x Stable Contract)**. 100% pure Node.js ESM (zero Python dependencies). Verified on Node.js ≥ 22 with real `mihomo -t` validation, Windows Named Pipe / Unix Domain Socket / Loopback HTTP transports, full MCP `tools` (33) + `resources` (4) + `prompts` (3), Official MCP Registry (`server.json`) / Smithery (`smithery.yaml`) / Glama (`glama.json`) manifests, and Windows Defender (`MpCmdRun`) zero-false-positive compliance. See [`SECURITY.md`](SECURITY.md) for the formal threat model.
 
 ---
 
@@ -29,7 +29,7 @@ A review-first, local `stdio` **Model Context Protocol (MCP)** server for **Clas
 
 ## Safety & Privacy Boundaries
 
-| Layer | v1.3.0 Guarantee |
+| Layer | v1.4.0 Guarantee |
 |---|---|
 | **Editable Targets** | Only manifest-registered local profiles and `rules` / `proxies` / `groups` / `merge` companions. Never overwrites subscription URLs or Clash Verge's own `clash-verge.yaml`. |
 | **Two-Phase Commit** | `preview_change` is dry-run only; `apply_change` requires single-use `preview_id` + `confirm_preview` and verifies SHA-256 against concurrent edits. |
@@ -79,15 +79,15 @@ node dist/cli.js --doctor
 
 ---
 
-## Tools (32), Resources (4) & Prompts (3)
+## Tools (33), Resources (4) & Prompts (3)
 
 | Category | Tools |
 |---|---|
 | **Read & Inventory** | `get_status`, `list_profiles`, `read_config`, `subscription_quota`, `compare_profiles`, `adapter_status` |
-| **Validate, Preview, Apply & Rollback** | `validate_config`, `preview_change` (single / `changes[]` bundle / `upsert_ruleset` & `remove_ruleset` HTTPS `./ruleset/` sandbox / `service_egress`, `tun_safe_guard` & `cloudflare_human_friendly` recipes), `apply_change`, `rollback_change`, `list_backups` |
-| **Geodata, Rule Penetration & Drift Audit** | `inspect_geodata` (`geosite.dat` / `geoip.dat` / `Country.mmdb` / `ASN.mmdb`), `inspect_rules` (with `.mrs` v1 binary `RULE-SET` & `IP-ASN`), `audit_routing` (batch trace), `audit_ip_leak`, `audit_captcha_friction` (Cloudflare Turnstile split-egress & residential ISP node auditor), `diff_runtime`, `audit_companions` |
+| **Validate, Preview, Apply & Rollback** | `validate_config`, `preview_change` (single / `changes[]` bundle / `upsert_ruleset` & `remove_ruleset` HTTPS `./ruleset/` sandbox / `service_egress`, `tun_safe_guard`, `cloudflare_human_friendly` & `browser_privacy_shield` QUIC/WebRTC recipes), `apply_change`, `rollback_change`, `list_backups` |
+| **Geodata, Compound Rule Penetration & Drift Audit** | `inspect_geodata` (`geosite.dat` / `geoip.dat` / `Country.mmdb` / `ASN.mmdb`), `inspect_rules` (Kleene 3-valued `AND`/`OR`/`NOT` `Logic`, `NETWORK`, `DST-PORT`, `.mrs` v1 binary `RULE-SET` & `IP-ASN`), `audit_routing` (batch trace with optional `network`/`dst_port` QUIC simulation), `audit_ip_leak`, `audit_captcha_friction`, `diff_runtime`, `audit_companions` |
 | **Live Telemetry & Verification** | `query_dns`, `test_delay`, `verify_route` (loopback `mixed-port` probe + `/connections` correlation), `inspect_runtime_metrics` (`/traffic` + `/memory` + top processes), `read_logs` (file & live `/logs` stream) |
-| **Guarded Runtime & TUN Posture Controls** | `set_proxy`, `select_fastest_proxy` (concurrent latency ranking + `filter_regex` + `dry_run` Top 5 + optional scoped `drain_domains`), `selector_snapshot` (named runtime presets), `set_mode` (`rule` / `direct` temporary), `set_network_switch`, `configure_tun_posture` (2-phase backup/rollback for `strict-route`, `route-exclude-address`, `stack`, `mtu`), `inspect_connections` (read / single `close_id` / scoped `drain_domains`), `flush_dns_cache` (`fakeip` / `dns` / `both`), `update_subscription` |
+| **Guarded Runtime & TUN Posture Controls** | `set_proxy`, `select_fastest_proxy`, `select_optimal_proxy` (ASN.mmdb ISP vs Datacenter Hosting reputation + live latency optimizer), `selector_snapshot` (named runtime presets), `set_mode` (`rule` / `direct` temporary), `set_network_switch`, `configure_tun_posture` (2-phase backup/rollback for `strict-route`, `route-exclude-address`, `stack`, `mtu`), `inspect_connections`, `flush_dns_cache`, `update_subscription` |
 
 - **MCP Resources**: `clash-verge://status`, `clash-verge://profiles`, `clash-verge://companions/audit`, `clash-verge://backups`
 - **MCP Prompts**: `route-services`, `diagnose-domain`, `heal-after-update`

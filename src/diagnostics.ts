@@ -7,6 +7,8 @@ import { clip, hash, type Vault } from "./safety.js";
 import { parseConfig, serializeConfig, object } from "./schema.js";
 import { MihomoClient } from "./client.js";
 import { isLoopback, redact, redactText } from "./redact.js";
+import { classifyNodeReputation, RESIDENTIAL_NODE_RE, type ReputationTier } from "./recipes.js";
+import { extractMmdbSummary, loadMmdb, lookupMmdbIp } from "./mmdb_mrs.js";
 
 export interface ControllerTarget {
   controller?: string;
@@ -795,12 +797,15 @@ export async function handleSelectFastestProxy(out: Vault, v: Record<string, any
     throw new Error("select_fastest_proxy matched zero candidate members in this Selector (check filter_regex).");
   }
 
-  const alive: Array<{ name: string; delayMs: number }> = [];
+  const alive: Array<{ name: string; delayMs: number; isResidential: boolean }> = [];
   const deadNodes: string[] = [];
   for (const n of candidatePool) {
     const d = rawDelays[n];
-    if (typeof d === "number" && Number.isFinite(d) && d > 0) alive.push({ name: n, delayMs: d });
-    else deadNodes.push(n);
+    if (typeof d === "number" && Number.isFinite(d) && d > 0) {
+      alive.push({ name: n, delayMs: d, isResidential: RESIDENTIAL_NODE_RE.test(n) });
+    } else {
+      deadNodes.push(n);
+    }
   }
   alive.sort((a, b) => a.delayMs - b.delayMs || a.name.localeCompare(b.name));
 
@@ -874,6 +879,236 @@ export async function handleSelectFastestProxy(out: Vault, v: Record<string, any
     delayMs: best.delayMs,
     testedCount: candidatePool.length,
     top5: alive.slice(0, 5),
+    deadNodes,
+    ...(drained ? { drainedConnections: drained } : { closedConnections: false }),
+    liveApplied: true,
+  };
+}
+
+const OVERSEAS_LABEL_RE = /🇭🇰|香港|\bHK\b|🇺🇸|美国|\bUS\b|🇹🇼|台湾|\bTW\b|🇯🇵|日本|\bJP\b|🇸🇬|新加坡|狮城|\bSG\b|🇬🇧|英国|\bUK\b|🇩🇪|德国|\bDE\b|🇰🇷|韩国|\bKR\b/i;
+
+export async function handleSelectOptimalProxy(out: Vault, v: Record<string, any>, signal?: AbortSignal) {
+  const groupName = String(v.group ?? "").trim();
+  if (!groupName || groupName === "GLOBAL") {
+    throw new Error("POLICY_REJECTED: select_optimal_proxy requires a named non-GLOBAL Selector group.");
+  }
+  const prefer = String(v.prefer ?? "balanced");
+  if (!["balanced", "residential", "lowest_latency"].includes(prefer)) {
+    throw new Error("select_optimal_proxy prefer must be 'balanced', 'residential', or 'lowest_latency'.");
+  }
+  const dryRun = v.dry_run !== false && !v.confirm;
+  if (!dryRun && !v.confirm) {
+    throw new Error("CONFIRMATION_REQUIRED: switching to the optimal node requires confirm (or pass dry_run:true to preview scored candidates).");
+  }
+  const testUrl = typeof v.url === "string" && v.url.trim() ? v.url.trim() : "https://www.gstatic.com/generate_204";
+  let parsedUrl: URL;
+  try { parsedUrl = new URL(testUrl); } catch { throw new Error("Invalid healthcheck URL."); }
+  if (!["http:", "https:"].includes(parsedUrl.protocol) || parsedUrl.username || parsedUrl.password || isLoopback(parsedUrl.hostname)) {
+    throw new Error("Healthcheck URL must be an unauthenticated public http(s) endpoint.");
+  }
+  const timeout = Math.max(300, Math.min(15000, Math.trunc(v.timeout ?? 4000)));
+  let filterRe: RegExp | null = null;
+  if (typeof v.filter_regex === "string" && v.filter_regex.trim()) {
+    try { filterRe = new RegExp(v.filter_regex); } catch { throw new Error("Invalid filter_regex."); }
+  }
+
+  const [{ client }, asnMmdb, countryMmdb, idx] = await Promise.all([
+    resolveControllerClient(out, v, signal, timeout + 4000),
+    loadMmdb(out.paths.root, "asn"),
+    loadMmdb(out.paths.root, "country"),
+    out.profileIndex().catch(() => ({ items: [] as any[], current: undefined })),
+  ]);
+
+  // Build in-memory nodeName -> serverHost map from active profile (never emitted in response)
+  const serverByNode = new Map<string, string>();
+  const activeUid = (typeof v.profile === "string" && /^[A-Za-z0-9_-]{1,96}$/.test(v.profile) ? v.profile : idx.current);
+  if (activeUid) {
+    const hostProj = await out.readProject(activeUid).catch(() => undefined);
+    const hostItem = idx.items.find((i: any) => i.uid === activeUid);
+    const proxiesComp = hostItem?.option?.proxies
+      ? await out.relatedProfile(hostItem.option.proxies).catch(() => undefined)
+      : undefined;
+    const allProxyObjs = [
+      ...(Array.isArray(hostProj?.data?.proxies) ? hostProj!.data.proxies : []),
+      ...(Array.isArray(proxiesComp?.data?.prepend) ? proxiesComp!.data.prepend : []),
+      ...(Array.isArray(proxiesComp?.data?.append) ? proxiesComp!.data.append : []),
+    ];
+    for (const p of allProxyObjs) {
+      if (typeof p?.name === "string" && typeof p?.server === "string" && p.server.trim()) {
+        serverByNode.set(p.name, p.server.trim());
+      }
+    }
+  }
+
+  const proxiesResp = await client.get("/proxies");
+  const proxiesMap = object(proxiesResp?.proxies);
+  const grp = proxiesMap[groupName];
+  if (!grp || grp.type !== "Selector" || !Array.isArray(grp.all)) {
+    throw new Error(`Group '${groupName}' is not an explicit Selector group in the live controller.`);
+  }
+
+  const rawDelays = object(await client.get(`/group/${encodeURIComponent(groupName)}/delay?url=${encodeURIComponent(testUrl)}&timeout=${timeout}`));
+  const candidatePool: string[] = grp.all.filter((n: string) => {
+    if (["DIRECT", "REJECT", "REJECT-DROP", "PASS"].includes(n)) return false;
+    return filterRe ? filterRe.test(n) : true;
+  });
+  if (candidatePool.length === 0) {
+    throw new Error("select_optimal_proxy matched zero candidate members in this Selector (check filter_regex).");
+  }
+
+  const exitIpsInput = object(v.exit_ips);
+  const aliveRaw: Array<{ name: string; delayMs: number }> = [];
+  const deadNodes: string[] = [];
+  for (const n of candidatePool) {
+    const d = rawDelays[n];
+    if (typeof d === "number" && Number.isFinite(d) && d > 0) aliveRaw.push({ name: n, delayMs: d });
+    else deadNodes.push(n);
+  }
+
+  if (aliveRaw.length === 0) {
+    return {
+      ok: false,
+      dryRun,
+      prefer,
+      group: groupName,
+      previous: grp.now ?? null,
+      testedCount: candidatePool.length,
+      mmdbAvailable: { asn: Boolean(asnMmdb), country: Boolean(countryMmdb) },
+      top5: [],
+      deadNodes,
+      liveApplied: false,
+      note: "All candidate nodes timed out or failed latency probe; selector was left unchanged.",
+    };
+  }
+
+  // Deduplicated DNS resolution for non-IP server hosts when ASN.mmdb is present
+  const resolvedHostIps = new Map<string, string | null>();
+  if ((asnMmdb || countryMmdb) && v.resolve_server_dns !== false) {
+    const uniqueDomains = new Set<string>();
+    for (const item of aliveRaw) {
+      if (typeof exitIpsInput[item.name] === "string" && isIP(exitIpsInput[item.name]) > 0) continue;
+      const srv = serverByNode.get(item.name);
+      if (srv && isIP(srv) === 0 && !isLoopback(srv)) uniqueDomains.add(srv.toLowerCase());
+    }
+    for (const dom of [...uniqueDomains].slice(0, 20)) {
+      try {
+        const r = await client.get(`/dns/query?name=${encodeURIComponent(dom)}&type=A`);
+        const firstA = (Array.isArray(r?.Answer) ? r.Answer : []).find((a: any) => a?.type === 1 && typeof a?.data === "string" && isIP(a.data) === 4);
+        resolvedHostIps.set(dom, firstA ? firstA.data : null);
+      } catch {
+        resolvedHostIps.set(dom, null);
+      }
+    }
+  }
+
+  const bonusTable: Record<string, Record<ReputationTier, number>> = {
+    lowest_latency: { residential_isp: 0, standard_isp: 0, unknown: 0, datacenter_hosting: 0 },
+    balanced: { residential_isp: 90, standard_isp: 35, unknown: 0, datacenter_hosting: -60 },
+    residential: { residential_isp: 220, standard_isp: 80, unknown: 0, datacenter_hosting: -150 },
+  };
+
+  const scored = aliveRaw.map((item) => {
+    const explicitExit = typeof exitIpsInput[item.name] === "string" && isIP(exitIpsInput[item.name]) > 0
+      ? exitIpsInput[item.name].trim()
+      : null;
+    const srv = serverByNode.get(item.name);
+    const lookupIp = explicitExit
+      || (srv && isIP(srv) > 0 ? srv : (srv ? resolvedHostIps.get(srv.toLowerCase()) ?? null : null));
+    const countryRec = lookupIp && countryMmdb ? lookupMmdbIp(countryMmdb, lookupIp) : null;
+    const asnRec = lookupIp && asnMmdb ? lookupMmdbIp(asnMmdb, lookupIp) : null;
+    const mmdbInfo = extractMmdbSummary(countryRec, asnRec);
+
+    const isTransitRelay = !explicitExit
+      && mmdbInfo.countryCode === "CN"
+      && OVERSEAS_LABEL_RE.test(item.name);
+
+    const effectiveAsn = isTransitRelay ? null : mmdbInfo.asn;
+    const effectiveOrg = isTransitRelay ? null : mmdbInfo.asnOrg;
+    const effectiveCountry = isTransitRelay ? null : mmdbInfo.countryCode;
+
+    const rep = classifyNodeReputation(item.name, effectiveAsn, effectiveOrg);
+    const tierBonus = bonusTable[prefer][rep.reputationTier];
+    const score = Math.round(1000 - item.delayMs + tierBonus);
+
+    return {
+      name: item.name,
+      delayMs: item.delayMs,
+      score,
+      reputationTier: rep.reputationTier,
+      reputationReason: isTransitRelay ? `${rep.reason} (CN transit/IEPL entry detected)` : rep.reason,
+      asn: effectiveAsn,
+      asnOrg: effectiveOrg,
+      countryCode: effectiveCountry,
+      transitRelayEntry: isTransitRelay,
+    };
+  });
+
+  scored.sort((a, b) => b.score - a.score || a.delayMs - b.delayMs || a.name.localeCompare(b.name));
+  const best = scored[0];
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      prefer,
+      group: groupName,
+      current: grp.now ?? null,
+      recommended: best,
+      testedCount: candidatePool.length,
+      mmdbAvailable: { asn: Boolean(asnMmdb), country: Boolean(countryMmdb) },
+      top5: scored.slice(0, 5),
+      deadNodes,
+      liveApplied: false,
+      note: "Dry-run ASN reputation + latency scoring complete. Call again with dry_run:false and confirm to switch.",
+    };
+  }
+
+  const previous = grp.now ?? null;
+  if (previous !== best.name) {
+    await client.put(`/proxies/${encodeURIComponent(groupName)}`, { name: best.name });
+  }
+  const verifyNow = (await client.get(`/proxies/${encodeURIComponent(groupName)}`))?.now;
+  if (verifyNow !== best.name) throw new Error("Controller did not confirm selector switch.");
+
+  let drained: { domains: string[]; closedCount: number } | undefined;
+  if (Array.isArray(v.drain_domains) && v.drain_domains.length > 0) {
+    if (v.drain_domains.length > 5) throw new Error("SCOPED_DRAIN_LIMIT: drain_domains accepts at most 5 concrete domain suffixes.");
+    const suffixes = v.drain_domains.map((d: unknown) => {
+      const clean = ensurePublicHostname(String(d ?? "").replace(/^\+\./, "").replace(/^\./, ""));
+      if (!clean.includes(".")) throw new Error(`Invalid drain domain '${String(d)}'.`);
+      return clean;
+    });
+    const maxClose = Math.max(1, Math.min(50, Math.trunc(v.max_close ?? 25)));
+    const snap = await client.get("/connections").catch(() => ({ connections: [] }));
+    const matching = (Array.isArray(snap?.connections) ? snap.connections : []).filter((c: any) => {
+      const h = String(c?.metadata?.host || c?.metadata?.sniffHost || "").toLowerCase().replace(/\.$/, "");
+      return Boolean(h) && suffixes.some((suf) => h === suf || h.endsWith(`.${suf}`));
+    }).slice(0, maxClose);
+    let closedCount = 0;
+    for (const conn of matching) {
+      if (typeof conn?.id === "string" && /^[a-zA-Z0-9_-]{4,160}$/.test(conn.id)) {
+        await client.delete(`/connections/${encodeURIComponent(conn.id)}`).catch(() => null);
+        closedCount++;
+      }
+    }
+    drained = { domains: suffixes, closedCount };
+  }
+
+  return {
+    ok: true,
+    dryRun: false,
+    prefer,
+    group: groupName,
+    previous,
+    selected: best.name,
+    delayMs: best.delayMs,
+    score: best.score,
+    reputationTier: best.reputationTier,
+    asn: best.asn,
+    asnOrg: best.asnOrg,
+    testedCount: candidatePool.length,
+    mmdbAvailable: { asn: Boolean(asnMmdb), country: Boolean(countryMmdb) },
+    top5: scored.slice(0, 5),
     deadNodes,
     ...(drained ? { drainedConnections: drained } : { closedConnections: false }),
     liveApplied: true,

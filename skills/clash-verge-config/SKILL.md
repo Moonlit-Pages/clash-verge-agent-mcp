@@ -26,6 +26,7 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `rollback_change` | **破坏性、用户确认**；已应用备份及票据，保护之后的手改 |
 | `set_proxy` | **可能影响共享选择器的其他流量**；只切明确 Selector，检查旧连接 |
 | `select_fastest_proxy` | 受控单组并发测速择优：支持 `filter_regex`（如仅挑 `🇺🇸\|家宽`），默认 `dry_run:true` 返回 Top 5 候选与离线节点列表；经用户 `confirm` 后切换，可选配合 `drain_domains` 仅刷新指定业务域名连接池 |
+| `select_optimal_proxy` | 基于 `ASN.mmdb` 信誉评分（自动区分真实宽带 ISP 与机房托管 Hosting ASN）+ 实时延迟的多维择优；支持 `prefer:"balanced"\|"residential"\|"lowest_latency"`、`dry_run:true` 与受控 `confirm` 切换 |
 | `set_mode` | **临时影响全部规则**；仅 rule/direct，global 被拒绝 |
 | `set_network_switch` | **系统级捕获、用户确认**；只保存 verge 开关，不能代用户点 UI接管理权限 |
 | `configure_tun_posture` | **两阶段备份/回滚**管理 `config.yaml` 的 TUN 姿态（`strict_route`、`route_exclude_address`、`stack`、`mtu`）；`inspect` 只读，`preview` 出票据，`apply`/`rollback` 需确认 |
