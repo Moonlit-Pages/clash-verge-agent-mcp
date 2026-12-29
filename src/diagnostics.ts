@@ -10,6 +10,7 @@ import { isLoopback, redact, redactText } from "./redact.js";
 import { classifyNodeReputation, RESIDENTIAL_NODE_RE, type ReputationTier } from "./recipes.js";
 import { extractMmdbSummary, loadMmdb, lookupMmdbIp } from "./mmdb_mrs.js";
 import { readClientRuntimeConfigs, resolveItemAbsolutePath } from "./drivers.js";
+import { evaluateQuickProxySecurityGrade, recordProbeSamples } from "./reliability.js";
 
 export interface ControllerTarget {
   controller?: string;
@@ -153,11 +154,19 @@ export async function handleTestDelay(out: Vault, v: Record<string, any>, signal
   const isGroup = Array.isArray(entry.all);
   const kind = v.kind && v.kind !== "auto" ? v.kind : (isGroup ? "group" : "proxy");
   const qs = `url=${encodeURIComponent(testUrl)}&timeout=${timeout}`;
+  const idxForLedger = await out.profileIndex().catch(() => ({ current: undefined as string | undefined }));
+  const profUid = (typeof v.profile === "string" && v.profile.trim()) ? v.profile.trim() : idxForLedger.current;
   if (kind === "group") {
-    const delays = await client.get(`/group/${encodeURIComponent(target)}/delay?${qs}`);
-    return { target, kind: "group", groupType: entry.type ?? null, now: entry.now ?? null, url: testUrl, timeout, delays: object(delays) };
+    const delays = object(await client.get(`/group/${encodeURIComponent(target)}/delay?${qs}`));
+    const recordSamples: Record<string, number> = {};
+    for (const m of (Array.isArray(entry.all) ? entry.all : Object.keys(delays))) {
+      if (typeof m === "string") recordSamples[m] = typeof delays[m] === "number" ? delays[m] : 0;
+    }
+    await recordProbeSamples(out, profUid, recordSamples);
+    return { target, kind: "group", groupType: entry.type ?? null, now: entry.now ?? null, url: testUrl, timeout, delays };
   }
   const single = await client.get(`/proxies/${encodeURIComponent(target)}/delay?${qs}`);
+  await recordProbeSamples(out, profUid, { [target]: typeof single?.delay === "number" ? single.delay : 0 });
   return { target, kind: "proxy", proxyType: entry.type ?? null, url: testUrl, timeout, delay: single?.delay ?? null };
 }
 
@@ -805,14 +814,18 @@ export async function handleSelectFastestProxy(out: Vault, v: Record<string, any
 
   const alive: Array<{ name: string; delayMs: number; isResidential: boolean }> = [];
   const deadNodes: string[] = [];
+  const fastSampleRecord: Record<string, number> = {};
   for (const n of candidatePool) {
     const d = rawDelays[n];
+    fastSampleRecord[n] = typeof d === "number" && Number.isFinite(d) && d > 0 ? d : 0;
     if (typeof d === "number" && Number.isFinite(d) && d > 0) {
       alive.push({ name: n, delayMs: d, isResidential: RESIDENTIAL_NODE_RE.test(n) });
     } else {
       deadNodes.push(n);
     }
   }
+  const fastIdx = await out.profileIndex().catch(() => ({ current: undefined as string | undefined }));
+  await recordProbeSamples(out, (typeof v.profile === "string" && v.profile.trim()) ? v.profile.trim() : fastIdx.current, fastSampleRecord);
   alive.sort((a, b) => a.delayMs - b.delayMs || a.name.localeCompare(b.name));
 
   if (alive.length === 0) {
@@ -1006,23 +1019,31 @@ export async function handleSelectOptimalProxy(out: Vault, v: Record<string, any
     out.profileIndex().catch(() => ({ items: [] as any[], current: undefined })),
   ]);
 
-  // Build in-memory nodeName -> serverHost map from active profile (never emitted in response)
+  // Build in-memory nodeName -> serverHost & proxyObj map from active profile (never emitted in response)
   const serverByNode = new Map<string, string>();
+  const proxyObjByNode = new Map<string, Record<string, any>>();
+  let globalClientFingerprint: string | null = null;
   const activeUid = (typeof v.profile === "string" && /^[A-Za-z0-9_-]{1,96}$/.test(v.profile) ? v.profile : idx.current);
   if (activeUid) {
     const hostProj = await out.readProject(activeUid).catch(() => undefined);
     const hostItem = idx.items.find((i: any) => i.uid === activeUid);
-    const proxiesComp = hostItem?.option?.proxies
-      ? await out.relatedProfile(hostItem.option.proxies).catch(() => undefined)
-      : undefined;
+    const [proxiesComp, mergeComp] = await Promise.all([
+      hostItem?.option?.proxies ? out.relatedProfile(hostItem.option.proxies).catch(() => undefined) : Promise.resolve(undefined),
+      hostItem?.option?.merge ? out.relatedProfile(hostItem.option.merge).catch(() => undefined) : Promise.resolve(undefined),
+    ]);
+    const gFp = mergeComp?.data?.["global-client-fingerprint"] ?? hostProj?.data?.["global-client-fingerprint"];
+    if (typeof gFp === "string" && gFp.trim()) globalClientFingerprint = gFp.trim();
     const allProxyObjs = [
       ...(Array.isArray(hostProj?.data?.proxies) ? hostProj!.data.proxies : []),
       ...(Array.isArray(proxiesComp?.data?.prepend) ? proxiesComp!.data.prepend : []),
       ...(Array.isArray(proxiesComp?.data?.append) ? proxiesComp!.data.append : []),
     ];
     for (const p of allProxyObjs) {
-      if (typeof p?.name === "string" && typeof p?.server === "string" && p.server.trim()) {
-        serverByNode.set(p.name, p.server.trim());
+      if (typeof p?.name === "string") {
+        proxyObjByNode.set(p.name, p);
+        if (typeof p?.server === "string" && p.server.trim()) {
+          serverByNode.set(p.name, p.server.trim());
+        }
       }
     }
   }
@@ -1069,11 +1090,14 @@ export async function handleSelectOptimalProxy(out: Vault, v: Record<string, any
   }
   const aliveRaw: Array<{ name: string; delayMs: number }> = [];
   const deadNodes: string[] = [];
+  const optSampleRecord: Record<string, number> = {};
   for (const n of candidatePool) {
     const d = rawDelays[n];
+    optSampleRecord[n] = typeof d === "number" && Number.isFinite(d) && d > 0 ? d : 0;
     if (typeof d === "number" && Number.isFinite(d) && d > 0) aliveRaw.push({ name: n, delayMs: d });
     else deadNodes.push(n);
   }
+  const reliabilityMap = await recordProbeSamples(out, activeUid, optSampleRecord);
 
   if (aliveRaw.length === 0) {
     return {
@@ -1117,8 +1141,13 @@ export async function handleSelectOptimalProxy(out: Vault, v: Record<string, any
     balanced: { residential_isp: 90, standard_isp: 35, unknown: 0, datacenter_hosting: -60 },
     residential: { residential_isp: 220, standard_isp: 80, unknown: 0, datacenter_hosting: -150 },
   };
+  const securityBonusTable: Record<string, Record<string, number>> = {
+    lowest_latency: { A: 0, B: 0, C: 0, F: 0 },
+    balanced: { A: 20, B: 0, C: -40, F: -300 },
+    residential: { A: 25, B: 0, C: -50, F: -320 },
+  };
 
-  const scored = aliveRaw.map((item) => {
+  const allScored = aliveRaw.map((item) => {
     const explicitExit = typeof exitIpsInput[item.name] === "string" && isIP(exitIpsInput[item.name]) > 0
       ? exitIpsInput[item.name].trim()
       : null;
@@ -1139,7 +1168,11 @@ export async function handleSelectOptimalProxy(out: Vault, v: Record<string, any
 
     const rep = classifyNodeReputation(item.name, effectiveAsn, effectiveOrg);
     const tierBonus = bonusTable[prefer][rep.reputationTier];
-    const score = Math.round(1000 - item.delayMs + tierBonus);
+    const secGrade = evaluateQuickProxySecurityGrade(proxyObjByNode.get(item.name), globalClientFingerprint);
+    const secBonus = securityBonusTable[prefer][secGrade] ?? 0;
+    const rel = reliabilityMap.get(item.name);
+    const relBonus = prefer === "lowest_latency" ? 0 : (rel?.stabilityBonus ?? 0);
+    const score = Math.round(1000 - item.delayMs + tierBonus + secBonus + relBonus);
 
     return {
       name: item.name,
@@ -1147,12 +1180,29 @@ export async function handleSelectOptimalProxy(out: Vault, v: Record<string, any
       score,
       reputationTier: rep.reputationTier,
       reputationReason: isTransitRelay ? `${rep.reason} (CN transit/IEPL entry detected)` : rep.reason,
+      securityGrade: secGrade,
+      reliability: rel
+        ? {
+            totalProbes: rel.totalProbes,
+            successRate: rel.successRate,
+            p95DelayMs: rel.p95DelayMs,
+            jitterMs: rel.jitterMs,
+            isFlapping: rel.isFlapping,
+          }
+        : null,
       asn: effectiveAsn,
       asnOrg: effectiveOrg,
       countryCode: effectiveCountry,
       transitRelayEntry: isTransitRelay,
     };
   });
+
+  const excludeInsecure = v.exclude_insecure_grade_f !== false && prefer !== "lowest_latency";
+  const safePool = excludeInsecure ? allScored.filter((s) => s.securityGrade !== "F") : allScored;
+  const excludedInsecureNodes = excludeInsecure && safePool.length > 0
+    ? allScored.filter((s) => s.securityGrade === "F").map((s) => s.name)
+    : [];
+  const scored = safePool.length > 0 ? safePool : allScored;
 
   scored.sort((a, b) => b.score - a.score || a.delayMs - b.delayMs || a.name.localeCompare(b.name));
   const best = scored[0];
@@ -1167,11 +1217,12 @@ export async function handleSelectOptimalProxy(out: Vault, v: Record<string, any
       recommended: best,
       testedCount: candidatePool.length,
       activeExitProbed,
+      ...(excludedInsecureNodes.length ? { excludedInsecureNodes } : {}),
       mmdbAvailable: { asn: Boolean(asnMmdb), country: Boolean(countryMmdb) },
       top5: scored.slice(0, 5),
       deadNodes,
       liveApplied: false,
-      note: "Dry-run ASN reputation + latency scoring complete. Call again with dry_run:false and confirm to switch.",
+      note: "Dry-run 4D scoring (latency + ASN reputation + security grade + historical reliability) complete. Call again with dry_run:false and confirm to switch.",
     };
   }
 

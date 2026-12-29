@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
 import { constants as fsConstants, existsSync } from "node:fs";
-import { access, chmod, lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, lstat, mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir, platform, tmpdir } from "node:os";
 import path from "node:path";
 import { redactText } from "./redact.js";
@@ -167,9 +167,20 @@ export class Vault {
     const bin = process.env.CLASH_VERGE_MIHOMO_BIN;
     if (!bin) return "not_configured";
     if (!path.isAbsolute(bin)) throw new Error("CLASH_VERGE_MIHOMO_BIN must be an absolute executable path.");
-    // Deep-test needs real geo lookups. Never pass provider credentials through stdout/stderr.
+    // Deep-test needs real geo lookups. Stage any local geodata from app root into agent-mcp-core so offline mihomo -t never stalls trying to download MMDB/geosite.dat!
     const dir = path.join(this.paths.root, "agent-mcp-core");
     await mkdir(dir, { recursive: true, mode: 0o700 });
+    for (const geoFile of ["Country.mmdb", "geoip.metadb", "ASN.mmdb", "geosite.dat", "geoip.dat"]) {
+      const srcGeo = path.join(this.paths.root, geoFile);
+      const dstGeo = path.join(dir, geoFile);
+      const srcSt = await stat(srcGeo).catch(() => null);
+      if (srcSt?.isFile()) {
+        const dstSt = await stat(dstGeo).catch(() => null);
+        if (!dstSt || dstSt.size !== srcSt.size || Math.abs(dstSt.mtimeMs - srcSt.mtimeMs) > 1000) {
+          await copyFile(srcGeo, dstGeo).catch(() => {});
+        }
+      }
+    }
     const file = path.join(dir, name);
     try {
       const serialized = serializeConfig(data);

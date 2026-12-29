@@ -1,6 +1,8 @@
-import { loadGeoSite, type GeoSiteIndex } from "./geodata.js";
+import { loadGeoIp, loadGeoSite, type GeoIpIndex, type GeoSiteIndex } from "./geodata.js";
+import { isLoopback } from "./redact.js";
 import type { Vault } from "./safety.js";
-import { splitTopLevelRule } from "./schema.js";
+import { object, splitTopLevelRule } from "./schema.js";
+import { isIP } from "node:net";
 
 export interface ServiceCatalogEntry {
   geosite: string;
@@ -670,7 +672,297 @@ export async function expandPolicyRecipe(
     };
   }
 
-  throw new Error(`Unknown recipe '${recipeName}'. Supported recipes: service_egress, tun_safe_guard, cloudflare_human_friendly, browser_privacy_shield.`);
+  if (recipeName === "multi_provider_federation") {
+    const idx = await out.profileIndex();
+    const hostUid = (typeof spec.profile === "string" && spec.profile.trim()) ? spec.profile.trim() : idx.current;
+    if (!hostUid) throw new Error("No current profile for multi_provider_federation.");
+    const hostItem = idx.items.find((i: any) => i.uid === hostUid);
+    if (!hostItem) throw new Error(`Host profile '${hostUid}' not found.`);
+
+    const fedName = String(spec.federation_group_name ?? "Federated-HA").trim();
+    const priName = String(spec.primary_group_name ?? `${fedName}-Primary`).trim();
+    const bakName = String(spec.backup_group_name ?? `${fedName}-Backup`).trim();
+    if (!fedName || new Set([fedName, priName, bakName]).size !== 3) {
+      throw new Error("federation_group_name, primary_group_name, and backup_group_name must be non-empty and distinct.");
+    }
+
+    const changes: Record<string, any>[] = [];
+    const backupNodeNames: string[] = [];
+    const backupBootstrapDomains = new Set<string>();
+
+    if (typeof spec.backup_profile === "string" && spec.backup_profile.trim()) {
+      const bakUid = spec.backup_profile.trim();
+      if (bakUid === hostUid) throw new Error("backup_profile must differ from the active primary profile.");
+      const bakItem = idx.items.find((i: any) => i.uid === bakUid && ["local", "remote"].includes(i.type));
+      if (!bakItem) throw new Error(`backup_profile '${bakUid}' is not a registered local or remote profile.`);
+      if (typeof hostItem.option?.proxies !== "string") {
+        throw new Error(`multi_provider_federation with backup_profile requires a 'proxies' companion linked on profile '${hostUid}'.`);
+      }
+
+      const [hostProj, bakProj] = await Promise.all([out.readProject(hostUid), out.readProject(bakUid)]);
+      const existingPrimaryNames = new Set<string>(
+        (Array.isArray(hostProj.data.proxies) ? hostProj.data.proxies : [])
+          .map((p: any) => p?.name)
+          .filter((n: unknown): n is string => typeof n === "string"),
+      );
+      let bakFilterRe: RegExp | null = null;
+      if (typeof spec.backup_filter_regex === "string" && spec.backup_filter_regex.trim()) {
+        try { bakFilterRe = new RegExp(spec.backup_filter_regex); } catch { throw new Error("Invalid backup_filter_regex."); }
+      }
+      const maxBackup = Math.max(1, Math.min(40, Math.trunc(spec.max_backup_nodes ?? 20)));
+      const rawBakProxies: any[] = Array.isArray(bakProj.data.proxies) ? bakProj.data.proxies : [];
+      for (const bp of rawBakProxies) {
+        if (!bp || typeof bp !== "object" || typeof bp.name !== "string" || !bp.name.trim()) continue;
+        if (bp["skip-cert-verify"] === true && spec.allow_insecure_backup !== true) continue;
+        if (bakFilterRe && !bakFilterRe.test(bp.name)) continue;
+        const importedName = existingPrimaryNames.has(bp.name) ? `[Backup] ${bp.name}` : bp.name;
+        const cloned = { ...bp, name: importedName };
+        changes.push({
+          companion: "proxies",
+          action: "upsert_proxy",
+          proxy_spec: cloned,
+        });
+        backupNodeNames.push(importedName);
+        if (typeof bp.server === "string" && bp.server.trim() && isIP(bp.server.trim()) === 0 && !isLoopback(bp.server.trim())) {
+          backupBootstrapDomains.add(bp.server.trim().toLowerCase());
+        }
+        if (backupNodeNames.length >= maxBackup) break;
+      }
+      if (backupNodeNames.length === 0) {
+        throw new Error("backup_profile yielded zero eligible nodes (check backup_filter_regex or skip-cert-verify filtering).");
+      }
+    }
+
+    // Primary tier group
+    const priSpec: Record<string, any> = {
+      name: priName,
+      type: spec.primary_group_type ?? "url-test",
+      ...(Array.isArray(spec.primary_proxies) && spec.primary_proxies.length ? { proxies: spec.primary_proxies } : {}),
+      ...(Array.isArray(spec.primary_providers) && spec.primary_providers.length ? { use: spec.primary_providers } : {}),
+      ...(typeof spec.primary_filter_regex === "string" && spec.primary_filter_regex.trim() ? { filter_regex: spec.primary_filter_regex.trim() } : {}),
+      url: "https://www.gstatic.com/generate_204",
+      interval: 180,
+      timeout: 4500,
+      lazy: false,
+    };
+    if (!priSpec.proxies && !priSpec.use && !priSpec.filter_regex) {
+      priSpec.filter_regex = "^(?!\\[Backup\\] ).+";
+      priSpec.exclude_filter = backupNodeNames.length
+        ? backupNodeNames.map((n) => `^${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`).join("|")
+        : undefined;
+    }
+    changes.push({ companion: "groups", action: "upsert_group", group_spec: priSpec });
+
+    // Backup tier group
+    const bakSpec: Record<string, any> = {
+      name: bakName,
+      type: spec.backup_group_type ?? "fallback",
+      ...(backupNodeNames.length
+        ? { proxies: backupNodeNames }
+        : {
+            ...(Array.isArray(spec.backup_proxies) && spec.backup_proxies.length ? { proxies: spec.backup_proxies } : {}),
+            ...(Array.isArray(spec.backup_providers) && spec.backup_providers.length ? { use: spec.backup_providers } : {}),
+            ...(typeof spec.backup_filter_regex === "string" && spec.backup_filter_regex.trim() ? { filter_regex: spec.backup_filter_regex.trim() } : {}),
+          }),
+      url: "https://www.gstatic.com/generate_204",
+      interval: 180,
+      timeout: 5000,
+      lazy: false,
+    };
+    if (!bakSpec.proxies && !bakSpec.use && !bakSpec.filter_regex) {
+      throw new Error("multi_provider_federation requires backup_profile, backup_proxies, backup_providers, or backup_filter_regex.");
+    }
+    changes.push({ companion: "groups", action: "upsert_group", group_spec: bakSpec });
+
+    // Top-level Federated-HA fallback group: automatically fails over from Primary -> Backup and auto-recovers!
+    changes.push({
+      companion: "groups",
+      action: "upsert_group",
+      group_spec: {
+        name: fedName,
+        type: "fallback",
+        proxies: [priName, bakName],
+        url: "https://www.gstatic.com/generate_204",
+        interval: typeof spec.interval === "number" ? spec.interval : 180,
+        timeout: 4500,
+        lazy: false,
+      },
+    });
+
+    if (Array.isArray(spec.route_domains) && spec.route_domains.length > 0) {
+      const domRules = spec.route_domains.map((d: unknown) => {
+        const clean = String(d ?? "").trim().toLowerCase().replace(/^\+\./, "").replace(/^\./, "");
+        if (!clean || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$/.test(clean)) {
+          throw new Error(`Invalid domain '${String(d)}' in route_domains.`);
+        }
+        return `DOMAIN-SUFFIX,${clean},${fedName}`;
+      });
+      changes.push({ companion: "rules", action: "prepend_rules", rules: domRules });
+    }
+
+    if (backupBootstrapDomains.size > 0 && typeof hostItem.option?.merge === "string") {
+      const policyAdd: Record<string, string[]> = {};
+      for (const d of backupBootstrapDomains) {
+        policyAdd[d] = ["9.9.9.9", "223.5.5.5"];
+      }
+      changes.push({
+        companion: "merge",
+        action: "configure_dns",
+        preserve_provider_dns: true,
+        dns: {
+          "nameserver-policy": policyAdd,
+        },
+      });
+    }
+
+    return {
+      changes,
+      label: `recipe:multi_provider_federation (${priName} -> ${bakName} via ${fedName})`,
+    };
+  }
+
+  if (recipeName === "travel_region_mode") {
+    const cc = String(spec.host_country ?? "ru").trim().toLowerCase();
+    if (!/^[a-z]{2}$/.test(cc)) {
+      throw new Error("travel_region_mode host_country must be a 2-letter ISO country code (e.g. 'ru', 'cn', 'tr', 'ae').");
+    }
+    const intlGroup = String(spec.international_group ?? "US-Fallback").trim();
+    const [geo, geoip]: [GeoSiteIndex | undefined, GeoIpIndex | undefined] = await Promise.all([
+      loadGeoSite(out.paths.root),
+      loadGeoIp(out.paths.root),
+    ]);
+
+    const changes: Record<string, any>[] = [];
+    const rules: string[] = [];
+    const seenRules = new Set<string>();
+    const pushRule = (r: string) => { if (!seenRules.has(r)) { seenRules.add(r); rules.push(r); } };
+
+    // Optional European low-latency relay + EU->US 2-hop chain (ideal for Russia/Middle-East when US direct is blocked)
+    if (typeof spec.eu_relay_filter_regex === "string" && spec.eu_relay_filter_regex.trim()) {
+      const euGroupName = String(spec.eu_relay_group_name ?? "EU-LowLatency").trim();
+      changes.push({
+        companion: "groups",
+        action: "upsert_group",
+        group_spec: {
+          name: euGroupName,
+          type: "url-test",
+          filter_regex: spec.eu_relay_filter_regex.trim(),
+          url: "https://www.gstatic.com/generate_204",
+          interval: 240,
+          timeout: 4500,
+          lazy: false,
+        },
+      });
+      if (typeof spec.us_via_eu_filter_regex === "string" && spec.us_via_eu_filter_regex.trim()) {
+        const chainedUsGroup = String(spec.us_via_eu_group_name ?? "US-via-EU").trim();
+        changes.push({
+          companion: "groups",
+          action: "upsert_group",
+          group_spec: {
+            name: chainedUsGroup,
+            type: "fallback",
+            filter_regex: spec.us_via_eu_filter_regex.trim(),
+            dialer_proxy: euGroupName,
+            url: "https://www.gstatic.com/generate_204",
+            interval: 240,
+            timeout: 5000,
+            lazy: false,
+          },
+        });
+      }
+    }
+
+    // Defeat DPI/TSPU QUIC UDP:443 blackholes when requested (default true for ru/cn/ir)
+    const blockQuic = spec.block_quic_udp443 !== undefined
+      ? Boolean(spec.block_quic_udp443)
+      : ["ru", "cn", "ir"].includes(cc);
+    if (blockQuic) {
+      pushRule("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
+    }
+
+    // Local host-country direct rules (prevents local banking/taxi/captive-portal geo-block 403s)
+    if (cc === "ru") {
+      if (geo?.categories.has("category-ru")) pushRule("GEOSITE,category-ru,DIRECT");
+      if (geo?.categories.has("yandex")) pushRule("GEOSITE,yandex,DIRECT");
+      for (const suf of ["ru", "xn--p1ai", "su", "yandex.ru", "yandex.net", "vk.com", "gosuslugi.ru", "sberbank.ru", "ozon.ru", "wildberries.ru"]) {
+        pushRule(`DOMAIN-SUFFIX,${suf},DIRECT`);
+      }
+    } else if (cc === "cn") {
+      if (geo?.categories.has("cn")) pushRule("GEOSITE,cn,DIRECT");
+      pushRule("DOMAIN-SUFFIX,cn,DIRECT");
+    } else {
+      if (geo?.categories.has(`category-${cc}`)) pushRule(`GEOSITE,category-${cc},DIRECT`);
+      else if (geo?.categories.has(cc)) pushRule(`GEOSITE,${cc},DIRECT`);
+      pushRule(`DOMAIN-SUFFIX,${cc},DIRECT`);
+    }
+    if (geoip?.categories.has(cc)) {
+      pushRule(`GEOIP,${cc},DIRECT,no-resolve`);
+    }
+
+    changes.push({
+      companion: "rules",
+      action: "prepend_rules",
+      rules,
+    });
+
+    // Host-country tuned anti-poisoning DNS (preserving provider entry nameserver-policy)
+    if (spec.configure_dns !== false) {
+      const localNs = cc === "ru"
+        ? ["https://common.dot.dns.yandex.net/dns-query", "https://dns.quad9.net/dns-query", "77.88.8.8"]
+        : cc === "cn"
+          ? ["https://doh.pub/dns-query", "https://dns.alidns.com/dns-query", "223.5.5.5"]
+          : ["https://dns.quad9.net/dns-query", "9.9.9.9"];
+      const bootstrapNs = cc === "ru"
+        ? ["77.88.8.8", "9.9.9.9", "223.5.5.5"]
+        : cc === "cn"
+          ? ["223.5.5.5", "119.29.29.29"]
+          : ["9.9.9.9", "223.5.5.5"];
+      const localPolicy: Record<string, any> = {
+        [`+.${cc}`]: localNs,
+        ...(cc === "ru" ? { "+.xn--p1ai": localNs, "+.yandex.ru": localNs } : {}),
+      };
+      if (cc === "ru" && geo?.categories.has("category-ru")) {
+        localPolicy["geosite:category-ru"] = localNs;
+      } else if (cc === "cn" && geo?.categories.has("cn")) {
+        localPolicy["geosite:cn"] = localNs;
+      }
+
+      changes.push({
+        companion: "merge",
+        action: "configure_dns",
+        preserve_provider_dns: true,
+        dns: {
+          enable: true,
+          ipv6: false,
+          "enhanced-mode": "fake-ip",
+          "fake-ip-range": "198.18.0.1/16",
+          "fake-ip-filter-mode": "blacklist",
+          "fake-ip-filter": DEFAULT_FAKE_IP_FILTER,
+          "use-hosts": true,
+          "respect-rules": false,
+          "default-nameserver": bootstrapNs,
+          nameserver: localNs,
+          fallback: [
+            `https://1.1.1.1/dns-query#${intlGroup}`,
+            `https://8.8.8.8/dns-query#${intlGroup}`,
+          ],
+          "fallback-filter": {
+            geoip: Boolean(geoip?.categories.has(cc)),
+            "geoip-code": cc.toUpperCase(),
+            ipcidr: ["240.0.0.0/4", "0.0.0.0/32"],
+          },
+          "nameserver-policy": localPolicy,
+        },
+      });
+    }
+
+    return {
+      changes,
+      label: `recipe:travel_region_mode (host_country=${cc.toUpperCase()}, intl_group=${intlGroup}, quic_block=${blockQuic})`,
+    };
+  }
+
+  throw new Error(`Unknown recipe '${recipeName}'. Supported recipes: service_egress, tun_safe_guard, cloudflare_human_friendly, browser_privacy_shield, multi_provider_federation, travel_region_mode.`);
 }
 
 function canonicalizeRuleType(rawType: string): string {

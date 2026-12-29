@@ -55,6 +55,7 @@ async function fixture(proxy) {
   await writeFile(path.join(root, "profiles.yaml"), manifest);
   await writeFile(path.join(root, "verge.yaml"), `enable_tun_mode: false\nenable_system_proxy: false\nwebdav_password: fake-verge-secret\n`);
   await writeFile(path.join(root, "config.yaml"), "webdav_password: fake\nexternal-controller: 0.0.0.0:12345\n");
+  await writeFile(path.join(root, "Country.mmdb"), makeIpv4MmdbFixture("GeoLite2-Country", 223, mmdbMap([["country", mmdbMap([["iso_code", mmdbStr("CN")]])]])));
   const v = new Vault(resolvePaths(root));
   process.env.CLASH_VERGE_CONTROLLER = proxy || "127.0.0.1:1";
   return { root, v, main, manifest, companion };
@@ -1273,7 +1274,7 @@ test("v1.0.0 GA: guarded selector_snapshot (save/list/restore/delete, GLOBAL rej
     const sec=await readFile(path.join(repo,"SECURITY.md"),"utf8");
     assert.equal(pkg.version,srv.version);
     assert.equal(srv.version,srv.packages[0].version);
-    assert.match(pkg.version,/^1\.\d+\.\d+$/);
+    assert.match(pkg.version,/^[12]\.\d+\.\d+$/);
     assert.match(sec,/Threat Model/);
     await assert.rejects(readFile(path.join(repo,"scripts","verifier.py")));
     await assert.rejects(readFile(path.join(repo,"adapters","loopback-probe.mjs")));
@@ -1963,6 +1964,7 @@ test("v1.7.0: export_policy_bundle (zero-credential provider DNS stripping & sem
     await mkdir(path.join(dstMpDir,"profiles"),{recursive:true});
     const hktAsnRec=mmdbMap([["autonomous_system_number",mmdbUint32(4760)],["autonomous_system_organization",mmdbStr("HKT Limited")]]);
     await writeFile(path.join(dstMpDir,"ASN.mmdb"),makeIpv4MmdbFixture("GeoLite2-ASN",119,hktAsnRec));
+    await writeFile(path.join(dstMpDir,"Country.mmdb"),makeIpv4MmdbFixture("GeoLite2-Country",223,mmdbMap([["country",mmdbMap([["iso_code",mmdbStr("CN")]])]])));
     const dstHost=`mode: rule\nmixed-port: 18997\ndns:\n  enable: true\n  nameserver:\n    - 119.29.29.29\n  nameserver-policy:\n    entry-b.other-provider.test: 119.29.29.29\nproxies:\n  - { name: "America-Premium-B1", type: socks5, server: 198.51.100.55, port: 1080 }\n  - { name: "HongKong-PCCW-B2", type: socks5, server: 119.237.88.10, port: 1081 }\nproxy-groups:\n  - { name: "🚀 节点选择", type: select, proxies: ["America-Premium-B1", "HongKong-PCCW-B2", DIRECT] }\nrules:\n  - 'MATCH,🚀 节点选择'\n`;
     await writeFile(path.join(dstMpDir,"profiles","mp_b.yaml"),dstHost);
     await writeFile(path.join(dstMpDir,"profile.yaml"),`current: mp_b\nitems:\n  - id: mp_b\n    name: AirportB\n    type: remote\n    override: []\n`);
@@ -2244,6 +2246,157 @@ test("v1.9.0: upsert_chained_proxy & remove_chained_proxy (native dialer-proxy 2
   } finally {
     delete process.env.CLASH_VERGE_CONTROLLER;
     if(deepLeakSrv) await new Promise(r=>deepLeakSrv.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});
+test("v2.0.0 GA: inspect_node_reliability + 4D select_optimal_proxy (penalizing flapping & excluding Grade-F MITM nodes), multi_provider_federation failover recipe, and travel_region_mode (Russia EU->US adaptation) with real mihomo -t",async()=>{
+  const f=await fixture();
+  let v2Srv;
+  try {
+    const primaryProfile=`mode: rule
+mixed-port: 18997
+dns:
+  enable: true
+  nameserver:
+    - 223.5.5.5
+  nameserver-policy:
+    cn-entry.primary-airport.test: 223.5.5.5
+proxies:
+  - { name: "🇩🇪DE-Frankfurt-01", type: ss, server: 198.51.100.40, port: 443, cipher: aes-256-gcm, password: p1 }
+  - { name: "🇺🇸US-Flapping-01", type: ss, server: 198.51.100.41, port: 443, cipher: aes-256-gcm, password: p2 }
+  - { name: "🇺🇸US-Stable-02", type: ss, server: 198.51.100.42, port: 443, cipher: aes-256-gcm, password: p3 }
+  - { name: "🇺🇸US-InsecureMITM-03", type: trojan, server: 198.51.100.43, port: 443, password: p4, skip-cert-verify: true }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: ["🇺🇸US-Flapping-01", "🇺🇸US-Stable-02", "🇺🇸US-InsecureMITM-03", "🇩🇪DE-Frankfurt-01", DIRECT] }
+rules:
+  - 'MATCH,Proxy'
+`;
+    const backupProfile=`mode: rule
+mixed-port: 18997
+proxies:
+  - { name: "🇳🇱NL-GlobalBackup-01", type: ss, server: eu-entry.global-backup.test, port: 443, cipher: aes-256-gcm, password: b1 }
+  - { name: "🇺🇸US-GlobalBackup-02", type: ss, server: us-entry.global-backup.test, port: 443, cipher: aes-256-gcm, password: b2 }
+  - { name: "Bad-Backup-SkipCert", type: trojan, server: bad.global-backup.test, port: 443, password: b3, skip-cert-verify: true }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: ["🇳🇱NL-GlobalBackup-01", "🇺🇸US-GlobalBackup-02", DIRECT] }
+rules:
+  - 'MATCH,Proxy'
+`;
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),primaryProfile);
+    await writeFile(path.join(f.root,"profiles","L-backup.yaml"),backupProfile);
+    await writeFile(path.join(f.root,"profiles","M-proxies.yaml"),"prepend: []\nappend: []\ndelete: []\n");
+    await writeFile(path.join(f.root,"profiles","M-groups.yaml"),"prepend: []\nappend: []\ndelete: []\n");
+    await writeFile(path.join(f.root,"profiles","M-merge.yaml"),"# merge\n\n");
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main
+items:
+  - uid: L-main
+    type: remote
+    name: ChinaPrimary
+    file: L-main.yaml
+    option:
+      proxies: M-proxies
+      groups: M-groups
+      rules: M-rules
+      merge: M-merge
+  - uid: L-backup
+    type: remote
+    name: GlobalBackup
+    file: L-backup.yaml
+  - uid: M-proxies
+    type: proxies
+    file: M-proxies.yaml
+  - uid: M-groups
+    type: groups
+    file: M-groups.yaml
+  - uid: M-rules
+    type: rules
+    file: M-rules.yaml
+  - uid: M-merge
+    type: merge
+    file: M-merge.yaml
+`);
+
+    // 1. Passive reliability ledger + 4D select_optimal_proxy
+    let probeRound=0;
+    v2Srv=http.createServer((req,res)=>{
+      const u=new URL(req.url,"http://localhost");
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/proxies") return res.end(JSON.stringify({proxies:{
+        Proxy:{name:"Proxy",type:"Selector",now:"🇺🇸US-Flapping-01",all:["🇺🇸US-Flapping-01","🇺🇸US-Stable-02","🇺🇸US-InsecureMITM-03","🇩🇪DE-Frankfurt-01"]},
+      }}));
+      if(u.pathname==="/group/Proxy/delay"){
+        probeRound++;
+        // Rounds 1-3: US-Flapping-01 times out (0); Round 4: US-Flapping-01 suddenly replies 48ms, US-Stable-02 consistently 62ms, US-InsecureMITM-03 30ms!
+        if(probeRound<=3){
+          return res.end(JSON.stringify({"🇺🇸US-Flapping-01":0,"🇺🇸US-Stable-02":62,"🇺🇸US-InsecureMITM-03":30,"🇩🇪DE-Frankfurt-01":40}));
+        }
+        return res.end(JSON.stringify({"🇺🇸US-Flapping-01":48,"🇺🇸US-Stable-02":62,"🇺🇸US-InsecureMITM-03":30,"🇩🇪DE-Frankfurt-01":40}));
+      }
+      if(u.pathname==="/configs") return res.end(JSON.stringify({mode:"rule",ipv6:false,"mixed-port":18997}));
+      res.end("{}");
+    });
+    await new Promise(r=>v2Srv.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${v2Srv.address().port}`;
+
+    // Accumulate 3 historical probe rounds via test_delay
+    await tool(f.v,"test_delay",{target:"Proxy",kind:"group"});
+    await tool(f.v,"test_delay",{target:"Proxy",kind:"group"});
+    await tool(f.v,"test_delay",{target:"Proxy",kind:"group"});
+
+    const rel=await tool(f.v,"inspect_node_reliability",{});
+    assert.equal(rel.trackedNodeCount,4,JSON.stringify(rel));
+    assert.ok(rel.flappingNodes.some(n=>n.name==="🇺🇸US-Flapping-01"));
+
+    // Round 4: 4D select_optimal_proxy filtered to ^🇺🇸US- excludes Grade-F US-InsecureMITM-03 (30ms) AND penalizes flapping US-Flapping-01 (48ms, 25% successRate), recommending US-Stable-02 (62ms, 100% successRate, Grade A)!
+    const opt4d=await tool(f.v,"select_optimal_proxy",{group:"Proxy",filter_regex:"^🇺🇸US-",prefer:"balanced",dry_run:true});
+    assert.deepEqual(opt4d.excludedInsecureNodes,["🇺🇸US-InsecureMITM-03"],JSON.stringify(opt4d));
+    assert.equal(opt4d.recommended.name,"🇺🇸US-Stable-02",JSON.stringify(opt4d));
+    assert.equal(opt4d.recommended.securityGrade,"A");
+    assert.equal(opt4d.recommended.reliability.successRate,1);
+
+    // 2. multi_provider_federation recipe: federates ChinaPrimary + GlobalBackup (auto-skipping Bad-Backup-SkipCert & bootstrapping backup DNS!)
+    const fedPrev=await tool(f.v,"preview_change",{
+      recipe:"multi_provider_federation",
+      recipe_spec:{
+        backup_profile:"L-backup",
+        federation_group_name:"Federated-HA",
+        route_domains:["chatgpt.example.test"],
+      },
+    });
+    assert.equal(fedPrev.valid,true,JSON.stringify(fedPrev));
+    const fedApp=await tool(f.v,"apply_change",{preview_id:fedPrev.preview_id,confirm_preview:fedPrev.confirm_preview});
+    assert.equal(fedApp.ok,true);
+    const savedProxies=parseConfig(await readFile(path.join(f.root,"profiles","M-proxies.yaml"),"utf8")).data;
+    assert.equal(savedProxies.prepend.length,2); // Bad-Backup-SkipCert excluded!
+    const savedMerge1=parseConfig(await readFile(path.join(f.root,"profiles","M-merge.yaml"),"utf8")).data;
+    assert.ok(savedMerge1.dns["nameserver-policy"]["eu-entry.global-backup.test"]);
+    assert.equal(savedMerge1.dns["nameserver-policy"]["cn-entry.primary-airport.test"],"223.5.5.5");
+
+    // 3. travel_region_mode recipe (Russia business trip: .ru/.рф local direct + Yandex/Quad9 bootstrap + EU->US 2-hop chain + QUIC UDP:443 block)
+    const ruPrev=await tool(f.v,"preview_change",{
+      recipe:"travel_region_mode",
+      recipe_spec:{
+        host_country:"ru",
+        international_group:"Federated-HA",
+        eu_relay_group_name:"EU-LowLatency",
+        eu_relay_filter_regex:"🇩🇪|🇳🇱",
+        us_via_eu_group_name:"US-via-EU",
+        us_via_eu_filter_regex:"^🇺🇸US-Stable",
+      },
+    });
+    assert.equal(ruPrev.valid,true,JSON.stringify(ruPrev));
+    const ruApp=await tool(f.v,"apply_change",{preview_id:ruPrev.preview_id,confirm_preview:ruPrev.confirm_preview});
+    assert.equal(ruApp.ok,true);
+    const savedRules=parseConfig(await readFile(path.join(f.root,"profiles","M-rules.yaml"),"utf8")).data;
+    assert.ok(savedRules.prepend.includes("DOMAIN-SUFFIX,ru,DIRECT"));
+    assert.ok(savedRules.prepend.includes("DOMAIN-SUFFIX,xn--p1ai,DIRECT"));
+    assert.ok(savedRules.prepend.includes("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"));
+    const savedGroups=parseConfig(await readFile(path.join(f.root,"profiles","M-groups.yaml"),"utf8")).data;
+    const usViaEu=savedGroups.prepend.find(g=>g.name==="US-via-EU");
+    assert.equal(usViaEu["dialer-proxy"],"EU-LowLatency");
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(v2Srv) await new Promise(r=>v2Srv.close(r));
     await rm(f.root,{recursive:true,force:true});
   }
 });

@@ -44,6 +44,7 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `audit_captcha_friction` | 只读；审计 Cloudflare Turnstile / CAPTCHA 验证框与网页主出口是否撕裂、双栈 IPv4/IPv6 是否漂移以及订阅中是否存在低风控家宽原生节点（只做合法网络路由一致性与 ISP 出口优选，不篡改浏览器指纹） |
 | `audit_proxy_security` | 只读脱敏；静态审计节点池是否存在 `skip-cert-verify:true` TLS 中间人风险、淘汰弱加密算法、uTLS 指纹缺失，以及当前活动组是否正在走高危节点 |
 | `diagnose_connection_stall` | 只读脱敏；融合实时节点测速、活跃连接表（单向 0 字节 QUIC UDP:443 黑洞、陈旧连接池）与内核错误日志，一键定位网页卡顿/断流根因 |
+| `inspect_node_reliability` | 查看或经 `confirm` 重置本地脱敏节点历史可靠性账本（`agent-reliability.json`），联动 `select_optimal_proxy` 实现“延迟 + ASN 信誉 + 防 MITM 安全等级 + 历史稳定性”四维择优 |
 | `compare_profiles` | 只读；对比两个 Profile 的节点地区分布、策略组差异及当前配套层迁移兼容性 |
 | `export_policy_bundle` | 只读脱敏；将当前配套层分流架构一键导出为零凭据可移植策略蓝图（剥离机场入口域名与密钥，泛化地区与家宽 ISP 语义槽位） |
 | `import_policy_bundle` | 写预审候选（需后续 `apply_change` 确认）；跨机/跨端自动结合目标订阅与 `ASN.mmdb` 重绑定节点槽位与主 Selector 名称并经 `mihomo -t` 校验 |
