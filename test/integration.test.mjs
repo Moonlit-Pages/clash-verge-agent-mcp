@@ -2501,3 +2501,87 @@ rules:
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v2.2.0: audit_process_egress detects P2P BitTorrent, domestic cloud-drive, OS updater & high-multiplier quota drains (stripping user directory paths) and generates valid PROCESS-NAME DIRECT offload preview",async()=>{
+  const f=await fixture();
+  let procSrv;
+  try {
+    let snapRound=0;
+    procSrv=http.createServer((req,res)=>{
+      const u=new URL(req.url,"http://localhost");
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/configs") return res.end(JSON.stringify({mode:"rule","find-process-mode":"strict","mixed-port":18997}));
+      if(u.pathname==="/connections"){
+        snapRound++;
+        const boost=snapRound>1?2097152:0; // +2MB delta on second sample
+        return res.end(JSON.stringify({connections:[
+          {
+            id:"c-p2p",
+            upload:52428800,
+            download:104857600+boost,
+            chains:["🇺🇸US-Premium | 2.0x","Proxy"],
+            rule:"Match",
+            rulePayload:"",
+            metadata:{processPath:"C:\\Users\\SecretUsername\\AppData\\Local\\qBittorrent\\qbittorrent.exe",host:"tracker.torrent.example.test"},
+          },
+          {
+            id:"c-domestic-cloud",
+            upload:10485760,
+            download:62914560,
+            chains:["Node-A","Proxy"],
+            rule:"Match",
+            rulePayload:"",
+            metadata:{processPath:"C:\\Users\\SecretUsername\\BaiduNetdisk\\BaiduNetdisk.exe",host:"d.pcs.baidu.example.test"},
+          },
+          {
+            id:"c-updater",
+            upload:1048576,
+            download:31457280,
+            chains:["Node-A","Proxy"],
+            rule:"Match",
+            rulePayload:"",
+            metadata:{process:"msedgeupdate.exe",host:"msedge.b.tlu.dl.delivery.mp.microsoft.com"},
+          },
+          {
+            id:"c-browser-legit",
+            upload:2097152,
+            download:15728640,
+            chains:["Node-A","Proxy"],
+            rule:"GeoSite",
+            rulePayload:"openai",
+            metadata:{processPath:"/Users/SecretMacUser/Applications/Google Chrome.app/Contents/MacOS/chrome",host:"chatgpt.com"},
+          },
+        ]}));
+      }
+      res.end("{}");
+    });
+    await new Promise(r=>procSrv.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${procSrv.address().port}`;
+
+    const audit=await tool(f.v,"audit_process_egress",{sample_ms:260});
+    const rawJson=JSON.stringify(audit);
+    // Strict privacy check: full user home paths ("SecretUsername" / "SecretMacUser") MUST NEVER leak!
+    assert.doesNotMatch(rawJson,/SecretUsername|SecretMacUser/);
+    assert.equal(audit.quotaDrainDetected,true,rawJson);
+    const vCodes=audit.vectors.map(v=>v.code);
+    assert.ok(vCodes.includes("P2P_BITTORRENT_OVER_PROXY"),JSON.stringify(vCodes));
+    assert.ok(vCodes.includes("DOMESTIC_APP_ROUTED_VIA_PROXY"),JSON.stringify(vCodes));
+    assert.ok(vCodes.includes("OS_UPDATER_OR_SYNC_QUOTA_DRAIN"),JSON.stringify(vCodes));
+    assert.ok(vCodes.includes("HIGH_MULTIPLIER_NODE_QUOTA_AMPLIFICATION"),JSON.stringify(vCodes));
+
+    // Browser ('chrome') must NOT be auto-offloaded to DIRECT, while qbittorrent.exe, BaiduNetdisk.exe & msedgeupdate.exe ARE!
+    assert.ok(audit.suggestedPreviewArgs);
+    const suggestedRules=audit.suggestedPreviewArgs.rules;
+    assert.ok(suggestedRules.includes("PROCESS-NAME,qbittorrent.exe,DIRECT"),JSON.stringify(suggestedRules));
+    assert.ok(suggestedRules.includes("PROCESS-NAME,BaiduNetdisk.exe,DIRECT"));
+    assert.ok(suggestedRules.includes("PROCESS-NAME,msedgeupdate.exe,DIRECT"));
+    assert.ok(!suggestedRules.some(r=>/chrome/i.test(r)));
+
+    // Verify suggestedPreviewArgs passes real verge-mihomo -t validation!
+    const pv=await tool(f.v,"preview_change",audit.suggestedPreviewArgs);
+    assert.equal(pv.valid,true,JSON.stringify(pv));
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(procSrv) await new Promise(r=>procSrv.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});

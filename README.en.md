@@ -6,7 +6,7 @@
 
 A review-first, local `stdio` **Model Context Protocol (MCP)** server for **Clash Verge Rev / Mihomo**. It strictly separates **configuration review** from **live network mutation**: validate with the real `mihomo -t` core, preview redacted diffs, confirm with single-use cryptographic tokens, and roll back atomically.
 
-> **Version: 2.1.0 (2.x Production GA — Backwards-Compatible with 1.x/2.0 Tool Contracts)**. 100% pure Node.js ESM (`npx -y clash-verge-agent-mcp`), featuring a unified **Multi-Client Profile Driver (Clash Verge Rev, Clash Nyanpasu, Mihomo Party & FlClash)** + **Read-Only LAN Gateway Mode (`CLASH_VERGE_ALLOW_LAN_READONLY=1` for OpenWrt & Android FlClash)**, **TikTok PC & Android `TTNet` Multi-Platform Auditor (`audit_tiktok_access` / `tiktok_multiplatform`)**, **Pre-Trip Travel Readiness Auditor (`audit_travel_readiness`)**, **4D `select_optimal_proxy` + Reliability Ledger**, and **Multi-Provider Failover Federation**. Verified on Node.js ≥ 22 with real `mihomo -t` validation, full MCP `tools` (42) + `resources` (4) + `prompts` (5), non-root `Dockerfile`, and Windows Defender (`MpCmdRun`) zero-false-positive compliance. See [`SECURITY.md`](SECURITY.md) for the formal threat model.
+> **Version: 2.2.0 (2.x Production GA — Backwards-Compatible with 1.x/2.0 Tool Contracts)**. 100% pure Node.js ESM (`npx -y clash-verge-agent-mcp`), featuring a unified **Multi-Client Profile Driver (Clash Verge Rev, Clash Nyanpasu, Mihomo Party & FlClash)** + **Read-Only LAN Gateway Mode (`CLASH_VERGE_ALLOW_LAN_READONLY=1`)**, **Per-Process Quota & Egress Profiler (`audit_process_egress`)**, **TikTok PC & Android `TTNet` Multi-Platform Auditor**, **Pre-Trip Travel Readiness Auditor**, **4D `select_optimal_proxy` + Reliability Ledger**, and **Multi-Provider Failover Federation**. Verified on Node.js ≥ 22 with real `mihomo -t` validation, full MCP `tools` (43) + `resources` (4) + `prompts` (5), non-root `Dockerfile`, and Windows Defender (`MpCmdRun`) zero-false-positive compliance. See [`SECURITY.md`](SECURITY.md) for the formal threat model.
 
 ---
 
@@ -29,7 +29,7 @@ A review-first, local `stdio` **Model Context Protocol (MCP)** server for **Clas
 
 ## Safety & Privacy Boundaries
 
-| Layer | v2.1.0 Guarantee |
+| Layer | v2.2.0 Guarantee |
 |---|---|
 | **Editable Targets** | Only manifest-registered local profiles and `rules` / `proxies` / `groups` / `merge` companions. Never overwrites subscription URLs or Clash Verge's own `clash-verge.yaml`. |
 | **Two-Phase Commit** | `preview_change` is dry-run only; `apply_change` requires single-use `preview_id` + `confirm_preview` and verifies SHA-256 against concurrent edits. |
@@ -79,13 +79,13 @@ node dist/cli.js --doctor
 
 ---
 
-## Tools (42), Resources (4) & Prompts (5)
+## Tools (43), Resources (4) & Prompts (5)
 
 | Category | Tools |
 |---|---|
 | **Read, Inventory, Portable Blueprints & Lifecycle** | `get_status`, `list_profiles`, `read_config`, `subscription_quota`, `compare_profiles`, `export_policy_bundle`, `import_policy_bundle`, `diff_subscription_update`, `adapter_status` |
 | **Validate, Preview, Apply & Rollback** | `validate_config`, `preview_change` (single / `changes[]` bundle / `upsert_chained_proxy` 2-hop `dialer-proxy` / `upsert_ruleset` HTTPS sandbox / `service_egress`, `tun_safe_guard`, `cloudflare_human_friendly`, `browser_privacy_shield`, `multi_provider_federation`, `travel_region_mode` & `tiktok_multiplatform` recipes), `apply_change`, `rollback_change`, `list_backups` |
-| **Geodata, Compound Rule Penetration, Security & Drift Audit** | `inspect_geodata`, `inspect_rules`, `audit_routing`, `audit_ip_leak`, `audit_captcha_friction`, `audit_tiktok_access` (PC & Android TTNet HTTP-DNS/Gecko/HK-ban auditor), `audit_travel_readiness` (pre-trip SPOF & offline geodata check), `audit_proxy_security`, `diff_runtime`, `audit_companions` |
+| **Geodata, Compound Rule Penetration, Security & Quota Audit** | `inspect_geodata`, `inspect_rules`, `audit_routing`, `audit_ip_leak`, `audit_captcha_friction`, `audit_tiktok_access`, `audit_travel_readiness`, `audit_process_egress` (per-app proxy quota profiler & P2P/domestic/updater offload recommender), `audit_proxy_security`, `diff_runtime`, `audit_companions` |
 | **Live Telemetry, Reliability Ledger & Stall Root-Cause** | `query_dns`, `test_delay`, `verify_route`, `diagnose_connection_stall`, `inspect_node_reliability` (passive probe successRate, P50/P95 jitter & flapping node ledger), `inspect_runtime_metrics`, `read_logs` |
 | **Guarded Runtime, UI Sync & TUN Posture Controls** | `set_proxy`, `select_fastest_proxy`, `select_optimal_proxy` (ASN.mmdb ISP vs Datacenter Hosting reputation + live exit probe + latency optimizer), `selector_snapshot`, `set_mode`, `set_network_switch`, `configure_tun_posture`, `inspect_connections`, `flush_dns_cache`, `update_subscription`, `sync_runtime_ui` (zero-delay kernel + desktop UI runtime preview sync with Selector preservation) |
 

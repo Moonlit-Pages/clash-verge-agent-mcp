@@ -81,5 +81,5 @@ jobs:
             | docker run --rm -i clash-verge-agent-mcp:ci)"
           echo "$RESP" | grep -q '"select_optimal_proxy"'
           echo "$RESP" | grep -q '"audit_tiktok_access"'
-          echo "$RESP" | grep -q '"audit_travel_readiness"'
+          echo "$RESP" | grep -q '"audit_process_egress"'
           echo "$RESP" | grep -q '"inspect_node_reliability"'
