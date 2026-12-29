@@ -33,10 +33,35 @@ export function isLoopback(value: string): boolean {
   return value === "localhost" || value === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value);
 }
 
-/** Only loopback or a named pipe/socket is acceptable. Never resolve remote hostnames. */
-export function parseController(raw: string, allowInsecureRemote: boolean): URL {
+/**
+ * Strictly RFC1918 IPv4 (10/8, 172.16/12, 192.168/16) or IPv6 ULA (fc00::/7) literal.
+ * Never accepts domain names (preventing DNS rebinding), 0.0.0.0, or public IPs.
+ */
+export function isPrivateLanHost(value: string): boolean {
+  const clean = value.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  const v4 = clean.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const oct = [Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4])];
+    if (oct.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    if (oct[0] === 10) return true;
+    if (oct[0] === 192 && oct[1] === 168) return true;
+    if (oct[0] === 172 && oct[1] >= 16 && oct[1] <= 31) return true;
+    return false;
+  }
+  if (clean.includes(":") && /^f[cd][0-9a-f]{0,2}:[0-9a-f:]+$/i.test(clean)) {
+    return true;
+  }
+  return false;
+}
+
+/** Only loopback (or private RFC1918 LAN when allowLanReadOnly is explicitly opted in) or a named pipe/socket is acceptable. */
+export function parseController(raw: string, allowInsecureRemote: boolean, allowLanReadOnly = false): URL {
   const value = raw.trim().replace(/^https?:\/\//, "");
   if (!allowInsecureRemote && !/^(?:127\.|localhost(?::|\/|$)|\[::1\]|\.?[\/\\].*\.sock(?:$|\/)|.*\\pipe\\)/i.test(value)) {
+    if (allowLanReadOnly) {
+      const candidate = new URL(`http://${value}`);
+      if (isPrivateLanHost(candidate.hostname)) return candidate;
+    }
     throw new Error("Controller must be loopback, a Unix socket, or a Windows named pipe.");
   }
   if (/^\/.*\.sock$/i.test(value)) return new URL(`http://localhost${value}`);
@@ -48,7 +73,8 @@ export function parseController(raw: string, allowInsecureRemote: boolean): URL 
   return new URL(`http://${value}`);
 }
 
-export function assertLoopbackUrl(url: URL): void {
-  if (!isLoopback(url.hostname) && !url.hostname.endsWith(".invalid")) throw new Error("Only a loopback endpoint may be contacted.");
+export function assertLoopbackUrl(url: URL, allowLanReadOnly = false): void {
+  const okHost = isLoopback(url.hostname) || url.hostname.endsWith(".invalid") || (allowLanReadOnly && isPrivateLanHost(url.hostname));
+  if (!okHost) throw new Error("Only a loopback endpoint (or private RFC1918 LAN gateway with CLASH_VERGE_ALLOW_LAN_READONLY=1) may be contacted.");
   if (url.username || url.password) throw new Error("Do not embed credentials in controller URLs.");
 }

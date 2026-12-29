@@ -42,6 +42,8 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `diff_runtime` `audit_companions` | 只读；对比磁盘合成配置与实时运行时漂移，并在订阅刷新后扫描配套层悬空节点/组/DNS 引用与死规则、生成一键自愈预览建议 |
 | `audit_ip_leak` | 只读；审计常见 IP 查询站是否被订阅隐藏规则强制 `DIRECT`、TUN 是否缺少 `strict-route` 或 `dns-hijack:['any:53']`、MTU 分片风险、代理入口 Bootstrap DNS 死锁以及 Windows 多宿主并行 DNS（SMHNR）逃逸风险，自动生成 `suggestedPreviewArgs` 与 `suggestedTunPostureArgs` |
 | `audit_captcha_friction` | 只读；审计 Cloudflare Turnstile / CAPTCHA 验证框与网页主出口是否撕裂、双栈 IPv4/IPv6 是否漂移以及订阅中是否存在低风控家宽原生节点（只做合法网络路由一致性与 ISP 出口优选，不篡改浏览器指纹） |
+| `audit_tiktok_access` | 只读；审计 TikTok PC 与 Android `TTNet` 全套 22 个域名（含 `ttoversea.net`/`ttdns2.com`/`bytegecko-i18n.com`）是否误走香港锁区节点或被 `IP-CIDR 127.0.0.0/8` 劫持污染域名，返回 `tiktok_multiplatform` 预览参数与 Android SIM/FlClash 指南 |
+| `audit_travel_readiness` | 只读；出国行前检查单一国内中转入口境外失联风险、主备机场联邦容灾、Bootstrap DNS 与离线地理库完整性 |
 | `audit_proxy_security` | 只读脱敏；静态审计节点池是否存在 `skip-cert-verify:true` TLS 中间人风险、淘汰弱加密算法、uTLS 指纹缺失，以及当前活动组是否正在走高危节点 |
 | `diagnose_connection_stall` | 只读脱敏；融合实时节点测速、活跃连接表（单向 0 字节 QUIC UDP:443 黑洞、陈旧连接池）与内核错误日志，一键定位网页卡顿/断流根因 |
 | `inspect_node_reliability` | 查看或经 `confirm` 重置本地脱敏节点历史可靠性账本（`agent-reliability.json`），联动 `select_optimal_proxy` 实现“延迟 + ASN 信誉 + 防 MITM 安全等级 + 历史稳定性”四维择优 |

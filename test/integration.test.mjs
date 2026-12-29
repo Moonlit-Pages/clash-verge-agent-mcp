@@ -2400,3 +2400,104 @@ items:
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v2.1.0: audit_tiktok_access + tiktok_multiplatform recipe (HK ban & 127.0.0.1 loopback hijack fix), audit_travel_readiness, and LAN Gateway Read-Only mode (CLASH_VERGE_ALLOW_LAN_READONLY=1)",async()=>{
+  const f=await fixture();
+  let ttSrv;
+  try {
+    // 1. Setup TikTok split-egress & 127.0.0.1 loopback hijack fixture:
+    // - Proxy defaults to "🇭🇰香港08(家宽)" (banned by TikTok)
+    // - US-Fallback has "🇺🇸美国01"
+    // - IP-CIDR,127.0.0.0/8,DIRECT sits at index 0 above DOMAIN-SUFFIX,tiktok.com,US-Fallback, while ttdns2.com / bytegecko-i18n.com fall into MATCH -> Proxy -> 🇭🇰香港08(家宽)!
+    const ttProfile=`mode: rule
+mixed-port: 18997
+dns:
+  enable: true
+  default-nameserver:
+    - 223.5.5.5
+  nameserver:
+    - 223.5.5.5
+proxies:
+  - { name: "🇭🇰香港08(家宽)", type: ss, server: cn-transit.single-entry.test, port: 443, cipher: aes-256-gcm, password: p1 }
+  - { name: "🇺🇸美国01", type: ss, server: cn-transit.single-entry.test, port: 444, cipher: aes-256-gcm, password: p2 }
+  - { name: "🇹🇼台湾03(home)", type: ss, server: cn-transit.single-entry.test, port: 445, cipher: aes-256-gcm, password: p3 }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: ["🇭🇰香港08(家宽)", "🇺🇸美国01", "🇹🇼台湾03(home)", DIRECT] }
+rules:
+  - 'MATCH,Proxy'
+`;
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),ttProfile);
+    await writeFile(path.join(f.root,"profiles","M-groups.yaml"),`prepend:\n  - name: US-Fallback\n    type: fallback\n    proxies: ["🇺🇸美国01"]\n    url: https://www.gstatic.com/generate_204\n    interval: 300\nappend: []\ndelete: []\n`);
+    await writeFile(path.join(f.root,"profiles","M-rules.yaml"),`prepend:\n  - 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'\n  - 'DOMAIN-SUFFIX,tiktok.com,US-Fallback'\nappend: []\ndelete: []\n`);
+    await writeFile(path.join(f.root,"profiles","M-merge.yaml"),"# merge\n\n");
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: Sub\n    file: L-main.yaml\n    option:\n      groups: M-groups\n      rules: M-rules\n      merge: M-merge\n  - uid: M-groups\n    type: groups\n    file: M-groups.yaml\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-merge\n    type: merge\n    file: M-merge.yaml\n`);
+
+    ttSrv=http.createServer((req,res)=>{
+      const u=new URL(req.url,"http://localhost");
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/proxies") return res.end(JSON.stringify({proxies:{
+        Proxy:{name:"Proxy",type:"Selector",now:"🇭🇰香港08(家宽)",all:["🇭🇰香港08(家宽)","🇺🇸美国01","🇹🇼台湾03(home)"]},
+        "US-Fallback":{name:"US-Fallback",type:"Fallback",now:"🇺🇸美国01",all:["🇺🇸美国01"]},
+      }}));
+      if(u.pathname==="/rules") return res.end(JSON.stringify({rules:[
+        {index:0,type:"IPCIDR",payload:"127.0.0.0/8",proxy:"DIRECT",extra:{disabled:false}},
+        {index:1,type:"DomainSuffix",payload:"tiktok.com",proxy:"US-Fallback",extra:{disabled:false}},
+        {index:2,type:"DomainSuffix",payload:"douyin.com",proxy:"DIRECT",extra:{disabled:false}},
+        {index:3,type:"Match",payload:"",proxy:"Proxy",extra:{disabled:false}},
+      ]}));
+      if(u.pathname==="/dns/query"){
+        return res.end(JSON.stringify({Status:0,Answer:[{name:"ttoversea.net.",type:1,TTL:60,data:"127.0.0.1"}]}));
+      }
+      if(u.pathname==="/configs") return res.end(JSON.stringify({mode:"rule",ipv6:false,"mixed-port":18997}));
+      res.end("{}");
+    });
+    await new Promise(r=>ttSrv.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${ttSrv.address().port}`;
+
+    // 1a. audit_tiktok_access catches HK ban leaks, 127.0.0.1 loopback hijack, sniffer disabled & clean non-HK residential TW node
+    const ttAudit=await tool(f.v,"audit_tiktok_access",{});
+    assert.equal(ttAudit.tiktokReadyOnPcNetwork,false,JSON.stringify(ttAudit));
+    const ttVecs=ttAudit.vectors.map(v=>v.code);
+    assert.ok(ttVecs.includes("TIKTOK_BLOCKED_REGION_OR_DIRECT_LEAK"),JSON.stringify(ttVecs));
+    assert.ok(ttVecs.includes("TIKTOK_SPLIT_EGRESS_OR_LOOPBACK_POISON_HIJACK"),JSON.stringify(ttVecs));
+    assert.ok(ttVecs.includes("TTNET_TLS_SNIFFER_DISABLED"),JSON.stringify(ttVecs));
+    assert.deepEqual(ttAudit.posture.cleanNonHkResidentialNodes,["🇹🇼台湾03(home)"]);
+
+    // 1b. Apply tiktok_multiplatform recipe & verify real verge-mihomo -t passes!
+    const ttPrev=await tool(f.v,"preview_change",ttAudit.suggestedPreviewArgs);
+    assert.equal(ttPrev.valid,true,JSON.stringify(ttPrev));
+    const ttApp=await tool(f.v,"apply_change",{preview_id:ttPrev.preview_id,confirm_preview:ttPrev.confirm_preview});
+    assert.equal(ttApp.ok,true);
+    const savedTtRules=parseConfig(await readFile(path.join(f.root,"profiles","M-rules.yaml"),"utf8")).data;
+    // Domain rules for ttoversea.net / bytegecko-i18n.com / ttdns2.com are prepended ABOVE IP-CIDR,127.0.0.0/8,DIRECT!
+    const idxTtoversea=savedTtRules.prepend.indexOf("DOMAIN-SUFFIX,ttoversea.net,US-Fallback");
+    const idxLoopback=savedTtRules.prepend.indexOf("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
+    assert.ok(idxTtoversea>=0 && idxTtoversea<idxLoopback,JSON.stringify(savedTtRules.prepend));
+    assert.ok(savedTtRules.prepend.includes("DOMAIN-SUFFIX,bytegecko-i18n.com,US-Fallback"));
+    assert.ok(savedTtRules.prepend.includes("DOMAIN-SUFFIX,ttdns2.com,US-Fallback"));
+
+    // 2. audit_travel_readiness detects single domestic transit SPOF & domestic-only bootstrap DNS
+    const travelAudit=await tool(f.v,"audit_travel_readiness",{});
+    assert.equal(travelAudit.travelReady,false,JSON.stringify(travelAudit));
+    const trCodes=travelAudit.risks.map(r=>r.code);
+    assert.ok(trCodes.includes("SINGLE_OR_CN_TRANSIT_ENTRY_SPOF"),JSON.stringify(trCodes));
+    assert.ok(trCodes.includes("DOMESTIC_ONLY_BOOTSTRAP_DNS"),JSON.stringify(trCodes));
+
+    // 3. Controlled LAN Gateway Read-Only mode (OpenWrt side-router / Android FlClash over home Wi-Fi)
+    // Default rejects private LAN IP
+    assert.throws(()=>new MihomoClient({endpoint:"192.168.1.2:9090",secret:"lan-sec"}));
+    // Even with allowLanReadOnly:true, public IP & 0.0.0.0 are strictly rejected
+    assert.throws(()=>new MihomoClient({endpoint:"8.8.8.8:9090",secret:"lan-sec",allowLanReadOnly:true}));
+    assert.throws(()=>new MihomoClient({endpoint:"0.0.0.0:9090",secret:"lan-sec",allowLanReadOnly:true}));
+    // Private RFC1918 LAN IP without secret is rejected with LAN_SECRET_REQUIRED
+    assert.throws(()=>new MihomoClient({endpoint:"192.168.1.2:9090",allowLanReadOnly:true}),(e)=>e.code==="LAN_SECRET_REQUIRED");
+    // Private RFC1918 LAN IP with secret constructs cleanly in read-only gateway mode and blocks PUT/POST/DELETE mutations!
+    const lanClient=new MihomoClient({endpoint:"192.168.1.2:9090",secret:"lan-sec",allowLanReadOnly:true});
+    assert.equal(lanClient.isLanGateway,true);
+    await assert.rejects(()=>lanClient.put("/proxies/Proxy",{name:"DIRECT"}),(e)=>e.code==="LAN_READONLY_ENFORCED");
+    await assert.rejects(()=>lanClient.post("/cache/fakeip/flush"),(e)=>e.code==="LAN_READONLY_ENFORCED");
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(ttSrv) await new Promise(r=>ttSrv.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});

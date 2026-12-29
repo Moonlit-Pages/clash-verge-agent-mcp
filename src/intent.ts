@@ -34,9 +34,10 @@ import { handleExportPolicyBundle, handleImportPolicyBundle } from "./blueprint.
 import { handleAuditProxySecurity, handleDiagnoseConnectionStall } from "./security_stall.js";
 import { expandChainedProxyBundleSteps } from "./chained_proxy.js";
 import { handleInspectNodeReliability } from "./reliability.js";
+import { handleAuditTiktokAccess, handleAuditTravelReadiness } from "./tiktok_travel.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "audit_proxy_security" | "diagnose_connection_stall" | "inspect_node_reliability" | "compare_profiles" | "export_policy_bundle" | "import_policy_bundle" | "diff_subscription_update" | "update_subscription" | "sync_runtime_ui" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "audit_proxy_security", "diagnose_connection_stall", "inspect_node_reliability", "compare_profiles", "export_policy_bundle", "import_policy_bundle", "diff_subscription_update", "update_subscription", "sync_runtime_ui", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "audit_tiktok_access" | "audit_travel_readiness" | "audit_proxy_security" | "diagnose_connection_stall" | "inspect_node_reliability" | "compare_profiles" | "export_policy_bundle" | "import_policy_bundle" | "diff_subscription_update" | "update_subscription" | "sync_runtime_ui" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "audit_tiktok_access", "audit_travel_readiness", "audit_proxy_security", "diagnose_connection_stall", "inspect_node_reliability", "compare_profiles", "export_policy_bundle", "import_policy_bundle", "diff_subscription_update", "update_subscription", "sync_runtime_ui", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "remove_group", "upsert_proxy", "remove_proxy", "prepend_rules", "remove_rules", "remove_rules_by_targets", "configure_dns", "upsert_ruleset", "remove_ruleset", "upsert_chained_proxy", "remove_chained_proxy"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -89,6 +90,8 @@ const ERROR_RECOVERY_HINTS: Record<string, string> = {
   SCOPED_DRAIN_LIMIT: "Pass 1..5 concrete second-level domain suffixes (max_close <= 50) with confirm.",
   SECURITY_SANDBOX: "Use an unauthenticated public https:// URL or strong AEAD/TLS proxy spec without skip-cert-verify:true.",
   DIALER_PROXY_CYCLE: "Ensure the landing node/group and its upstream dialer_proxy do not reference or contain each other.",
+  LAN_SECRET_REQUIRED: "Set a non-empty CLASH_VERGE_SECRET matching your OpenWrt / FlClash LAN gateway controller secret.",
+  LAN_READONLY_ENFORCED: "LAN gateway mode (CLASH_VERGE_ALLOW_LAN_READONLY=1) is strictly read-only; run mutations locally on the gateway device.",
   PROVIDER_NAME_REQUIRED: "Pass an existing provider name visible in the live controller, never a subscription URL.",
   LOCK_ACTIVE: "Wait for the active operation to complete; stale locks from dead PIDs are reclaimed automatically.",
   UNAVAILABLE: "Ensure Clash Verge Rev is running and the local controller (Pipe/Unix/Loopback) is reachable.",
@@ -1310,6 +1313,32 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
         },
       },
     };
+  }
+  if (name === "audit_tiktok_access") {
+    return await handleAuditTiktokAccess(
+      out,
+      { ...v, profile: pid(v.profile) },
+      async (rules, dom, ip, profUid, dims) => {
+        const [geo, geoip, countryMmdb, asnMmdb, ruleSets] = await Promise.all([
+          loadGeoSite(out.paths.root),
+          ip ? loadGeoIp(out.paths.root) : Promise.resolve(undefined),
+          ip ? loadMmdb(out.paths.root, "country") : Promise.resolve(undefined),
+          ip ? loadMmdb(out.paths.root, "asn") : Promise.resolve(undefined),
+          loadProfileRuleSets(out, profUid),
+        ]);
+        const hit = rules.find((r) => !r.extra?.disabled && runtimeRuleMatchesTarget(r, dom, ip, geo, geoip, countryMmdb, asnMmdb, ruleSets.sets, dims));
+        return hit ? { index: hit.index ?? 0, type: String(hit.type ?? ""), payload: String(hit.payload ?? ""), proxy: String(hit.proxy ?? "DIRECT") } : null;
+      },
+      async (profUid) => {
+        const idx = await out.profileIndex();
+        const rendered = await synthesizeVergeRender(out, idx, profUid, new Map());
+        return rendered ? parseConfig(rendered.yaml).data : (await out.readProject(profUid)).data;
+      },
+      signal,
+    );
+  }
+  if (name === "audit_travel_readiness") {
+    return await handleAuditTravelReadiness(out, { ...v, profile: pid(v.profile) });
   }
   if (name === "audit_proxy_security") {
     return await handleAuditProxySecurity(out, { ...v, profile: pid(v.profile) }, signal);

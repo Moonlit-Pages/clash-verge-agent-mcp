@@ -1,8 +1,8 @@
 import http from "node:http";
 import { access, lstat } from "node:fs/promises";
-import { parseController, assertLoopbackUrl, redactText } from "./redact.js";
+import { parseController, assertLoopbackUrl, isLoopback, isPrivateLanHost, redactText } from "./redact.js";
 
-export interface ClientOptions { endpoint: string; secret?: string; allowRemote?: boolean; timeout?: number; socket?: string; signal?: AbortSignal; }
+export interface ClientOptions { endpoint: string; secret?: string; allowRemote?: boolean; allowLanReadOnly?: boolean; timeout?: number; socket?: string; signal?: AbortSignal; }
 export class ControllerError extends Error { constructor(readonly code: string, message: string) { super(redactText(message)); this.name = "ControllerError"; } }
 
 const WIN_PIPE_RE = /^\\\\\.\\pipe\\[A-Za-z0-9._-]+(?:\\[A-Za-z0-9._-]+)?$/;
@@ -12,9 +12,11 @@ export class MihomoClient {
   readonly url: URL;
   readonly unixSocket?: string;
   readonly namedPipe?: string;
+  readonly isLanGateway: boolean;
   readonly options: ClientOptions;
   constructor(options: ClientOptions) {
     this.options = options;
+    const allowLan = options.allowLanReadOnly === true;
     const raw = (options.endpoint || "").trim();
     if (raw.startsWith("pipe:") || raw.startsWith("\\\\.\\pipe\\") || (options.socket && options.socket.startsWith("\\\\.\\pipe\\"))) {
       const pipe = raw.startsWith("pipe:") ? raw.slice("pipe:".length) : (raw.startsWith("\\\\.\\pipe\\") ? raw : options.socket!);
@@ -29,14 +31,21 @@ export class MihomoClient {
       this.url = new URL("http://localhost");
       this.unixSocket = socket;
     } else {
-      this.url = parseController(raw, options.allowRemote === true);
+      this.url = parseController(raw, options.allowRemote === true, allowLan);
     }
-    assertLoopbackUrl(this.url);
+    assertLoopbackUrl(this.url, allowLan);
     if (!["http:", "https:"].includes(this.url.protocol) || this.url.username || this.url.password || raw.includes("?") || raw.includes("#")) {
       throw new ControllerError("INVALID_CONTROLLER", "Invalid loopback controller URL.");
     }
+    this.isLanGateway = !this.namedPipe && !this.unixSocket && !isLoopback(this.url.hostname) && isPrivateLanHost(this.url.hostname);
+    if (this.isLanGateway && (!options.secret || !options.secret.trim())) {
+      throw new ControllerError("LAN_SECRET_REQUIRED", "LAN gateway inspection (CLASH_VERGE_ALLOW_LAN_READONLY=1) requires a non-empty Bearer secret (CLASH_VERGE_SECRET).");
+    }
   }
   async request(method: string, endpoint: string, payload?: unknown): Promise<any> {
+    if (this.isLanGateway && method.toUpperCase() !== "GET") {
+      throw new ControllerError("LAN_READONLY_ENFORCED", "LAN gateway mode (CLASH_VERGE_ALLOW_LAN_READONLY=1) is strictly read-only; mutating controller calls are blocked.");
+    }
     if (!/^\/[a-zA-Z0-9._\/%~!$'()*+,;=:@-]*(?:\?[a-zA-Z0-9._&=%+:~!$'()*+,;=@-]*)?$/.test(endpoint) || endpoint.includes("..") || endpoint.startsWith("//")) throw new ControllerError("INVALID_ENDPOINT", "Refusing malformed controller endpoint.");
     if (this.unixSocket) {
       const stat = await lstat(this.unixSocket).catch(() => null);

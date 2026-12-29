@@ -25,6 +25,9 @@ const SERVICE_ALIASES: Record<string, string> = {
   claude: "anthropic",
   github: "github",
   telegram: "telegram",
+  tiktok: "tiktok",
+  "tiktok-us": "tiktok",
+  bytedance_overseas: "tiktok",
   ip_check: "ip_check",
   "ip-check": "ip_check",
   whatismyip: "ip_check",
@@ -210,7 +213,74 @@ const SERVICE_CATALOG: Record<string, ServiceCatalogEntry> = {
       "+.ipify.org", "+.ipapi.co", "+.ipleak.net", "+.browserleaks.com", "+.whoer.net",
     ],
   },
+  tiktok: {
+    geosite: "tiktok",
+    extraRules: (g) => [
+      `DOMAIN-SUFFIX,tiktok.com,${g}`,
+      `DOMAIN-SUFFIX,tiktokv.com,${g}`,
+      `DOMAIN-SUFFIX,tiktokcdn.com,${g}`,
+      `DOMAIN-SUFFIX,tiktokcdn-us.com,${g}`,
+      `DOMAIN-SUFFIX,ttwstatic.com,${g}`,
+      `DOMAIN-SUFFIX,musical.ly,${g}`,
+      `DOMAIN-SUFFIX,musically.com,${g}`,
+      `DOMAIN-SUFFIX,muscdn.com,${g}`,
+      `DOMAIN-SUFFIX,byteoversea.com,${g}`,
+      `DOMAIN-SUFFIX,ibytedtos.com,${g}`,
+      `DOMAIN-SUFFIX,ibyteimg.com,${g}`,
+      `DOMAIN-SUFFIX,isnssdk.com,${g}`,
+      `DOMAIN-SUFFIX,sgsnssdk.com,${g}`,
+      `DOMAIN-SUFFIX,ipstatp.com,${g}`,
+      `DOMAIN-SUFFIX,sgpstatp.com,${g}`,
+      `DOMAIN-SUFFIX,ttwebview.com,${g}`,
+      `DOMAIN-SUFFIX,byteigtm.com,${g}`,
+      `DOMAIN-SUFFIX,ttoversea.net,${g}`,
+      `DOMAIN-SUFFIX,ttdns2.com,${g}`,
+      `DOMAIN-SUFFIX,bytegecko-i18n.com,${g}`,
+      `DOMAIN-SUFFIX,bytefcdn-oversea.com,${g}`,
+      `DOMAIN-SUFFIX,bytefcdn-ttpeu.com,${g}`,
+      `DOMAIN-SUFFIX,byteintl.com,${g}`,
+      `DOMAIN-SUFFIX,byteintlapi.com,${g}`,
+      `DOMAIN-SUFFIX,byteintlstatic.com,${g}`,
+      `DOMAIN-SUFFIX,ibytedapm.com,${g}`,
+      `DOMAIN-SUFFIX,capcut.com,${g}`,
+      `DOMAIN-SUFFIX,capcutapi.com,${g}`,
+    ],
+    fallbackDomains: [
+      "+.tiktok.com", "+.tiktokv.com", "+.tiktokcdn.com", "+.tiktokcdn-us.com", "+.ttwstatic.com",
+      "+.musical.ly", "+.musically.com", "+.byteoversea.com", "+.ibytedtos.com", "+.ibyteimg.com",
+      "+.isnssdk.com", "+.sgsnssdk.com", "+.ipstatp.com", "+.sgpstatp.com", "+.ttwebview.com",
+      "+.byteigtm.com", "+.ttoversea.net", "+.ttdns2.com", "+.bytegecko-i18n.com",
+      "+.bytefcdn-oversea.com", "+.bytefcdn-ttpeu.com", "+.byteintl.com", "+.byteintlapi.com",
+      "+.byteintlstatic.com", "+.ibytedapm.com", "+.capcut.com", "+.capcutapi.com",
+    ],
+  },
 };
+
+export const TIKTOK_EXTRA_OVERSEAS_SUFFIXES = [
+  "byteoversea.com",
+  "ibytedtos.com",
+  "ibyteimg.com",
+  "isnssdk.com",
+  "sgsnssdk.com",
+  "ipstatp.com",
+  "sgpstatp.com",
+  "ttwebview.com",
+  "byteigtm.com",
+  "ttoversea.net",
+  "ttdns2.com",
+  "bytegecko-i18n.com",
+  "bytefcdn-oversea.com",
+  "bytefcdn-ttpeu.com",
+  "byteintl.com",
+  "byteintlapi.com",
+  "byteintlstatic.com",
+  "ibytedapm.com",
+  "musically.com",
+  "capcut.com",
+  "capcutapi.com",
+];
+
+export const TIKTOK_BLOCKED_REGION_RE = /🇭🇰|香港|\bHK\b|Hong\s*Kong|🇲🇴|澳门|\bMO\b|Macau|🇮🇳|印度|\bIN\b|India/i;
 
 export const CAPTCHA_CHALLENGE_PROBES = [
   "challenges.cloudflare.com",
@@ -962,7 +1032,108 @@ export async function expandPolicyRecipe(
     };
   }
 
-  throw new Error(`Unknown recipe '${recipeName}'. Supported recipes: service_egress, tun_safe_guard, cloudflare_human_friendly, browser_privacy_shield, multi_provider_federation, travel_region_mode.`);
+  if (recipeName === "tiktok_multiplatform") {
+    const targetGroup = String(spec.target_group ?? spec.group_name ?? "US-Fallback").trim();
+    if (!targetGroup || ["DIRECT", "REJECT", "GLOBAL"].includes(targetGroup.toUpperCase())) {
+      throw new Error("tiktok_multiplatform requires a valid non-DIRECT/non-GLOBAL target_group (e.g. 'US-Fallback' or 'TikTok-Clean').");
+    }
+    const geo: GeoSiteIndex | undefined = await loadGeoSite(out.paths.root);
+    const changes: Record<string, any>[] = [];
+
+    // Optionally create/update dedicated non-HK/non-IN TikTok group (excluding HK/MO/IN where TikTok is regionally banned)
+    if (spec.create_group === true || (typeof spec.filter_regex === "string" && spec.filter_regex.trim())) {
+      changes.push({
+        companion: "groups",
+        action: "upsert_group",
+        group_spec: {
+          name: targetGroup,
+          type: spec.group_type ?? "fallback",
+          filter_regex: typeof spec.filter_regex === "string" && spec.filter_regex.trim()
+            ? spec.filter_regex.trim()
+            : "🇺🇸|美国|\\bUS\\b|🇹🇼|台湾|\\bTW\\b|🇯🇵|日本|\\bJP\\b|🇸🇬|新加坡|狮城|\\bSG\\b",
+          exclude_filter: "🇭🇰|香港|\\bHK\\b|🇲🇴|澳门|\\bMO\\b|🇮🇳|印度|\\bIN\\b|官网|到期|剩余",
+          url: "https://www.gstatic.com/generate_204",
+          interval: 300,
+          timeout: 5000,
+          lazy: false,
+        },
+      });
+    }
+
+    const rules: string[] = [];
+    // 1. Optional QUIC UDP:443 suppression on TikTok/TTNet domains so Android Cronet & Web don't stall after 2-3 videos
+    const blockTiktokQuic = spec.block_tiktok_quic !== false;
+    const hasTiktokGeosite = Boolean(geo?.categories.has("tiktok"));
+    if (blockTiktokQuic) {
+      if (hasTiktokGeosite) {
+        rules.push("AND,((NETWORK,UDP),(DST-PORT,443),(GEOSITE,tiktok)),REJECT");
+      } else {
+        rules.push("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,tiktok.com)),REJECT");
+        rules.push("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,tiktokv.com)),REJECT");
+        rules.push("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,tiktokcdn.com)),REJECT");
+      }
+      rules.push("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,byteoversea.com)),REJECT");
+    }
+
+    // 2. Prepend GEOSITE,tiktok + all 21 non-GeoSite ByteDance Overseas / TTNet HTTP-DNS / Gecko WebView suffixes ABOVE IP-CIDR,127.0.0.0/8!
+    if (hasTiktokGeosite) {
+      rules.push(`GEOSITE,tiktok,${targetGroup}`);
+    } else {
+      for (const coreSuf of ["tiktok.com", "tiktokv.com", "tiktokcdn.com", "tiktokcdn-us.com", "ttwstatic.com", "musical.ly", "muscdn.com"]) {
+        rules.push(`DOMAIN-SUFFIX,${coreSuf},${targetGroup}`);
+      }
+    }
+    for (const suf of TIKTOK_EXTRA_OVERSEAS_SUFFIXES) {
+      rules.push(`DOMAIN-SUFFIX,${suf},${targetGroup}`);
+    }
+
+    // Remove any older lower-priority copies first so prepend_rules hoists the entire TikTok suite above IP-CIDR,127.0.0.0/8,DIRECT!
+    changes.push({
+      companion: "rules",
+      action: "remove_rules",
+      rules,
+    });
+    changes.push({
+      companion: "rules",
+      action: "prepend_rules",
+      rules,
+    });
+
+    // 3. Tunneled anti-poisoning DNS nameserver-policy for TikTok + TTNet HTTP-DNS + ByteDance Overseas CDN
+    if (spec.configure_dns !== false) {
+      const dohPair = [`https://1.1.1.1/dns-query#${targetGroup}`, `https://8.8.8.8/dns-query#${targetGroup}`];
+      const nsPolicy: Record<string, string[]> = {};
+      if (hasTiktokGeosite) {
+        nsPolicy["geosite:tiktok"] = dohPair;
+      } else {
+        nsPolicy["+.tiktok.com"] = dohPair;
+        nsPolicy["+.tiktokv.com"] = dohPair;
+        nsPolicy["+.tiktokcdn.com"] = dohPair;
+        nsPolicy["+.tiktokcdn-us.com"] = dohPair;
+        nsPolicy["+.ttwstatic.com"] = dohPair;
+        nsPolicy["+.musical.ly"] = dohPair;
+      }
+      for (const suf of TIKTOK_EXTRA_OVERSEAS_SUFFIXES) {
+        nsPolicy[`+.${suf}`] = dohPair;
+      }
+      changes.push({
+        companion: "merge",
+        action: "configure_dns",
+        preserve_provider_dns: true,
+        dns: {
+          ipv6: false,
+          "nameserver-policy": nsPolicy,
+        },
+      });
+    }
+
+    return {
+      changes,
+      label: `recipe:tiktok_multiplatform (PC + Android TTNet/HTTP-DNS/Gecko -> ${targetGroup}, quic_block=${blockTiktokQuic})`,
+    };
+  }
+
+  throw new Error(`Unknown recipe '${recipeName}'. Supported recipes: service_egress, tun_safe_guard, cloudflare_human_friendly, browser_privacy_shield, multi_provider_federation, travel_region_mode, tiktok_multiplatform.`);
 }
 
 function canonicalizeRuleType(rawType: string): string {
@@ -973,10 +1144,22 @@ function canonicalizeRuleType(rawType: string): string {
 }
 
 function canonicalizeLogicPayload(op: string, payload: string): string {
-  const norm = payload.trim().toLowerCase().replace(/\s+/g, " ");
+  let norm = payload
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/\(\s*([a-z0-9-]+)\s*,/g, (_m, subType: string) => {
+      const cleanType = subType.replace(/-/g, "").replace(/^ipcidr6$/, "ipcidr");
+      return `(${cleanType},`;
+    });
   const upperOp = op.toUpperCase().replace(/[\s-]+/g, "");
-  if (upperOp === "AND") return norm.replace(/\)\s*,\s*\(/g, ") and (");
-  if (upperOp === "OR") return norm.replace(/\)\s*,\s*\(/g, ") or (");
+  if (upperOp === "AND" || upperOp === "LOGIC") {
+    norm = norm.replace(/\)\s*(?:,|\band\b|&&)\s*\(/g, ") && (");
+  }
+  if (upperOp === "OR" || upperOp === "LOGIC") {
+    norm = norm.replace(/\)\s*(?:\bor\b|\|\|)\s*\(/g, ") || (");
+    if (upperOp === "OR") norm = norm.replace(/\)\s*,\s*\(/g, ") || (");
+  }
   if (upperOp === "NOT" && !norm.startsWith("(!") && !norm.startsWith("not ")) return `(!${norm})`;
   return norm;
 }

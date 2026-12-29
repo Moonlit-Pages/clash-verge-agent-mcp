@@ -97,8 +97,9 @@ export async function resolveControllerClient(
     }
   }
 
+  const allowLanReadOnly = process.env.CLASH_VERGE_ALLOW_LAN_READONLY === "1";
   const finalEndpoint = explicitEndpoint || discoveredCandidates[0] || "127.0.0.1:9097";
-  const c = new MihomoClient({ endpoint: finalEndpoint, secret, timeout, signal });
+  const c = new MihomoClient({ endpoint: finalEndpoint, secret, allowLanReadOnly, timeout, signal });
   const transport = c.namedPipe ? "pipe" : c.unixSocket ? "unix" : "http";
   return { client: c, transport, autoDiscovered: !explicitEndpoint && discoveredCandidates.length > 0 };
 }
