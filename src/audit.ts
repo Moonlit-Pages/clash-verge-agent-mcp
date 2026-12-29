@@ -152,12 +152,42 @@ export async function handleAuditCompanions(
   ]);
   const candidateSearchPool = [...new Set([...inlineProxies, ...hostGroupNames])];
 
-  // 1. Audit groups companion
+  // 1. Audit groups & proxies companions (including dialer-proxy multi-hop references)
   const danglingGroupMembers: Array<{ group: string; missingMember: string; suggestions: string[] }> = [];
   const danglingGroupProviders: Array<{ group: string; missingProvider: string }> = [];
+  const danglingDialerProxies: Array<{ ownerKind: "proxy" | "group"; ownerName: string; missingDialerProxy: string; suggestions: string[] }> = [];
   const healChanges: Record<string, any>[] = [];
 
+  const compProxies: any[] = [
+    ...(Array.isArray(proxiesComp?.data?.prepend) ? proxiesComp!.data.prepend : []),
+    ...(Array.isArray(proxiesComp?.data?.append) ? proxiesComp!.data.append : []),
+  ].filter((p) => p && typeof p === "object" && typeof p.name === "string");
+  for (const cp of compProxies) {
+    if (typeof cp["dialer-proxy"] === "string" && cp["dialer-proxy"].trim()) {
+      const dp = cp["dialer-proxy"].trim();
+      if (!allValidOutbounds.has(dp) || ["DIRECT", "REJECT", "REJECT-DROP", "PASS"].includes(dp)) {
+        danglingDialerProxies.push({
+          ownerKind: "proxy",
+          ownerName: cp.name,
+          missingDialerProxy: dp,
+          suggestions: suggestReplacements(dp, [...compGroupNames, ...hostGroupNames, ...candidateSearchPool]),
+        });
+      }
+    }
+  }
+
   for (const g of compGroups) {
+    if (typeof g["dialer-proxy"] === "string" && g["dialer-proxy"].trim()) {
+      const dp = g["dialer-proxy"].trim();
+      if (!allValidOutbounds.has(dp) || ["DIRECT", "REJECT", "REJECT-DROP", "PASS"].includes(dp)) {
+        danglingDialerProxies.push({
+          ownerKind: "group",
+          ownerName: g.name,
+          missingDialerProxy: dp,
+          suggestions: suggestReplacements(dp, [...compGroupNames, ...hostGroupNames, ...candidateSearchPool]),
+        });
+      }
+    }
     const members: string[] = Array.isArray(g.proxies) ? g.proxies.filter((x: unknown): x is string => typeof x === "string") : [];
     const missingInGroup: Array<{ oldName: string; replacement?: string }> = [];
     for (const m of members) {
@@ -277,6 +307,7 @@ export async function handleAuditCompanions(
 
   const healthy = danglingGroupMembers.length === 0
     && danglingGroupProviders.length === 0
+    && danglingDialerProxies.length === 0
     && danglingRules.length === 0
     && conflictingShadowedRules.length === 0
     && danglingDnsRefs.length === 0
@@ -296,6 +327,7 @@ export async function handleAuditCompanions(
     issues: {
       danglingGroupMembers,
       danglingGroupProviders,
+      danglingDialerProxies,
       danglingRules,
       shadowedRules,
       danglingDnsRefs,

@@ -6,7 +6,7 @@
 
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
-> **适用版本：1.8.0（正式生产版 GA，遵循 SemVer 1.x 稳定契约）**。100% 纯 Node.js ESM（零 Python 依赖），支持 `npx -y clash-verge-agent-mcp` 零安装启动，**一套安全闸通吃 Clash Verge Rev、Clash Nyanpasu、Mihomo Party 与 FlClash 四大主流 Mihomo 桌面端**；已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面、完整 MCP `tools`(39) / `resources`(4) / `prompts`(5) 协议、节点加密/MITM 审计（`audit_proxy_security`）、连接卡顿根因诊断（`diagnose_connection_stall`）、零凭据跨端策略蓝图导出/导入、非 root 官方 `Dockerfile` 以及 Windows Defender 零误报安全规范。部署前请先阅读[安全边界](#安全边界)与 [`SECURITY.md`](SECURITY.md)。
+> **适用版本：1.9.0（正式生产版 GA，遵循 SemVer 1.x 稳定契约）**。100% 纯 Node.js ESM（零 Python 依赖），支持 `npx -y clash-verge-agent-mcp` 零安装启动，**一套安全闸通吃 Clash Verge Rev、Clash Nyanpasu、Mihomo Party 与 FlClash 四大主流 Mihomo 桌面端**；已验证 Node.js ≥22、真实 `mihomo -t` 校验、Windows Named Pipe / Unix Socket / Loopback HTTP 控制面、完整 MCP `tools`(39) / `resources`(4) / `prompts`(5) 协议、**Mihomo 原生多跳链式代理（`dialer-proxy` / `upsert_chained_proxy`）**、深度 TUN/DNS 逃逸巡检、节点加密/MITM 审计、连接卡顿根因诊断、零凭据跨端策略蓝图导出/导入以及 Windows Defender 零误报安全规范。部署前请先阅读[安全边界](#安全边界)与 [`SECURITY.md`](SECURITY.md)。
 
 ## 它能做什么
 
@@ -21,7 +21,7 @@
 
 ## 安全边界
 
-| 层面 | 1.8.0 的行为 |
+| 层面 | 1.9.0 的行为 |
 |---|---|
 | 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile、限定配套项（`rules` / `proxies` / `groups` / `merge`）及 `configure_tun_posture` 下的受控 TUN 块（`strict-route`、`route-exclude-address`、`stack` 等两阶段备份/回滚）；不改订阅 URL。 |
 | 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
@@ -83,7 +83,7 @@ corepack pnpm test
 
 未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
 
-**发布前验证结果（2026-12-29）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，29/29 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、**`audit_proxy_security`（节点 `skip-cert-verify:true` MITM 风险、古早流密码与 uTLS 指纹静态审计）**、**`diagnose_connection_stall`（活跃节点断流、QUIC UDP:443 黑洞、TLS 证书握手异常与陈旧连接池多信号根因诊断）**、`export_policy_bundle` + `import_policy_bundle` 跨端克隆、四大同核客户端多驱动层、非 root `Dockerfile`、MCP `tools`（39 个工具）/ `resources`（4 个只读 URI）/ `prompts`（5 个引导工作流）、`diff_subscription_update`、`sync_runtime_ui`、`select_optimal_proxy`、`AND`/`OR`/`NOT` 三值逻辑复合规则引擎、`browser_privacy_shield`、`upsert_ruleset` HTTPS 沙箱、`configure_tun_posture`、`audit_captcha_friction`、`audit_ip_leak`、`check:hygiene` 防 ClickFix 门禁与 Windows Named Pipe 零配置发现。
+**发布前验证结果（2026-12-29）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，30/30 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、**`upsert_chained_proxy` / `remove_chained_proxy`（基于 Mihomo 原生 `dialer-proxy` 的“抗探测前置 → 干净静态家宽落地”双跳链式编排、环路静态阻断与防 MITM 门禁）**、**深度 TUN/DNS 逃逸审计（`any:53` 劫持、MTU 分片、代理入口 Bootstrap DNS 死锁及 Windows 多宿主并行 DNS 风险检测）**、`audit_proxy_security`、`diagnose_connection_stall`、`export_policy_bundle` + `import_policy_bundle`、四大同核客户端多驱动层、非 root `Dockerfile`、MCP `tools`（39 个工具）/ `resources`（4 个只读 URI）/ `prompts`（5 个引导工作流）、`diff_subscription_update`、`sync_runtime_ui`、`select_optimal_proxy`、`AND`/`OR`/`NOT` 三值逻辑复合规则引擎、`check:hygiene` 防 ClickFix 门禁与 Windows Named Pipe 零配置发现。
 
 ## 接入 MCP 客户端
 

@@ -151,8 +151,52 @@ export function validateConfig(data: Record<string, any>): Finding[] {
     for (const [i, provName] of (Array.isArray(group.use) ? group.use : []).entries()) {
       if (!declaredProviders.has(provName)) fail("UNKNOWN_PROVIDER", "Group 'use' references an undeclared proxy-provider.", `proxy-groups[${name}].use[${i}]`);
     }
-    if (group["dialer-proxy"] !== undefined && (typeof group["dialer-proxy"] !== "string" || !eligible.has(group["dialer-proxy"]) || group["dialer-proxy"] === name)) fail("INVALID_DIALER", "dialer-proxy must reference another declared proxy/group.", `proxy-groups[${name}].dialer-proxy`);
+    if (group["dialer-proxy"] !== undefined && (typeof group["dialer-proxy"] !== "string" || !eligible.has(group["dialer-proxy"]) || ["DIRECT", "REJECT", "PASS"].includes(group["dialer-proxy"]) || group["dialer-proxy"] === name)) {
+      fail("INVALID_DIALER", "dialer-proxy must reference another declared proxy or group (not DIRECT/REJECT/self).", `proxy-groups[${name}].dialer-proxy`);
+    }
     if (group.type.toLowerCase() === "relay" && (Array.isArray(group.proxies) ? group.proxies.length : 0) < 2 && !Array.isArray(group.use)) warning("SHORT_RELAY", "A relay requires at least a first hop and a last hop.");
+  }
+
+  // Validate proxy-level dialer-proxy & detect multi-hop dialer-proxy cycles (including group containment loops)
+  const dialerEdges = new Map<string, string>();
+  for (const [name, group] of groupMap) {
+    if (typeof group["dialer-proxy"] === "string" && eligible.has(group["dialer-proxy"])) {
+      dialerEdges.set(name, group["dialer-proxy"]);
+    }
+  }
+  if (Array.isArray(proxies)) {
+    for (const [i, proxy] of proxies.entries()) {
+      if (!proxy || typeof proxy !== "object" || typeof proxy.name !== "string") continue;
+      if (proxy["dialer-proxy"] !== undefined) {
+        const dp = proxy["dialer-proxy"];
+        if (typeof dp !== "string" || !eligible.has(dp) || ["DIRECT", "REJECT", "PASS"].includes(dp) || dp === proxy.name) {
+          fail("INVALID_DIALER", "Proxy dialer-proxy must reference another declared proxy or group (not DIRECT/REJECT/self).", `proxies[${i}].dialer-proxy`);
+        } else {
+          dialerEdges.set(proxy.name, dp);
+          const frontGroup = groupMap.get(dp);
+          if (frontGroup && Array.isArray(frontGroup.proxies) && frontGroup.proxies.includes(proxy.name)) {
+            fail("DIALER_PROXY_CYCLE", `Proxy '${proxy.name}' dials through group '${dp}', which itself contains '${proxy.name}'.`, `proxies[${i}].dialer-proxy`);
+          }
+        }
+      }
+    }
+  }
+  for (const startNode of dialerEdges.keys()) {
+    const visited = new Set<string>([startNode]);
+    let cur = dialerEdges.get(startNode);
+    while (cur) {
+      if (visited.has(cur)) {
+        fail("DIALER_PROXY_CYCLE", `Circular dialer-proxy chain detected involving '${startNode}' -> '${cur}'.`, `dialer-proxy[${startNode}]`);
+        break;
+      }
+      visited.add(cur);
+      const grp = groupMap.get(cur);
+      if (grp && Array.isArray(grp.proxies) && grp.proxies.includes(startNode)) {
+        fail("DIALER_PROXY_CYCLE", `Chained node/group '${startNode}' is reachable inside its own upstream dialer group '${cur}'.`, `dialer-proxy[${startNode}]`);
+        break;
+      }
+      cur = dialerEdges.get(cur);
+    }
   }
   if (proxies.length + groupMap.size > 5000) fail("CONFIG_TOO_LARGE", "More than 5000 outbound/group entries is outside this editor's supported size.");
 

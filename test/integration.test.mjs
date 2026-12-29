@@ -2124,3 +2124,126 @@ rules:
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v1.9.0: upsert_chained_proxy & remove_chained_proxy (native dialer-proxy 2-hop separation, cycle & MITM guards, real mihomo -t) and deep TUN/DNS escape vectors in audit_ip_leak",async()=>{
+  const f=await fixture();
+  let deepLeakSrv;
+  try {
+    await writeFile(path.join(f.root,"profiles","M-proxies.yaml"),"prepend: []\nappend: []\ndelete: []\n");
+    await writeFile(path.join(f.root,"profiles","M-groups.yaml"),"prepend: []\nappend: []\ndelete: []\n");
+    await writeFile(path.join(f.root,"profiles","M-merge.yaml"),"# merge\n\n");
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: L-main\nitems:\n  - uid: L-main\n    type: remote\n    name: Sub\n    file: L-main.yaml\n    option:\n      proxies: M-proxies\n      groups: M-groups\n      rules: M-rules\n      merge: M-merge\n  - uid: M-proxies\n    type: proxies\n    file: M-proxies.yaml\n  - uid: M-groups\n    type: groups\n    file: M-groups.yaml\n  - uid: M-rules\n    type: rules\n    file: M-rules.yaml\n  - uid: M-merge\n    type: merge\n    file: M-merge.yaml\n`);
+
+    // 1a. Reject skip-cert-verify:true and weak ciphers on landing_node
+    const badMitm=await tool(f.v,"preview_change",{
+      action:"upsert_chained_proxy",
+      chained_proxy_spec:{
+        name:"Bad-Landing",
+        dialer_proxy:"Proxy",
+        landing_node:{type:"trojan",server:"198.51.100.88",port:443,password:"p","skip-cert-verify":true},
+      },
+    });
+    assert.equal(badMitm.error,true);
+    assert.match(badMitm.message,/SECURITY_SANDBOX/);
+
+    const badSelfCycle=await tool(f.v,"preview_change",{
+      action:"upsert_chained_proxy",
+      chained_proxy_spec:{
+        name:"Self-Loop",
+        dialer_proxy:"Self-Loop",
+        landing_node:{type:"ss",server:"198.51.100.88",port:8388,cipher:"aes-256-gcm",password:"strong-aead-pass"},
+      },
+    });
+    assert.equal(badSelfCycle.error,true);
+    assert.match(badSelfCycle.message,/DIALER_PROXY_CYCLE/);
+
+    // 1b. Valid 2-hop separation: Transit-Front (Node-A/Node-B) -> Static-Home-US (SS-2022 + dialer-proxy) -> Dedicated-Home-Egress -> domain rule
+    const ss2022Key=Buffer.alloc(16,9).toString("base64");
+    const chainPrev=await tool(f.v,"preview_change",{
+      action:"upsert_chained_proxy",
+      chained_proxy_spec:{
+        name:"Static-Home-US",
+        front_group_spec:{
+          name:"Transit-Front",
+          type:"url-test",
+          filter_regex:"^Node-",
+        },
+        landing_node:{
+          type:"ss",
+          server:"198.51.100.99",
+          port:18443,
+          cipher:"2022-blake3-aes-128-gcm",
+          password:ss2022Key,
+          udp:true,
+        },
+        expose_group:{
+          name:"Dedicated-Home-Egress",
+          type:"fallback",
+          fallback_to:"Proxy",
+        },
+        route_domains:["openai-pro.example.test"],
+      },
+    });
+    assert.equal(chainPrev.valid,true,JSON.stringify(chainPrev));
+    const chainApp=await tool(f.v,"apply_change",{preview_id:chainPrev.preview_id,confirm_preview:chainPrev.confirm_preview});
+    assert.equal(chainApp.ok,true,JSON.stringify(chainApp));
+
+    const savedProxies=parseConfig(await readFile(path.join(f.root,"profiles","M-proxies.yaml"),"utf8")).data;
+    assert.equal(savedProxies.prepend[0].name,"Static-Home-US");
+    assert.equal(savedProxies.prepend[0]["dialer-proxy"],"Transit-Front");
+    const savedRules=parseConfig(await readFile(path.join(f.root,"profiles","M-rules.yaml"),"utf8")).data;
+    assert.ok(savedRules.prepend.includes("DOMAIN-SUFFIX,openai-pro.example.test,Dedicated-Home-Egress"));
+
+    // 1c. remove_chained_proxy cleanly unmounts landing node, HA group, front group & routed rules (passes real mihomo -t)
+    const rmChainPrev=await tool(f.v,"preview_change",{
+      action:"remove_chained_proxy",
+      chained_proxy_spec:{
+        name:"Static-Home-US",
+        expose_group_name:"Dedicated-Home-Egress",
+        remove_front_group_name:"Transit-Front",
+      },
+    });
+    assert.equal(rmChainPrev.valid,true,JSON.stringify(rmChainPrev));
+    const rmChainApp=await tool(f.v,"apply_change",{preview_id:rmChainPrev.preview_id,confirm_preview:rmChainPrev.confirm_preview});
+    assert.equal(rmChainApp.ok,true);
+    const cleanedProxies=parseConfig(await readFile(path.join(f.root,"profiles","M-proxies.yaml"),"utf8")).data;
+    assert.equal(cleanedProxies.prepend.length,0);
+
+    // 2. Deep TUN / DNS escape checks in audit_ip_leak (missing any:53 dns-hijack, mtu > 1500, and bootstrap DNS deadlock)
+    const riskyHost=`mode: rule\nmixed-port: 18997\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - https://1.1.1.1/dns-query\nproxies:\n  - { name: Node-Domain, type: ss, server: entry.unbootstrapped-provider.test, port: 443, cipher: aes-256-gcm, password: pwd }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [Node-Domain, DIRECT] }\nrules:\n  - 'MATCH,Proxy'\n`;
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),riskyHost);
+    deepLeakSrv=http.createServer((req,res)=>{
+      const u=new URL(req.url,"http://localhost");
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/configs") return res.end(JSON.stringify({
+        mode:"rule",
+        "mixed-port":18997,
+        tun:{enable:true,"strict-route":false,"dns-hijack":[],mtu:9000},
+      }));
+      if(u.pathname==="/proxies") return res.end(JSON.stringify({proxies:{Proxy:{name:"Proxy",type:"Selector",now:"Node-Domain",all:["Node-Domain"]}}}));
+      if(u.pathname==="/rules") return res.end(JSON.stringify({rules:[{index:0,type:"Match",payload:"",proxy:"Proxy",extra:{disabled:false}}]}));
+      res.end("{}");
+    });
+    await new Promise(r=>deepLeakSrv.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${deepLeakSrv.address().port}`;
+
+    const deepLeak=await tool(f.v,"audit_ip_leak",{});
+    assert.equal(deepLeak.leakDetected,true,JSON.stringify(deepLeak));
+    const lCodes=deepLeak.vectors.map(v=>v.code);
+    assert.ok(lCodes.includes("TUN_DNS_HIJACK_MISSING_ANY53"),JSON.stringify(lCodes));
+    assert.ok(lCodes.includes("TUN_MTU_FRAGMENTATION_RISK"),JSON.stringify(lCodes));
+    assert.ok(lCodes.includes("PROVIDER_BOOTSTRAP_DNS_DEADLOCK_OR_LEAK"),JSON.stringify(lCodes));
+    assert.ok(deepLeak.suggestedTunPostureArgs);
+    assert.equal(deepLeak.suggestedTunPostureArgs.strict_route,true);
+    assert.deepEqual(deepLeak.suggestedTunPostureArgs.dns_hijack,["any:53"]);
+    assert.equal(deepLeak.suggestedTunPostureArgs.mtu,1400);
+
+    // Verify suggestedTunPostureArgs works directly with configure_tun_posture preview
+    const tunFixPrev=await tool(f.v,"configure_tun_posture",deepLeak.suggestedTunPostureArgs);
+    assert.equal(tunFixPrev.dryRun,true,JSON.stringify(tunFixPrev));
+    assert.equal(tunFixPrev.afterTun.mtu,1400);
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(deepLeakSrv) await new Promise(r=>deepLeakSrv.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});

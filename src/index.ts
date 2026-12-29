@@ -4,11 +4,11 @@ import { callTool, runSummary, toolNames, type ToolName } from "./intent.js";
 import { resolvePaths, Vault } from "./safety.js";
 
 export function createServer(vault = new Vault(resolvePaths())) {
-  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "1.8.0" });
+  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "1.9.0" });
   const readConfig = z.object({
     profile: z.string().optional(), controller: z.string().optional(), unix_socket: z.string().optional(), named_pipe: z.string().optional(),
   });
-  const actionEnum = z.enum(["domain_direct", "domain_node", "offload_process", "lan_guard", "upsert_group", "prepend_rules", "remove_rules", "configure_dns", "upsert_ruleset", "remove_ruleset"]);
+  const actionEnum = z.enum(["domain_direct", "domain_node", "offload_process", "lan_guard", "upsert_group", "remove_group", "upsert_proxy", "remove_proxy", "prepend_rules", "remove_rules", "configure_dns", "upsert_ruleset", "remove_ruleset", "upsert_chained_proxy", "remove_chained_proxy"]);
   const recipeEnum = z.enum(["service_egress", "tun_safe_guard", "cloudflare_human_friendly", "browser_privacy_shield"]);
   const recipeSpecSchema = z.object({
     services: z.array(z.string().min(1).max(64)).min(1).max(12).optional(),
@@ -54,7 +54,26 @@ export function createServer(vault = new Vault(resolvePaths())) {
     tolerance: z.number().int().min(0).max(10000).optional(),
     lazy: z.boolean().optional(),
     strategy: z.enum(["consistent-hashing", "round-robin", "sticky-sessions"]).optional(),
+    dialer_proxy: z.string().min(1).max(120).optional(),
     position: z.enum(["prepend", "append"]).optional(),
+  });
+  const chainedProxySpecSchema = z.object({
+    name: z.string().min(1).max(80),
+    dialer_proxy: z.string().min(1).max(80).optional(),
+    front_group_spec: groupSpecSchema.optional(),
+    landing_node: z.record(z.string(), z.unknown()).optional(),
+    existing_landing_proxies: z.array(z.string().min(1)).optional(),
+    landing_filter_regex: z.string().max(240).optional(),
+    group_type: z.enum(["select", "fallback", "url-test", "load-balance"]).optional(),
+    expose_group: z.object({
+      name: z.string().min(1).max(80),
+      type: z.enum(["select", "fallback"]).optional(),
+      fallback_to: z.string().min(1).max(80).optional(),
+    }).optional(),
+    route_domains: z.array(z.string().min(1).max(253)).max(100).optional(),
+    expose_group_name: z.string().max(80).optional(),
+    remove_front_group_name: z.string().max(80).optional(),
+    allow_loopback_landing: z.boolean().optional(),
   });
   const rulesetSpecSchema = z.object({
     name: z.string().min(1).max(64),
@@ -74,6 +93,9 @@ export function createServer(vault = new Vault(resolvePaths())) {
     group: z.string().optional(),
     ips: z.array(z.string()).optional(),
     group_spec: groupSpecSchema.optional(),
+    group_names: z.array(z.string().min(1)).max(50).optional(),
+    proxy_spec: z.record(z.string(), z.unknown()).optional(),
+    chained_proxy_spec: chainedProxySpecSchema.optional(),
     ruleset_spec: rulesetSpecSchema.optional(),
     rules: z.array(z.string().min(1)).max(500).optional(),
     dns: z.record(z.string(), z.unknown()).optional(),
@@ -92,6 +114,9 @@ export function createServer(vault = new Vault(resolvePaths())) {
     group: z.string().optional(),
     ips: z.array(z.string()).optional(),
     group_spec: groupSpecSchema.optional(),
+    group_names: z.array(z.string().min(1)).max(50).optional(),
+    proxy_spec: z.record(z.string(), z.unknown()).optional(),
+    chained_proxy_spec: chainedProxySpecSchema.optional(),
     ruleset_spec: rulesetSpecSchema.optional(),
     rules: z.array(z.string().min(1)).max(500).optional(),
     dns: z.record(z.string(), z.unknown()).optional(),

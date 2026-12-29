@@ -1,4 +1,6 @@
 import path from "node:path";
+import { networkInterfaces } from "node:os";
+import { isIP } from "node:net";
 import { clip, hash, runProcess, type Vault } from "./safety.js";
 import { serializeConfig, splitTopLevelRule, validateConfig, parseConfig, object, type Finding } from "./schema.js";
 import { ControllerError, MihomoClient } from "./client.js";
@@ -30,11 +32,12 @@ import { readClientRuntimeConfigs } from "./drivers.js";
 import { captureSubscriptionInventory, computeSubscriptionDiff, handleDiffSubscriptionUpdate, saveSubscriptionBaseline } from "./sub_diff.js";
 import { handleExportPolicyBundle, handleImportPolicyBundle } from "./blueprint.js";
 import { handleAuditProxySecurity, handleDiagnoseConnectionStall } from "./security_stall.js";
+import { expandChainedProxyBundleSteps } from "./chained_proxy.js";
 
 export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "audit_proxy_security" | "diagnose_connection_stall" | "compare_profiles" | "export_policy_bundle" | "import_policy_bundle" | "diff_subscription_update" | "update_subscription" | "sync_runtime_ui" | "adapter_status";
 export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "audit_proxy_security", "diagnose_connection_stall", "compare_profiles", "export_policy_bundle", "import_policy_bundle", "diff_subscription_update", "update_subscription", "sync_runtime_ui", "adapter_status"];
 
-const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns", "upsert_ruleset", "remove_ruleset"]);
+const COMPANION_ACTIONS = new Set(["upsert_group", "remove_group", "upsert_proxy", "remove_proxy", "prepend_rules", "remove_rules", "remove_rules_by_targets", "configure_dns", "upsert_ruleset", "remove_ruleset", "upsert_chained_proxy", "remove_chained_proxy"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
 const PROVIDER_DNS_KEYS = ["nameserver-policy", "proxy-server-nameserver", "proxy-server-nameserver-policy"] as const;
 
@@ -83,7 +86,8 @@ const ERROR_RECOVERY_HINTS: Record<string, string> = {
   SYSTEM_PROXY_SCOPE: "Pass scope='explicit_offload' after verifying system bypass rules.",
   DNS_CONSTRAINT: "Either set respect-rules:false or configure a non-empty proxy-server-nameserver list.",
   SCOPED_DRAIN_LIMIT: "Pass 1..5 concrete second-level domain suffixes (max_close <= 50) with confirm.",
-  SECURITY_SANDBOX: "Use an unauthenticated public https:// URL (e.g. GitHub raw / CDN) and alphanumeric/dash/underscore ruleset name.",
+  SECURITY_SANDBOX: "Use an unauthenticated public https:// URL or strong AEAD/TLS proxy spec without skip-cert-verify:true.",
+  DIALER_PROXY_CYCLE: "Ensure the landing node/group and its upstream dialer_proxy do not reference or contain each other.",
   PROVIDER_NAME_REQUIRED: "Pass an existing provider name visible in the live controller, never a subscription URL.",
   LOCK_ACTIVE: "Wait for the active operation to complete; stale locks from dead PIDs are reclaimed automatically.",
   UNAVAILABLE: "Ensure Clash Verge Rev is running and the local controller (Pipe/Unix/Loopback) is reachable.",
@@ -483,11 +487,24 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
         const expanded = expandRulesetBundleSteps(p, v.action, v.ruleset_spec);
         effectiveChanges = expanded.changes;
         effectiveLabel = effectiveLabel || expanded.label;
-      } else if (Array.isArray(effectiveChanges) && effectiveChanges.some((s: any) => (s?.action === "upsert_ruleset" || s?.action === "remove_ruleset") && !s?.companion)) {
+      } else if (v.action === "upsert_chained_proxy" || v.action === "remove_chained_proxy") {
+        if (v.changes || v.patch || v.raw_yaml !== undefined || v.profile_based_on) {
+          throw new Error(`When action='${v.action}' is provided, omit changes, patch, raw_yaml, and profile_based_on.`);
+        }
+        const expanded = expandChainedProxyBundleSteps(p, v.action, v.chained_proxy_spec);
+        effectiveChanges = expanded.changes;
+        effectiveLabel = effectiveLabel || expanded.label;
+      } else if (
+        Array.isArray(effectiveChanges)
+        && effectiveChanges.some((s: any) => (["upsert_ruleset", "remove_ruleset", "upsert_chained_proxy", "remove_chained_proxy"].includes(s?.action)) && !s?.companion)
+      ) {
         const flattened: Record<string, any>[] = [];
         for (const s of effectiveChanges) {
           if ((s?.action === "upsert_ruleset" || s?.action === "remove_ruleset") && !s?.companion) {
             const expanded = expandRulesetBundleSteps(p, s.action, s.ruleset_spec);
+            flattened.push(...expanded.changes);
+          } else if ((s?.action === "upsert_chained_proxy" || s?.action === "remove_chained_proxy") && !s?.companion) {
+            const expanded = expandChainedProxyBundleSteps(p, s.action, s.chained_proxy_spec);
             flattened.push(...expanded.changes);
           } else {
             flattened.push(s);
@@ -498,7 +515,11 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
 
       // Multi-file atomic bundle preview
       if (Array.isArray(effectiveChanges)) {
-        if (!v.recipe && v.action !== "upsert_ruleset" && v.action !== "remove_ruleset" && (v.companion || v.action || v.patch || v.raw_yaml !== undefined || v.profile_based_on)) {
+        if (
+          !v.recipe
+          && !["upsert_ruleset", "remove_ruleset", "upsert_chained_proxy", "remove_chained_proxy"].includes(v.action)
+          && (v.companion || v.action || v.patch || v.raw_yaml !== undefined || v.profile_based_on)
+        ) {
           throw new Error("When changes[] is provided, omit top-level companion, action, patch, raw_yaml, and profile_based_on.");
         }
         if (!["local", "remote"].includes(p.item.type)) throw new Error("Bundle preview requires a local or remote host profile.");
@@ -983,12 +1004,65 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       }
     }
 
-    const tunObj = object(liveConfigs?.tun);
-    const tunEnabled = Boolean(tunObj.enable);
+    const tunObj = { ...object(synthData.tun), ...object(liveConfigs?.tun) };
+    const tunEnabled = Boolean(liveConfigs?.tun?.enable ?? synthData.tun?.enable);
     const strictRoute = Boolean(tunObj["strict-route"]);
+    const dnsHijackList: string[] = Array.isArray(tunObj["dns-hijack"])
+      ? tunObj["dns-hijack"].filter((x: unknown): x is string => typeof x === "string")
+      : [];
+    const hasAny53Hijack = dnsHijackList.some((h) => /(?:^|\/\/)(?:any|0\.0\.0\.0):53$/i.test(h.trim()));
+    const tunMtu = typeof tunObj.mtu === "number" ? tunObj.mtu : null;
+
     const dnsObj = object(synthData.dns);
     const enhancedMode = String(dnsObj["enhanced-mode"] ?? "normal");
     const hasProxyFallback = Array.isArray(dnsObj.fallback) && dnsObj.fallback.some((s: unknown) => typeof s === "string" && s.includes("#"));
+    const respectRules = dnsObj["respect-rules"] === true;
+    const proxyServerNameservers: string[] = Array.isArray(dnsObj["proxy-server-nameserver"])
+      ? dnsObj["proxy-server-nameserver"].filter((x: unknown): x is string => typeof x === "string")
+      : [];
+    const nsPolicyObj = object(dnsObj["nameserver-policy"]);
+
+    // Inspect whether host profile has domain-based proxy servers without bootstrap DNS coverage
+    const hostProjForDns = await out.readProject(sel).catch(() => null);
+    const domainProxyServers = [...new Set(
+      (Array.isArray(hostProjForDns?.data?.proxies) ? hostProjForDns!.data.proxies : [])
+        .map((p: any) => (typeof p?.server === "string" ? p.server.trim().toLowerCase() : ""))
+        .filter((s: string) => s.length > 0 && isIP(s) === 0 && !isLoopback(s) && s !== "localhost"),
+    )];
+    const primaryNameservers: string[] = Array.isArray(dnsObj.nameserver)
+      ? dnsObj.nameserver.filter((x: unknown): x is string => typeof x === "string")
+      : [];
+    const primaryNsAllOverseasOrTunneled = primaryNameservers.length > 0 && primaryNameservers.every(
+      (u) => u.includes("#") || /1\.1\.1\.1|8\.8\.8\.8|9\.9\.9\.9|dns\.google|cloudflare-dns\.com|quad9\.net/i.test(u),
+    );
+    const uncoveredProviderServers = domainProxyServers.filter((srv) => {
+      const coveredByPolicy = Object.keys(nsPolicyObj).some((pat) => {
+        const cleanPat = pat.toLowerCase().replace(/^\+\./, "").replace(/^\./, "");
+        return srv === cleanPat || srv.endsWith(`.${cleanPat}`);
+      });
+      return !coveredByPolicy;
+    });
+    const bootstrapDnsRisk = (respectRules && proxyServerNameservers.length === 0)
+      || (primaryNsAllOverseasOrTunneled && proxyServerNameservers.length === 0 && uncoveredProviderServers.length > 0);
+
+    // Pure-Node (zero subprocess) host multi-homed & global IPv6 interface check
+    const rawIfaces = networkInterfaces();
+    let activeExternalInterfaceCount = 0;
+    let hasPhysicalGlobalIpv6 = false;
+    for (const [ifName, addrs] of Object.entries(rawIfaces)) {
+      if (!Array.isArray(addrs)) continue;
+      const nonInternal = addrs.filter((a) => !a.internal);
+      if (nonInternal.length === 0) continue;
+      activeExternalInterfaceCount++;
+      const isTunAdapter = /mihomo|meta|clash|utun|tun|wintun|sing-box/i.test(ifName);
+      if (!isTunAdapter) {
+        for (const a of nonInternal) {
+          if (a.family === "IPv6" && !a.address.toLowerCase().startsWith("fe80:") && !a.address.toLowerCase().startsWith("fc") && !a.address.toLowerCase().startsWith("fd")) {
+            hasPhysicalGlobalIpv6 = true;
+          }
+        }
+      }
+    }
 
     const vectors: Array<{ code: string; severity: "high" | "medium" | "info"; detail: string; remediation: string }> = [];
     if (leakedSites.length > 0) {
@@ -1004,7 +1078,39 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
         code: "TUN_SOFT_ROUTE_INTERFACE_LEAK",
         severity: "medium",
         detail: "TUN is active with strict-route:false. Applications or WebRTC STUN sockets that bind directly to your physical Wi-Fi/Ethernet IP can bypass the TUN default route and reveal your real IP.",
-        remediation: "Enable 'Strict Route' in Clash Verge Rev Settings -> TUN Settings, and set Browser WebRTC IP handling policy to 'Disable non-proxied UDP' if needed.",
+        remediation: "Enable strict_route:true via configure_tun_posture (see suggestedTunPostureArgs).",
+      });
+    }
+    if (tunEnabled && !hasAny53Hijack) {
+      vectors.push({
+        code: "TUN_DNS_HIJACK_MISSING_ANY53",
+        severity: "high",
+        detail: `TUN is active but tun.dns-hijack (${JSON.stringify(dnsHijackList)}) does not intercept 'any:53'. Applications with hardcoded DNS (8.8.8.8:53 / 114.114.114.114:53) or OS parallel resolvers can bypass Mihomo DNS and leak domain queries directly to your ISP.`,
+        remediation: "Set dns_hijack:['any:53'] via configure_tun_posture (see suggestedTunPostureArgs).",
+      });
+    }
+    if (tunEnabled && tunMtu !== null && tunMtu > 1500) {
+      vectors.push({
+        code: "TUN_MTU_FRAGMENTATION_RISK",
+        severity: "info",
+        detail: `TUN MTU is set to ${tunMtu} (> 1500). Nested proxy encapsulation over standard 1500-byte Ethernet / 1492-byte PPPoE broadband can cause PMTU blackholes, TLS stalls, and distinct packet-fragmentation signatures.`,
+        remediation: "Set mtu:1400 (or 1420) via configure_tun_posture.",
+      });
+    }
+    if (bootstrapDnsRisk) {
+      vectors.push({
+        code: "PROVIDER_BOOTSTRAP_DNS_DEADLOCK_OR_LEAK",
+        severity: "high",
+        detail: "Primary DNS uses overseas/tunneled resolvers (or respect-rules:true) while proxy-server-nameserver is empty and proxy server entry domains are not covered by nameserver-policy. This causes chicken-and-egg bootstrap deadlocks or plaintext fallback leaks.",
+        remediation: "Configure domestic DoH/DNS in proxy-server-nameserver (e.g. ['https://doh.pub/dns-query', '223.5.5.5']) or preserve provider nameserver-policy.",
+      });
+    }
+    if (process.platform === "win32" && tunEnabled && activeExternalInterfaceCount >= 2 && (!strictRoute || !hasAny53Hijack || (hasPhysicalGlobalIpv6 && dnsObj.ipv6 !== false))) {
+      vectors.push({
+        code: "WINDOWS_MULTI_HOMED_DNS_ESCAPE_RISK",
+        severity: (!strictRoute || !hasAny53Hijack) ? "medium" : "info",
+        detail: `Windows has ${activeExternalInterfaceCount} active external interfaces${hasPhysicalGlobalIpv6 ? " (with physical global IPv6)" : ""}. Windows Smart Multi-Homed Name Resolution (SMHNR) dispatches DNS queries across all interfaces in parallel unless TUN enforces strict-route:true + dns-hijack:['any:53'] and dns.ipv6:false.`,
+        remediation: "Enforce strict_route:true + dns_hijack:['any:53'] via configure_tun_posture and set dns.ipv6:false in merge companion.",
       });
     }
     if (enhancedMode !== "fake-ip") {
@@ -1034,15 +1140,22 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     }))];
     const fixRules = fixSuffixes.map((suf) => `DOMAIN-SUFFIX,${suf},${defaultGroup}`);
 
+    const needTunPostureFix = tunEnabled && (!strictRoute || !hasAny53Hijack || (tunMtu !== null && tunMtu > 1500));
+
     return {
       profile: sel,
-      leakDetected: leakedSites.length > 0 || (tunEnabled && !strictRoute),
+      leakDetected: vectors.some((vec) => vec.severity === "high" || vec.severity === "medium"),
       posture: {
         mode: liveConfigs?.mode ?? null,
         tunEnabled,
         strictRoute,
+        dnsHijackAny53: hasAny53Hijack,
+        tunMtu,
         dnsEnhancedMode: enhancedMode,
         dnsFallbackTunneled: hasProxyFallback,
+        bootstrapDnsSafe: !bootstrapDnsRisk,
+        activeExternalInterfaces: activeExternalInterfaceCount,
+        physicalGlobalIpv6Detected: hasPhysicalGlobalIpv6,
       },
       vectors,
       leakedSites,
@@ -1053,6 +1166,14 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
             action: "prepend_rules",
             label: `Route ${fixRules.length} IP-check domains through ${defaultGroup} to prevent real-IP exposure`,
             rules: fixRules,
+          }
+        : null,
+      suggestedTunPostureArgs: needTunPostureFix
+        ? {
+            action: "preview",
+            ...(!strictRoute ? { strict_route: true } : {}),
+            ...(!hasAny53Hijack ? { dns_hijack: ["any:53"] } : {}),
+            ...(tunMtu !== null && tunMtu > 1500 ? { mtu: 1400 } : {}),
           }
         : null,
     };
@@ -1337,8 +1458,9 @@ async function resolveCompanionStep(
   stagedOverrides: Map<string, Record<string, any>>,
 ): Promise<{ companion: "rules" | "proxies" | "groups" | "merge"; targetId: string; baseSha: string; baseText: string; guard: string[]; text: string; data: Record<string, any> }> {
   const inferredCompanion = step.companion || (
-    step.action === "upsert_group" ? "groups" :
-    step.action === "prepend_rules" || step.action === "remove_rules" ? "rules" :
+    step.action === "upsert_group" || step.action === "remove_group" ? "groups" :
+    step.action === "upsert_proxy" || step.action === "remove_proxy" ? "proxies" :
+    step.action === "prepend_rules" || step.action === "remove_rules" || step.action === "remove_rules_by_targets" ? "rules" :
     step.action === "configure_dns" ? "merge" : undefined
   );
   if (!inferredCompanion || !["rules", "proxies", "groups", "merge"].includes(inferredCompanion)) {
@@ -1465,6 +1587,19 @@ async function applyCompanionAction(
       try { new RegExp(spec.exclude_filter); } catch { throw new Error("Invalid exclude_filter regex in group_spec."); }
       groupObj["exclude-filter"] = spec.exclude_filter;
     }
+    if (typeof spec.dialer_proxy === "string" && spec.dialer_proxy.trim()) {
+      const dp = spec.dialer_proxy.trim();
+      if (["DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL"].includes(dp.toUpperCase()) || dp === name) {
+        throw new Error(`DIALER_PROXY_CYCLE: invalid dialer_proxy '${dp}' on group '${name}'.`);
+      }
+      if (!validInlineTargets.has(dp)) {
+        throw new Error(`dialer_proxy '${dp}' does not exist in host profile or companion proxies/groups.`);
+      }
+      if (members.includes(dp)) {
+        throw new Error(`DIALER_PROXY_CYCLE: group '${name}' cannot include its own dialer_proxy '${dp}' as a member.`);
+      }
+      groupObj["dialer-proxy"] = dp;
+    }
     if (["url-test", "fallback", "load-balance"].includes(spec.type)) {
       groupObj.url = spec.url || "https://www.gstatic.com/generate_204";
       groupObj.interval = spec.interval ?? 300;
@@ -1490,6 +1625,72 @@ async function applyCompanionAction(
     return serializeConfig({
       prepend: pos === "prepend" ? listPos : listOther,
       append: pos === "append" ? listPos : listOther,
+      delete: Array.isArray(currentData.delete) ? currentData.delete : [],
+    });
+  }
+
+  if (action === "remove_group") {
+    if (kind !== "groups") throw new Error("remove_group targets companion='groups'.");
+    const namesToRemove = new Set<string>(
+      (Array.isArray(step.group_names) ? step.group_names : (step.target ? [step.target] : []))
+        .map((x: unknown) => String(x ?? "").trim())
+        .filter(Boolean),
+    );
+    const curPrepend = Array.isArray(currentData.prepend) ? currentData.prepend.filter((g: any) => !namesToRemove.has(String(g?.name ?? ""))) : [];
+    const curAppend = Array.isArray(currentData.append) ? currentData.append.filter((g: any) => !namesToRemove.has(String(g?.name ?? ""))) : [];
+    return serializeConfig({
+      prepend: curPrepend,
+      append: curAppend,
+      delete: Array.isArray(currentData.delete) ? currentData.delete : [],
+    });
+  }
+
+  if (action === "upsert_proxy" || action === "remove_proxy") {
+    if (kind !== "proxies") throw new Error(`${action} targets companion='proxies'.`);
+    const curPrepend: any[] = Array.isArray(currentData.prepend) ? [...currentData.prepend] : [];
+    const curAppend: any[] = Array.isArray(currentData.append) ? [...currentData.append] : [];
+    const curDelete = Array.isArray(currentData.delete) ? currentData.delete : [];
+
+    if (action === "remove_proxy") {
+      const targetName = String(step.target ?? step.proxy_spec?.name ?? "").trim();
+      if (!targetName) throw new Error("remove_proxy requires target proxy name.");
+      return serializeConfig({
+        prepend: curPrepend.filter((p) => p?.name !== targetName),
+        append: curAppend.filter((p) => p?.name !== targetName),
+        delete: curDelete,
+      });
+    }
+
+    const pSpec = object(step.proxy_spec);
+    const pName = String(pSpec.name ?? "").trim();
+    if (!pName || ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "GLOBAL"].includes(pName.toUpperCase())) {
+      throw new Error("Invalid or reserved proxy_spec.name.");
+    }
+    if (pSpec["skip-cert-verify"] === true) {
+      throw new Error("SECURITY_SANDBOX: upsert_proxy refuses skip-cert-verify:true to prevent TLS MITM decryption.");
+    }
+    const idx = curPrepend.findIndex((p) => p?.name === pName);
+    if (idx >= 0) curPrepend[idx] = pSpec;
+    else curPrepend.push(pSpec);
+    return serializeConfig({
+      prepend: curPrepend,
+      append: curAppend.filter((p) => p?.name !== pName),
+      delete: curDelete,
+    });
+  }
+
+  if (action === "remove_rules_by_targets") {
+    if (kind !== "rules") throw new Error("remove_rules_by_targets targets companion='rules'.");
+    const targetSet = new Set<string>((Array.isArray(step.targets) ? step.targets : []).map((t: unknown) => String(t ?? "").trim()).filter(Boolean));
+    const keepRule = (r: unknown): r is string => {
+      if (typeof r !== "string") return false;
+      const parts = splitTopLevelRule(r.trim());
+      const dest = parts[0]?.toUpperCase() === "MATCH" ? parts[1] : (parts.length >= 3 ? parts[2] : parts[parts.length - 1]);
+      return !targetSet.has(dest);
+    };
+    return serializeConfig({
+      prepend: (Array.isArray(currentData.prepend) ? currentData.prepend : []).filter(keepRule),
+      append: (Array.isArray(currentData.append) ? currentData.append : []).filter(keepRule),
       delete: Array.isArray(currentData.delete) ? currentData.delete : [],
     });
   }
