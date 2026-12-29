@@ -81,4 +81,5 @@ jobs:
             | docker run --rm -i clash-verge-agent-mcp:ci)"
           echo "$RESP" | grep -q '"select_optimal_proxy"'
           echo "$RESP" | grep -q '"export_policy_bundle"'
-          echo "$RESP" | grep -q '"import_policy_bundle"'
+          echo "$RESP" | grep -q '"audit_proxy_security"'
+          echo "$RESP" | grep -q '"diagnose_connection_stall"'

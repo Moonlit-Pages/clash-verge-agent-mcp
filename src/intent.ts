@@ -29,9 +29,10 @@ import { handleCompareProfiles } from "./doctor.js";
 import { readClientRuntimeConfigs } from "./drivers.js";
 import { captureSubscriptionInventory, computeSubscriptionDiff, handleDiffSubscriptionUpdate, saveSubscriptionBaseline } from "./sub_diff.js";
 import { handleExportPolicyBundle, handleImportPolicyBundle } from "./blueprint.js";
+import { handleAuditProxySecurity, handleDiagnoseConnectionStall } from "./security_stall.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "compare_profiles" | "export_policy_bundle" | "import_policy_bundle" | "diff_subscription_update" | "update_subscription" | "sync_runtime_ui" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "compare_profiles", "export_policy_bundle", "import_policy_bundle", "diff_subscription_update", "update_subscription", "sync_runtime_ui", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "audit_proxy_security" | "diagnose_connection_stall" | "compare_profiles" | "export_policy_bundle" | "import_policy_bundle" | "diff_subscription_update" | "update_subscription" | "sync_runtime_ui" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "audit_proxy_security", "diagnose_connection_stall", "compare_profiles", "export_policy_bundle", "import_policy_bundle", "diff_subscription_update", "update_subscription", "sync_runtime_ui", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns", "upsert_ruleset", "remove_ruleset"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -1187,6 +1188,24 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
         },
       },
     };
+  }
+  if (name === "audit_proxy_security") {
+    return await handleAuditProxySecurity(out, { ...v, profile: pid(v.profile) }, signal);
+  }
+  if (name === "diagnose_connection_stall") {
+    return await handleDiagnoseConnectionStall(
+      out,
+      { ...v, profile: pid(v.profile) },
+      async (rules, dom, profUid) => {
+        const [geo, ruleSets] = await Promise.all([
+          loadGeoSite(out.paths.root),
+          loadProfileRuleSets(out, profUid),
+        ]);
+        const hit = rules.find((r) => !r.extra?.disabled && runtimeRuleMatchesTarget(r, dom, undefined, geo, undefined, undefined, undefined, ruleSets.sets));
+        return hit ? { index: hit.index ?? 0, type: String(hit.type ?? ""), payload: String(hit.payload ?? ""), proxy: String(hit.proxy ?? "DIRECT") } : null;
+      },
+      signal,
+    );
   }
   if (name === "compare_profiles") {
     return await handleCompareProfiles(out, pid(v.base_profile), String(v.target_profile ?? ""), loadCachedProviderCatalog);

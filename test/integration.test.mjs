@@ -1991,3 +1991,136 @@ test("v1.7.0: export_policy_bundle (zero-credential provider DNS stripping & sem
     await rm(dstMpDir,{recursive:true,force:true});
   }
 });
+test("v1.8.0: audit_proxy_security (MITM skip-cert-verify, weak stream cipher, missing uTLS, active Grade-F exposure & zero secret leak) and diagnose_connection_stall (dead node, QUIC UDP:443 blackhole, TLS x509 log & stale connection pool)",async()=>{
+  const f=await fixture();
+  let stallSrv;
+  try {
+    const secProfile=`mode: rule
+mixed-port: 18997
+proxies:
+  - name: "Node-Reality-A"
+    type: vless
+    server: reality-entry.secret-node.test
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: www.microsoft.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: REALITY_SECRET_PUBKEY_XYZ
+      short-id: 01ab
+  - name: "Node-Trojan-NoUtls-B"
+    type: trojan
+    server: trojan-entry.secret-node.test
+    port: 443
+    password: trojan-secret-password
+    sni: cdn.example.test
+  - name: "Node-VMess-LegacyMD5-C"
+    type: vmess
+    server: vmess-entry.secret-node.test
+    port: 443
+    uuid: 22222222-3333-4444-5555-666666666666
+    alterId: 16
+    cipher: auto
+    tls: true
+    client-fingerprint: chrome
+  - name: "Node-MITM-SkipCert-F"
+    type: trojan
+    server: mitm-risk.secret-node.test
+    port: 443
+    password: mitm-secret-password
+    skip-cert-verify: true
+  - name: "Node-WeakSS-RC4-F"
+    type: ss
+    server: weak-ss.secret-node.test
+    port: 8388
+    cipher: rc4-md5
+    password: weak-ss-password
+proxy-groups:
+  - { name: Proxy, type: select, proxies: ["Node-MITM-SkipCert-F", "Node-Reality-A", "Node-Trojan-NoUtls-B", DIRECT] }
+rules:
+  - 'DOMAIN-SUFFIX,chatgpt.example.test,Proxy'
+  - 'MATCH,Proxy'
+`;
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),secProfile);
+    await mkdir(path.join(f.root,"logs"),{recursive:true});
+    await writeFile(path.join(f.root,"logs","clash-verge.log"),[
+      'time="2026-12-29T01:00:01Z" level=warning msg="[TCP] dial Proxy (match DomainSuffix/chatgpt.example.test) to api.chatgpt.example.test:443 error: remote error: tls: handshake failure"',
+      'time="2026-12-29T01:00:02Z" level=error msg="[UDP] quic dial 443 i/o timeout"',
+      'time="2026-12-29T01:00:03Z" level=warning msg="[DNS] dns resolve failed: server misbehaving"',
+    ].join("\n")+"\n");
+
+    stallSrv=http.createServer((req,res)=>{
+      const u=new URL(req.url,"http://localhost");
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/configs") return res.end(JSON.stringify({mode:"rule",ipv6:false,"mixed-port":18997}));
+      if(u.pathname==="/proxies") return res.end(JSON.stringify({proxies:{
+        Proxy:{name:"Proxy",type:"Selector",now:"Node-MITM-SkipCert-F",all:["Node-MITM-SkipCert-F","Node-Reality-A","Node-Trojan-NoUtls-B"]},
+      }}));
+      if(u.pathname.startsWith("/proxies/")&&u.pathname.endsWith("/delay")){
+        // Active node Node-MITM-SkipCert-F times out (delay: 0)!
+        return res.end(JSON.stringify({delay:0,message:"Timeout"}));
+      }
+      if(u.pathname==="/group/Proxy/delay"){
+        return res.end(JSON.stringify({"Node-MITM-SkipCert-F":0,"Node-Reality-A":52,"Node-Trojan-NoUtls-B":68}));
+      }
+      if(u.pathname==="/rules") return res.end(JSON.stringify({rules:[
+        {index:0,type:"DomainSuffix",payload:"chatgpt.example.test",proxy:"Proxy",extra:{disabled:false}},
+        {index:1,type:"Match",payload:"",proxy:"Proxy",extra:{disabled:false}},
+      ]}));
+      if(u.pathname==="/connections") return res.end(JSON.stringify({connections:[
+        {
+          id:"c-quic-blackhole",
+          start:new Date(Date.now()-8000).toISOString(),
+          upload:2450,
+          download:0,
+          chains:["Node-MITM-SkipCert-F","Proxy"],
+          metadata:{network:"udp",destinationPort:"443",host:"api.chatgpt.example.test"},
+        },
+        {
+          id:"c-stale-pool",
+          start:new Date(Date.now()-20000).toISOString(),
+          upload:1200,
+          download:5000,
+          chains:["Node-Trojan-NoUtls-B","Proxy"],
+          metadata:{network:"tcp",destinationPort:"443",host:"api.chatgpt.example.test"},
+        },
+      ]}));
+      if(u.pathname==="/logs") return res.end("");
+      res.end("{}");
+    });
+    await new Promise(r=>stallSrv.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${stallSrv.address().port}`;
+
+    // 1. audit_proxy_security grades A/B/C/F accurately, detects active Grade-F exposure, and leaks ZERO secrets/hosts
+    const sec=await tool(f.v,"audit_proxy_security",{include_all_nodes:true});
+    const secJson=JSON.stringify(sec);
+    assert.doesNotMatch(secJson,/secret-node\.test|11111111-2222|REALITY_SECRET_PUBKEY|trojan-secret-password|mitm-secret-password|weak-ss-password/);
+    assert.equal(sec.highRiskDetected,true,secJson);
+    assert.deepEqual(sec.gradeSummary,{A:1,B:1,C:1,F:2});
+    assert.equal(sec.activeExposure.exposedGroups.length,1);
+    assert.equal(sec.activeExposure.exposedGroups[0].activeLeaf,"Node-MITM-SkipCert-F");
+    const vCodes=sec.vectors.map(v=>v.code);
+    assert.ok(vCodes.includes("TLS_SKIP_CERT_VERIFY_MITM"));
+    assert.ok(vCodes.includes("DEPRECATED_WEAK_CIPHER"));
+    assert.ok(vCodes.includes("VMESS_LEGACY_MD5_ALTERID"));
+    assert.ok(vCodes.includes("MISSING_UTLS_CLIENT_FINGERPRINT"));
+
+    // 2. diagnose_connection_stall fuses dead-node probe, QUIC UDP:443 0-byte blackhole, TLS log errors, DNS failure & stale connection pool
+    const stall=await tool(f.v,"diagnose_connection_stall",{domain:"api.chatgpt.example.test",sample_logs_ms:300});
+    assert.equal(stall.healthy,false,JSON.stringify(stall));
+    assert.equal(stall.activeRoute.activeLeaf,"Node-MITM-SkipCert-F");
+    assert.equal(stall.activeRoute.activeLeafAlive,false);
+    assert.equal(stall.activeRoute.healthyAlternatives[0].name,"Node-Reality-A");
+    const rcCodes=stall.rootCauses.map(r=>r.code);
+    assert.ok(rcCodes.includes("ACTIVE_NODE_DEAD_OR_BLOCKED"),JSON.stringify(rcCodes));
+    assert.ok(rcCodes.includes("QUIC_UDP_443_BLACKHOLE"),JSON.stringify(rcCodes));
+    assert.ok(rcCodes.includes("TLS_HANDSHAKE_OR_CERT_FAILURE"),JSON.stringify(rcCodes));
+    assert.ok(rcCodes.includes("DNS_OR_PROVIDER_RESOLVE_FAILURE"),JSON.stringify(rcCodes));
+    assert.ok(rcCodes.includes("STALE_CONNECTION_POOL_OR_FAKEIP_DRIFT"),JSON.stringify(rcCodes));
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(stallSrv) await new Promise(r=>stallSrv.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});

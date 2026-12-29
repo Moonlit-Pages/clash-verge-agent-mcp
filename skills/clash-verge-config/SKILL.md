@@ -42,6 +42,8 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `diff_runtime` `audit_companions` | 只读；对比磁盘合成配置与实时运行时漂移，并在订阅刷新后扫描配套层悬空节点/组/DNS 引用与死规则、生成一键自愈预览建议 |
 | `audit_ip_leak` | 只读；审计常见 IP 查询站是否被订阅隐藏规则强制 `DIRECT`、TUN 是否缺少 `strict-route` 导致物理网卡绕过泄漏、以及 DNS 防污染状态，自动生成修复预览参数 |
 | `audit_captcha_friction` | 只读；审计 Cloudflare Turnstile / CAPTCHA 验证框与网页主出口是否撕裂、双栈 IPv4/IPv6 是否漂移以及订阅中是否存在低风控家宽原生节点（只做合法网络路由一致性与 ISP 出口优选，不篡改浏览器指纹） |
+| `audit_proxy_security` | 只读脱敏；静态审计节点池是否存在 `skip-cert-verify:true` TLS 中间人风险、淘汰弱加密算法、uTLS 指纹缺失，以及当前活动组是否正在走高危节点 |
+| `diagnose_connection_stall` | 只读脱敏；融合实时节点测速、活跃连接表（单向 0 字节 QUIC UDP:443 黑洞、陈旧连接池）与内核错误日志，一键定位网页卡顿/断流根因 |
 | `compare_profiles` | 只读；对比两个 Profile 的节点地区分布、策略组差异及当前配套层迁移兼容性 |
 | `export_policy_bundle` | 只读脱敏；将当前配套层分流架构一键导出为零凭据可移植策略蓝图（剥离机场入口域名与密钥，泛化地区与家宽 ISP 语义槽位） |
 | `import_policy_bundle` | 写预审候选（需后续 `apply_change` 确认）；跨机/跨端自动结合目标订阅与 `ASN.mmdb` 重绑定节点槽位与主 Selector 名称并经 `mihomo -t` 校验 |
