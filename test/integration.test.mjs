@@ -1937,3 +1937,57 @@ test("v1.6.0: diff_subscription_update (added/removed/residential/multiplier del
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v1.7.0: export_policy_bundle (zero-credential provider DNS stripping & semantic region/residential generalization) -> import_policy_bundle cross-client rebinding onto Mihomo Party with real mihomo -t",async()=>{
+  const srcVergeDir=await mkdtemp(path.join(tmpdir(),"bp-verge-src-"));
+  const dstMpDir=await mkdtemp(path.join(tmpdir(),"bp-mp-dst-"));
+  try {
+    // 1. Source Machine: Clash Verge Rev with Airport-A ("entry-a.secret-airport.test", tokenized DoH, US-Fallback + Residential-Auto)
+    await mkdir(path.join(srcVergeDir,"profiles"),{recursive:true});
+    const srcHost=`mode: rule\nmixed-port: 18997\ndns:\n  enable: true\n  nameserver:\n    - 223.5.5.5\n  nameserver-policy:\n    entry-a.secret-airport.test: 223.5.5.5\nproxies:\n  - { name: "🇺🇸US-AirportA-01", type: socks5, server: entry-a.secret-airport.test, port: 1080, password: secret-a-pwd }\n  - { name: "🇭🇰HK-AirportA-家宽08", type: socks5, server: entry-a.secret-airport.test, port: 1081, password: secret-a-pwd }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: ["🇺🇸US-AirportA-01", "🇭🇰HK-AirportA-家宽08", DIRECT] }\nrules:\n  - 'MATCH,Proxy'\n`;
+    await writeFile(path.join(srcVergeDir,"profiles","L-src.yaml"),srcHost);
+    await writeFile(path.join(srcVergeDir,"profiles","G-src.yaml"),`prepend:\n  - name: US-Fallback\n    type: fallback\n    proxies: ["🇺🇸US-AirportA-01"]\n    url: https://www.gstatic.com/generate_204\n    interval: 300\n  - name: Residential-Auto\n    type: fallback\n    proxies: ["🇭🇰HK-AirportA-家宽08"]\n    url: https://www.gstatic.com/generate_204\n    interval: 300\nappend: []\ndelete: []\n`);
+    await writeFile(path.join(srcVergeDir,"profiles","R-src.yaml"),`prepend:\n  - 'DOMAIN-SUFFIX,chatgpt.example.test,US-Fallback'\n  - 'DOMAIN-SUFFIX,challenges.cloudflare.com,Proxy'\n  - 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'\nappend: []\ndelete: []\n`);
+    await writeFile(path.join(srcVergeDir,"profiles","M-src.yaml"),`dns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  nameserver:\n    - https://doh.pub/dns-query\n  fallback:\n    - https://1.1.1.1/dns-query#US-Fallback\n  nameserver-policy:\n    entry-a.secret-airport.test: 223.5.5.5\n    secret-doh.example.test: https://dns.example.test/dns-query/super-secret-token-12345\n    '+.cn': 223.5.5.5\n`);
+    await writeFile(path.join(srcVergeDir,"profiles.yaml"),`current: L-src\nitems:\n  - uid: L-src\n    type: remote\n    name: AirportA\n    url: https://sub.secret-airport.test/api/v1?token=TOPSECRET123\n    file: L-src.yaml\n    option:\n      groups: G-src\n      rules: R-src\n      merge: M-src\n  - uid: G-src\n    type: groups\n    file: G-src.yaml\n  - uid: R-src\n    type: rules\n    file: R-src.yaml\n  - uid: M-src\n    type: merge\n    file: M-src.yaml\n`);
+
+    const vSrc=new Vault(resolvePaths(srcVergeDir));
+    const exported=await tool(vSrc,"export_policy_bundle",{label:"Golden Anti-CAPTCHA + US AI Blueprint"});
+    assert.equal(exported.ok,true,JSON.stringify(exported));
+    const bpText=JSON.stringify(exported.blueprint);
+    // Strict zero-credential verification: no airport server domain, no subscription token, no node names, no DoH secret token!
+    assert.doesNotMatch(bpText,/secret-airport|TOPSECRET|secret-a-pwd|super-secret-token|AirportA-01|AirportA-家宽08/);
+    assert.equal(exported.blueprint.dns["nameserver-policy"]["+.cn"],"223.5.5.5");
+    assert.equal(exported.blueprint.groups.length,2);
+
+    // 2. Destination Machine: Mihomo Party with Airport-B (different node names, main Selector named "🚀 节点选择", and ASN.mmdb identifying HKT residential IP!)
+    await mkdir(path.join(dstMpDir,"profiles"),{recursive:true});
+    const hktAsnRec=mmdbMap([["autonomous_system_number",mmdbUint32(4760)],["autonomous_system_organization",mmdbStr("HKT Limited")]]);
+    await writeFile(path.join(dstMpDir,"ASN.mmdb"),makeIpv4MmdbFixture("GeoLite2-ASN",119,hktAsnRec));
+    const dstHost=`mode: rule\nmixed-port: 18997\ndns:\n  enable: true\n  nameserver:\n    - 119.29.29.29\n  nameserver-policy:\n    entry-b.other-provider.test: 119.29.29.29\nproxies:\n  - { name: "America-Premium-B1", type: socks5, server: 198.51.100.55, port: 1080 }\n  - { name: "HongKong-PCCW-B2", type: socks5, server: 119.237.88.10, port: 1081 }\nproxy-groups:\n  - { name: "🚀 节点选择", type: select, proxies: ["America-Premium-B1", "HongKong-PCCW-B2", DIRECT] }\nrules:\n  - 'MATCH,🚀 节点选择'\n`;
+    await writeFile(path.join(dstMpDir,"profiles","mp_b.yaml"),dstHost);
+    await writeFile(path.join(dstMpDir,"profile.yaml"),`current: mp_b\nitems:\n  - id: mp_b\n    name: AirportB\n    type: remote\n    override: []\n`);
+
+    const vDst=new Vault(resolvePaths(dstMpDir));
+    const impPrev=await tool(vDst,"import_policy_bundle",{blueprint:exported.blueprint});
+    assert.equal(impPrev.valid,true,JSON.stringify(impPrev));
+    assert.equal(impPrev.rebindingReport.targetClientKind,"mihomo-party");
+    // Proxy automatically remapped to "🚀 节点选择"!
+    assert.equal(impPrev.rebindingReport.remappedTargets.Proxy,"🚀 节点选择");
+    // US-Fallback rebound to "America-Premium-B1", Residential-Auto rebound via ASN.mmdb AS4760 HKT to "HongKong-PCCW-B2"!
+    const usRebind=impPrev.rebindingReport.groupRebindings.find(g=>g.group==="US-Fallback");
+    const resRebind=impPrev.rebindingReport.groupRebindings.find(g=>g.group==="Residential-Auto");
+    assert.deepEqual(usRebind.matchedNodes,["America-Premium-B1"]);
+    assert.deepEqual(resRebind.matchedNodes,["HongKong-PCCW-B2"]);
+
+    // Apply imported bundle onto Mihomo Party & verify Airport-B's provider nameserver-policy was preserved!
+    const impApp=await tool(vDst,"apply_change",{preview_id:impPrev.preview_id,confirm_preview:impPrev.confirm_preview});
+    assert.equal(impApp.ok,true,JSON.stringify(impApp));
+    const dstMerge=parseConfig(await readFile(path.join(dstMpDir,"override","mp-merge-mp_b.yaml"),"utf8")).data;
+    assert.equal(dstMerge.dns["nameserver-policy"]["entry-b.other-provider.test"],"119.29.29.29");
+    const dstRules=parseConfig(await readFile(path.join(dstMpDir,"override","mp-rules-mp_b.yaml"),"utf8")).data;
+    assert.ok(dstRules["+rules"].includes("DOMAIN-SUFFIX,challenges.cloudflare.com,🚀 节点选择"));
+  } finally {
+    await rm(srcVergeDir,{recursive:true,force:true});
+    await rm(dstMpDir,{recursive:true,force:true});
+  }
+});

@@ -28,9 +28,10 @@ import { handleAuditCompanions } from "./audit.js";
 import { handleCompareProfiles } from "./doctor.js";
 import { readClientRuntimeConfigs } from "./drivers.js";
 import { captureSubscriptionInventory, computeSubscriptionDiff, handleDiffSubscriptionUpdate, saveSubscriptionBaseline } from "./sub_diff.js";
+import { handleExportPolicyBundle, handleImportPolicyBundle } from "./blueprint.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "compare_profiles" | "diff_subscription_update" | "update_subscription" | "sync_runtime_ui" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "compare_profiles", "diff_subscription_update", "update_subscription", "sync_runtime_ui", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "compare_profiles" | "export_policy_bundle" | "import_policy_bundle" | "diff_subscription_update" | "update_subscription" | "sync_runtime_ui" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "compare_profiles", "export_policy_bundle", "import_policy_bundle", "diff_subscription_update", "update_subscription", "sync_runtime_ui", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "prepend_rules", "remove_rules", "configure_dns", "upsert_ruleset", "remove_ruleset"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -1189,6 +1190,17 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
   }
   if (name === "compare_profiles") {
     return await handleCompareProfiles(out, pid(v.base_profile), String(v.target_profile ?? ""), loadCachedProviderCatalog);
+  }
+  if (name === "export_policy_bundle") {
+    return await handleExportPolicyBundle(out, { ...v, profile: pid(v.profile) }, loadCachedProviderCatalog);
+  }
+  if (name === "import_policy_bundle") {
+    return await handleImportPolicyBundle(
+      out,
+      { ...v, profile: pid(v.profile) },
+      loadCachedProviderCatalog,
+      (previewArgs) => dispatch("preview_change", previewArgs, out, signal),
+    );
   }
   if (name === "diff_subscription_update") {
     return await handleDiffSubscriptionUpdate(out, { ...v, profile: pid(v.profile) }, loadCachedProviderCatalog);
@@ -2438,5 +2450,5 @@ function expandRulesetBundleSteps(
 }
 
 export function runSummary(name: ToolName, args: Record<string, any>) {
-  return { name, mayModifyFiles: ["preview_change", "apply_change", "rollback_change", "set_network_switch", "configure_tun_posture", "selector_snapshot", "diff_subscription_update", "update_subscription", "sync_runtime_ui"].includes(name), canModifyLive: ["apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "inspect_connections", "flush_dns_cache", "selector_snapshot", "update_subscription", "sync_runtime_ui"].includes(name), args: redact(args) };
+  return { name, mayModifyFiles: ["preview_change", "apply_change", "rollback_change", "set_network_switch", "configure_tun_posture", "selector_snapshot", "import_policy_bundle", "diff_subscription_update", "update_subscription", "sync_runtime_ui"].includes(name), canModifyLive: ["apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "inspect_connections", "flush_dns_cache", "selector_snapshot", "update_subscription", "sync_runtime_ui"].includes(name), args: redact(args) };
 }

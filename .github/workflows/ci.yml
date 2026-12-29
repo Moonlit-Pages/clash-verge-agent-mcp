@@ -80,5 +80,5 @@ jobs:
             '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
             | docker run --rm -i clash-verge-agent-mcp:ci)"
           echo "$RESP" | grep -q '"select_optimal_proxy"'
-          echo "$RESP" | grep -q '"diff_subscription_update"'
-          echo "$RESP" | grep -q '"sync_runtime_ui"'
+          echo "$RESP" | grep -q '"export_policy_bundle"'
+          echo "$RESP" | grep -q '"import_policy_bundle"'
