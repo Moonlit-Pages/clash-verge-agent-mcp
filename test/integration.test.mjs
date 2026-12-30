@@ -3273,17 +3273,86 @@ rules:
     });
     const cliRes=await runAuditCli(["--min-score","95"]);
     const parsedAudit=JSON.parse(cliRes.out);
-    assert.equal(parsedAudit.version,"2.7.0");
+    assert.equal(parsedAudit.version,"2.8.0");
     assert.equal(typeof parsedAudit.healthScore,"number");
     assert.ok(parsedAudit.healthScore<95,JSON.stringify(parsedAudit));
     assert.equal(parsedAudit.passedGate,false);
     assert.equal(cliRes.code,1); // fails gate cleanly when healthScore < min-score 95!
+    assert.ok(parsedAudit.modules.ruleEfficiency?.available);
     assert.ok(!cliRes.out.includes("cli-secret-token-xyz"));
     assert.ok(!cliRes.out.includes("L-main"));
     assert.ok(!cliRes.out.includes(f.root));
   } finally {
     delete process.env.CLASH_VERGE_CONTROLLER;
     if(scSrv) await new Promise(r=>scSrv.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});
+test("v2.8.0: audit_rule_efficiency detects companion target-conflict shadowing, safe redundant companion rules, CIDR & domain-suffix subsumption, buried hot rules, and generates valid remove_rules compaction preview with real mihomo -t",async()=>{
+  const f=await fixture();
+  let effSrv;
+  try {
+    // Companion prepend has:
+    // 1. Broad DOMAIN-SUFFIX,microsoft.com,Proxy ABOVE narrower DOMAIN-SUFFIX,update.microsoft.com,DIRECT (HIGH-SEVERITY CONFLICT!)
+    // 2. Broad DOMAIN-SUFFIX,openai.com,Proxy ABOVE redundant same-target DOMAIN,api.openai.com,Proxy (SAFE COMPACTABLE!)
+    // 3. Broad IP-CIDR,10.0.0.0/8,DIRECT,no-resolve ABOVE redundant same-target IP-CIDR,10.20.0.0/16,DIRECT,no-resolve (SAFE COMPACTABLE!)
+    await writeFile(path.join(f.root,"profiles","M-rules.yaml"),`prepend:
+  - 'DOMAIN-SUFFIX,microsoft.com,Proxy'
+  - 'DOMAIN-SUFFIX,update.microsoft.com,DIRECT'
+  - 'DOMAIN-SUFFIX,openai.com,Proxy'
+  - 'DOMAIN,api.openai.com,Proxy'
+  - 'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve'
+  - 'IP-CIDR,10.20.0.0/16,DIRECT,no-resolve'
+append: []
+delete: []
+`);
+
+    effSrv=http.createServer((req,res)=>{
+      const u=new URL(req.url,"http://localhost");
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/rules") return res.end(JSON.stringify({rules:[
+        {index:0,type:"DomainSuffix",payload:"microsoft.com",proxy:"Proxy",extra:{hitCount:12,disabled:false}},
+        {index:1,type:"DomainSuffix",payload:"update.microsoft.com",proxy:"DIRECT",extra:{hitCount:0,disabled:false}},
+        {index:2,type:"DomainSuffix",payload:"openai.com",proxy:"Proxy",extra:{hitCount:40,disabled:false}},
+        {index:3,type:"Domain",payload:"api.openai.com",proxy:"Proxy",extra:{hitCount:0,disabled:false}},
+        {index:4,type:"IPCIDR",payload:"10.0.0.0/8",proxy:"DIRECT",extra:{hitCount:5,noResolve:true,disabled:false}},
+        {index:5,type:"IPCIDR",payload:"10.20.0.0/16",proxy:"DIRECT",extra:{hitCount:0,noResolve:true,disabled:false}},
+        {index:350,type:"DomainSuffix",payload:"youtube.com",proxy:"Proxy",extra:{hitCount:280,disabled:false}},
+        {index:351,type:"Match",payload:"",proxy:"DIRECT",extra:{hitCount:10,disabled:false}},
+      ]}));
+      res.end("{}");
+    });
+    await new Promise(r=>effSrv.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${effSrv.address().port}`;
+
+    const eff=await tool(f.v,"audit_rule_efficiency",{deep_index_threshold:300,min_hot_hits:20});
+    assert.equal(eff.efficiencyHealthy,false,JSON.stringify(eff));
+    assert.equal(eff.liveTelemetryAvailable,true);
+    const vCodes=eff.vectors.map(v=>v.code);
+    assert.ok(vCodes.includes("COMPANION_RULE_SHADOWED_CONFLICT"),JSON.stringify(vCodes));
+    assert.ok(vCodes.includes("COMPANION_REDUNDANT_RULES_COMPACTABLE"),JSON.stringify(vCodes));
+    assert.ok(vCodes.includes("HOT_RULES_BURIED_DEEP"),JSON.stringify(vCodes));
+
+    // Verify conflict was NOT added to auto-delete list, while the 2 safe redundant rules WERE!
+    assert.equal(eff.summary.companionConflictCount,1);
+    assert.equal(eff.companionConflicts[0].payload,"update.microsoft.com");
+    assert.equal(eff.summary.companionCompactableCount,2);
+    assert.ok(eff.companionCompactableRules.includes("DOMAIN,api.openai.com,Proxy"));
+    assert.ok(eff.companionCompactableRules.includes("IP-CIDR,10.20.0.0/16,DIRECT,no-resolve"));
+    assert.ok(!eff.companionCompactableRules.some(r=>r.includes("update.microsoft.com")));
+    assert.equal(eff.deepHotRules[0].payload,"youtube.com");
+
+    // Feed suggestedPreviewArgs into preview_change -> real verge-mihomo -t validation -> apply!
+    const pv=await tool(f.v,"preview_change",eff.suggestedPreviewArgs);
+    assert.equal(pv.valid,true,JSON.stringify(pv));
+    const ap=await tool(f.v,"apply_change",{preview_id:pv.preview_id,confirm_preview:pv.confirm_preview});
+    assert.equal(ap.ok,true);
+    const compacted=await readFile(path.join(f.root,"profiles","M-rules.yaml"),"utf8");
+    assert.ok(!compacted.includes("api.openai.com")&&!compacted.includes("10.20.0.0/16"),compacted);
+    assert.ok(compacted.includes("update.microsoft.com"),compacted);
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(effSrv) await new Promise(r=>effSrv.close(r));
     await rm(f.root,{recursive:true,force:true});
   }
 });

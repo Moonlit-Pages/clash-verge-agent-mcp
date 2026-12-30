@@ -87,3 +87,4 @@ jobs:
           echo "$RESP" | grep -q '"audit_dev_toolchain_proxy"'
           echo "$RESP" | grep -q '"audit_meta_copilot_access"'
           echo "$RESP" | grep -q '"audit_ruleset_supply_chain"'
+          echo "$RESP" | grep -q '"audit_rule_efficiency"'

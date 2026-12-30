@@ -311,7 +311,7 @@ export async function buildDoctorReport(vault = new Vault(resolvePaths())) {
 
   return redact({
     package: "clash-verge-agent-mcp",
-    version: "2.7.0",
+    version: "2.8.0",
     platform: process.platform,
     nodeVersion: process.version,
     healthy: checks.every((c) => c.ok),
@@ -337,17 +337,23 @@ export async function buildComprehensiveAuditReport(
     tiktokRes,
     sniRes,
     ipLeakRes,
-    devRes,
-    supplyRes,
-    secRes,
   ] = await Promise.all([
     controllerOnline ? unwrapTool(vault, "audit_service_matrix") : Promise.resolve({ error: true, skipped: "controller_offline" }),
     unwrapTool(vault, "audit_meta_copilot_access"),
     controllerOnline ? unwrapTool(vault, "audit_tiktok_access") : Promise.resolve({ error: true, skipped: "controller_offline" }),
     controllerOnline ? unwrapTool(vault, "audit_sni_privacy") : Promise.resolve({ error: true, skipped: "controller_offline" }),
     controllerOnline ? unwrapTool(vault, "audit_ip_leak") : Promise.resolve({ error: true, skipped: "controller_offline" }),
+  ]);
+
+  const [
+    devRes,
+    supplyRes,
+    effRes,
+    secRes,
+  ] = await Promise.all([
     unwrapTool(vault, "audit_dev_toolchain_proxy"),
     unwrapTool(vault, "audit_ruleset_supply_chain"),
+    unwrapTool(vault, "audit_rule_efficiency"),
     unwrapTool(vault, "audit_proxy_security"),
   ]);
 
@@ -370,6 +376,7 @@ export async function buildComprehensiveAuditReport(
   if (!metaCopilotRes.error && (!metaCopilotRes.metaAiReady || !metaCopilotRes.copilotReady)) deduct("META_AI_OR_COPILOT_NOT_READY", 10);
   if (!sniRes.error && sniRes.sniPrivacyHealthy === false) deduct("ECH_OR_SNI_PRIVACY_RISK", 10);
   if (!supplyRes.error && supplyRes.supplyChainHealthy === false) deduct("RULESET_SUPPLY_CHAIN_RISK", 10);
+  if (!effRes.error && (effRes.summary?.companionConflictCount ?? 0) > 0) deduct("SHADOWED_COMPANION_RULE_CONFLICT", 8);
   if (!devRes.error && devRes.devToolchainHealthy === false) deduct("DEV_TOOLCHAIN_PROXY_FRICTION", 5);
 
   const grade = score >= 95 ? "A+" : score >= 85 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : "F";
@@ -381,7 +388,7 @@ export async function buildComprehensiveAuditReport(
 
   return redact({
     package: "clash-verge-agent-mcp",
-    version: "2.7.0",
+    version: "2.8.0",
     generatedAt: new Date().toISOString(),
     platform: process.platform,
     nodeVersion: process.version,
@@ -469,6 +476,14 @@ export async function buildComprehensiveAuditReport(
             summary: supplyRes.summary ?? null,
             vectorCodes: extractCodes(supplyRes),
           },
+      ruleEfficiency: effRes.error
+        ? { available: false }
+        : {
+            available: true,
+            efficiencyHealthy: Boolean(effRes.efficiencyHealthy),
+            summary: effRes.summary ?? null,
+            vectorCodes: extractCodes(effRes),
+          },
       proxySecurity: secRes.error
         ? { available: false }
         : {
@@ -496,6 +511,7 @@ export function formatComprehensiveAuditMarkdown(report: Record<string, any>): s
     `- **IP / TUN Leak Guard**: leakDetected=\`${m.ipLeak?.leakDetected ?? "n/a"}\``,
     `- **Developer Toolchain & IPv6**: healthy=\`${m.devToolchain?.devToolchainHealthy}\`, happyEyeballsBlackhole=\`${m.devToolchain?.happyEyeballsBlackholeRisk}\``,
     `- **Ruleset Supply Chain**: healthy=\`${m.rulesetSupplyChain?.supplyChainHealthy}\` (providers=${m.rulesetSupplyChain?.summary?.declaredProviderCount ?? 0})`,
+    `- **Rule Efficiency & Compaction**: healthy=\`${m.ruleEfficiency?.efficiencyHealthy}\` (conflicts=${m.ruleEfficiency?.summary?.companionConflictCount ?? 0}, compactable=${m.ruleEfficiency?.summary?.companionCompactableCount ?? 0}, avgMatchIdx=${m.ruleEfficiency?.summary?.weightedAvgMatchIndex ?? "n/a"})`,
     `- **Proxy Crypto Security**: highRiskDetected=\`${m.proxySecurity?.highRiskDetected}\` (\`${JSON.stringify(m.proxySecurity?.gradeSummary ?? {})}\`)`,
   ];
   if (Array.isArray(report.deductions) && report.deductions.length > 0) {
