@@ -2846,3 +2846,125 @@ items:
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v2.5.0: audit_dev_toolchain_proxy (Docker/WSL2 fake-ip-filter gaps, Git SSH:22 mismatch & sniffer collision, IPv6 Happy Eyeballs AAAA blackhole, AI API HK block & CN mirror proxy burn) + dev_toolchain_friendly recipe with real mihomo -t",async()=>{
+  const f=await fixture();
+  let devSrv;
+  try {
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: R-dev
+items:
+  - uid: R-dev
+    type: remote
+    name: DevSub
+    file: R-dev.yaml
+    url: https://sub.example.invalid/token/dev-sub-secret
+    option:
+      rules: R-dev-rules
+      groups: R-dev-groups
+      merge: R-dev-merge
+  - uid: R-dev-rules
+    type: rules
+    file: R-dev-rules.yaml
+  - uid: R-dev-groups
+    type: groups
+    file: R-dev-groups.yaml
+  - uid: R-dev-merge
+    type: merge
+    file: R-dev-merge.yaml
+`);
+    await writeFile(path.join(f.root,"profiles","R-dev.yaml"),`mode: rule
+mixed-port: 18999
+ipv6: false
+sniffer:
+  enable: true
+  sniff:
+    TLS:
+      ports: [22, 443]
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-filter:
+    - '+.custom-corp.local'
+  nameserver:
+    - https://doh.pub/dns-query
+  nameserver-policy:
+    '+.provider-entry.example.net': 223.5.5.5
+proxies:
+  - { name: "🇭🇰香港01", type: vless, server: provider-entry.example.net, port: 443, uuid: 11111111-2222-3333-4444-555555555555, tls: true, client-fingerprint: chrome }
+  - { name: "🇺🇸美国01", type: vless, server: 198.51.100.90, port: 443, uuid: 11111111-2222-3333-4444-555555555556, tls: true, client-fingerprint: chrome }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: ["🇭🇰香港01", "🇺🇸美国01", DIRECT] }
+  - { name: US-Fallback, type: fallback, proxies: ["🇺🇸美国01"] }
+rules:
+  - 'AND,((DST-PORT,22),(DOMAIN-SUFFIX,github.com)),DIRECT'
+  - 'MATCH,Proxy'
+`);
+    await writeFile(path.join(f.root,"profiles","R-dev-rules.yaml"),"prepend: []\nappend: []\ndelete: []\n");
+    await writeFile(path.join(f.root,"profiles","R-dev-groups.yaml"),"prepend: []\nappend: []\ndelete: []\n");
+    await writeFile(path.join(f.root,"profiles","R-dev-merge.yaml"),"{}\n");
+
+    devSrv=http.createServer((req,res)=>{
+      const u=new URL(req.url,"http://localhost");
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/configs") return res.end(JSON.stringify({mode:"rule",ipv6:false,"mixed-port":18999,tun:{enable:true,"strict-route":true}}));
+      if(u.pathname==="/proxies") return res.end(JSON.stringify({proxies:{
+        Proxy:{name:"Proxy",type:"Selector",now:"🇭🇰香港01",all:["🇭🇰香港01","🇺🇸美国01"]},
+        "US-Fallback":{name:"US-Fallback",type:"Fallback",now:"🇺🇸美国01",all:["🇺🇸美国01"]},
+      }}));
+      if(u.pathname==="/rules") return res.end(JSON.stringify({rules:[
+        {index:0,type:"AND",payload:"((DST-PORT,22),(DOMAIN-SUFFIX,github.com))",proxy:"DIRECT",extra:{disabled:false}},
+        {index:1,type:"Match",payload:"",proxy:"Proxy",extra:{disabled:false}},
+      ]}));
+      if(u.pathname==="/dns/query"){
+        if(u.searchParams.get("type")==="AAAA") return res.end(JSON.stringify({Status:0,Answer:[{name:"github.com.",type:28,TTL:60,data:"2606:4700::1"}]}));
+        return res.end(JSON.stringify({Status:0,Answer:[]}));
+      }
+      if(u.pathname==="/connections") return res.end(JSON.stringify({connections:[
+        {id:"c-dev-1",upload:1200,download:2400,chains:["Proxy","🇭🇰香港01"],metadata:{process:"node.exe",host:"host.docker.internal",destinationPort:"5432"}},
+      ]}));
+      res.end("{}");
+    });
+    await new Promise(r=>devSrv.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${devSrv.address().port}`;
+
+    const audit=await tool(f.v,"audit_dev_toolchain_proxy",{profile:"R-dev"});
+    assert.equal(audit.devToolchainHealthy,false,JSON.stringify(audit));
+    const codes=audit.vectors.map(v=>v.code);
+    for(const expected of [
+      "PRIVATE_LOOPBACK_OR_CONTAINER_SUBNET_EXPOSED",
+      "DEV_PROCESS_LOCAL_TRAFFIC_CAPTURED",
+      "AI_CODING_API_BLOCKED_OR_DIRECT",
+      "IPV6_HAPPY_EYEBALLS_BLACKHOLE_RISK",
+      "DEV_FAKE_IP_FILTER_GAPS",
+      "GIT_SSH_PORT_22_MISMATCH_OR_SNIFF_RISK",
+      "DOMESTIC_DEV_MIRROR_BURNING_PROXY",
+    ]){
+      assert.ok(codes.includes(expected),`Missing expected vector ${expected} in ${JSON.stringify(codes)}`);
+    }
+    assert.equal(audit.suggestedPreviewArgs.recipe,"dev_toolchain_friendly");
+    assert.equal(audit.suggestedPreviewArgs.recipe_spec.target_group,"US-Fallback");
+
+    // Feed suggestedPreviewArgs into preview_change -> real verge-mihomo -t validation -> apply!
+    const pv=await tool(f.v,"preview_change",audit.suggestedPreviewArgs);
+    assert.equal(pv.valid,true,JSON.stringify(pv));
+    const ap=await tool(f.v,"apply_change",{profile:"R-dev",preview_id:pv.preview_id,confirm_preview:pv.confirm_preview});
+    assert.equal(ap.ok,true);
+
+    // Verify existing custom fake-ip-filter & provider DNS were preserved alongside new dev filters and ipv6:false!
+    const mergeDisk=await readFile(path.join(f.root,"profiles","R-dev-merge.yaml"),"utf8");
+    assert.ok(mergeDisk.includes("+.custom-corp.local"),mergeDisk);
+    assert.ok(mergeDisk.includes("host.docker.internal"),mergeDisk);
+    assert.ok(mergeDisk.includes("+.provider-entry.example.net"),mergeDisk);
+    assert.ok(mergeDisk.includes("ipv6: false"),mergeDisk);
+
+    const rulesDisk=await readFile(path.join(f.root,"profiles","R-dev-rules.yaml"),"utf8");
+    assert.ok(rulesDisk.includes("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"),rulesDisk);
+    assert.ok(rulesDisk.includes("DOMAIN-SUFFIX,registry.npmmirror.com,DIRECT"),rulesDisk);
+    assert.ok(rulesDisk.includes("AND,((NETWORK,TCP),(DST-PORT,22),(DOMAIN-SUFFIX,github.com)),US-Fallback"),rulesDisk);
+    assert.ok(rulesDisk.includes("DOMAIN-SUFFIX,api.openai.com,US-Fallback"),rulesDisk);
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(devSrv) await new Promise(r=>devSrv.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});

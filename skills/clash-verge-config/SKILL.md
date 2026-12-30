@@ -47,6 +47,7 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `audit_process_egress` | 只读脱敏；按进程文件名统计代理 vs 直连流量账单，自动揪出 BT/P2P 封号风险、国内网盘/IM、后台更新与高倍率偷跑流量并生成 `PROCESS-NAME,<proc>,DIRECT` 卸载预览 |
 | `audit_service_matrix` | 只读；并行生成 OpenAI、Claude、Gemini、YouTube、TikTok、Netflix、Disney+、Spotify、Meta、GitHub 十大服务全景解锁矩阵（检查锁区冲突与主站/CDN 出口撕裂） |
 | `audit_sni_privacy` | 只读；探测内核 DNS Type-65 HTTPS `ech=` 记录透传、明文 DNS 剥离 ECH 风险、Sniffer `override-destination` 外层 ECH 域名碰撞与 QUIC/uTLS 隐私姿态 |
+| `audit_dev_toolchain_proxy` | 只读（在线/离线双模式）；巡检 Docker/WSL2 `fake-ip-filter` 缺口、私网/容器网段直连、Git SSH `22` 端口对齐、双栈 IPv6 Happy Eyeballs AAAA 黑洞、国内外包镜像与 AI 编码 API 分流，并生成 `dev_toolchain_friendly` 配方预览 |
 | `audit_proxy_security` | 只读脱敏；静态审计节点池是否存在 `skip-cert-verify:true` TLS 中间人风险、淘汰弱加密算法、uTLS 指纹缺失，以及当前活动组是否正在走高危节点 |
 | `diagnose_connection_stall` | 只读脱敏；融合实时节点测速、活跃连接表（单向 0 字节 QUIC UDP:443 黑洞、陈旧连接池）与内核错误日志，一键定位网页卡顿/断流根因 |
 | `inspect_node_reliability` | 查看或经 `confirm` 重置本地脱敏节点历史可靠性账本（`agent-reliability.json`），联动 `select_optimal_proxy` 实现“延迟 + ASN 信誉 + 防 MITM 安全等级 + 历史稳定性”四维择优 |

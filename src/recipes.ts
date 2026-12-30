@@ -1,4 +1,5 @@
 import { loadGeoIp, loadGeoSite, type GeoIpIndex, type GeoSiteIndex } from "./geodata.js";
+import { DEV_AI_CODING_APIS, DEV_DOMESTIC_MIRROR_DOMAINS, DEV_OVERSEAS_REGISTRIES, DEV_REQUIRED_FAKE_IP_FILTERS } from "./dev_toolchain.js";
 import { isLoopback } from "./redact.js";
 import type { Vault } from "./safety.js";
 import { object, splitTopLevelRule } from "./schema.js";
@@ -1133,7 +1134,109 @@ export async function expandPolicyRecipe(
     };
   }
 
-  throw new Error(`Unknown recipe '${recipeName}'. Supported recipes: service_egress, tun_safe_guard, cloudflare_human_friendly, browser_privacy_shield, multi_provider_federation, travel_region_mode, tiktok_multiplatform.`);
+  if (recipeName === "dev_toolchain_friendly") {
+    const targetGroup = String(spec.target_group ?? spec.group_name ?? "US-Fallback").trim();
+    if (!targetGroup || ["DIRECT", "REJECT", "GLOBAL"].includes(targetGroup.toUpperCase())) {
+      throw new Error("dev_toolchain_friendly requires a valid non-DIRECT/non-GLOBAL target_group (e.g. 'US-Fallback' or 'Proxy').");
+    }
+    const directCnMirrors = spec.direct_cn_mirrors !== false;
+    const disableIpv6Blackhole = spec.disable_ipv6_blackhole !== false;
+    const configureFakeIp = spec.configure_fake_ip_filter !== false;
+    const protectSsh22 = spec.protect_ssh_port_22 !== false;
+    const changes: Record<string, any>[] = [];
+
+    const rules: string[] = [];
+    const seen = new Set<string>();
+    const addRule = (r: string) => { if (!seen.has(r)) { seen.add(r); rules.push(r); } };
+
+    // 1. Explicit private loopback / WSL2 / Docker bridge CIDRs FIRST (DIRECT,no-resolve)
+    for (const cidrRule of ALL_PRIVATE_GUARD_RULES) {
+      addRule(cidrRule);
+    }
+    for (const proc of (Array.isArray(spec.processes) ? spec.processes : [])) {
+      const p = String(proc ?? "").trim();
+      if (p) addRule(`PROCESS-NAME,${p},DIRECT`);
+    }
+
+    // 2. Domestic CN package mirrors DIRECT (prevent burning paid proxy quota on npmmirror / TUNA / Aliyun)
+    if (directCnMirrors) {
+      for (const mirror of DEV_DOMESTIC_MIRROR_DOMAINS) {
+        addRule(`DOMAIN-SUFFIX,${mirror},DIRECT`);
+      }
+    }
+
+    // 3. Explicit Git SSH TCP:22 alignment on GitHub so git push/pull never splits from HTTPS
+    if (protectSsh22) {
+      addRule(`AND,((NETWORK,TCP),(DST-PORT,22),(DOMAIN-SUFFIX,github.com)),${targetGroup}`);
+    }
+
+    // 4. Overseas developer registries & AI coding APIs unified on clean target_group
+    const devProxySuffixes = [
+      "github.com",
+      "githubusercontent.com",
+      "githubassets.com",
+      "githubcopilot.com",
+      "registry.npmjs.org",
+      "pypi.org",
+      "files.pythonhosted.org",
+      "registry-1.docker.io",
+      "auth.docker.io",
+      "production.cloudflare.docker.com",
+      "crates.io",
+      "proxy.golang.org",
+      ...DEV_AI_CODING_APIS,
+      ...(Array.isArray(spec.extra_domains) ? spec.extra_domains.map((d: unknown) => String(d ?? "").trim().toLowerCase()).filter(Boolean) : []),
+    ];
+    for (const suf of devProxySuffixes) {
+      addRule(`DOMAIN-SUFFIX,${suf},${targetGroup}`);
+    }
+
+    changes.push({
+      companion: "rules",
+      action: "prepend_rules",
+      rules,
+    });
+
+    // 5. Merge developer fake-ip-filter (preserving existing filters & provider DNS) + optionally disable IPv6 blackhole
+    if (configureFakeIp || disableIpv6Blackhole) {
+      const dnsPatch: Record<string, any> = {};
+      if (disableIpv6Blackhole) dnsPatch.ipv6 = false;
+      if (configureFakeIp) {
+        const idx = await out.profileIndex().catch(() => ({ items: [] as any[], current: undefined }));
+        const hostUid = (typeof spec.profile === "string" && spec.profile) || idx.current;
+        const hostItem = hostUid ? idx.items.find((i: any) => i.uid === hostUid) : undefined;
+        const existingFilters: string[] = [];
+        if (hostUid) {
+          const baseProj = await out.readProject(hostUid).catch(() => null);
+          if (Array.isArray(baseProj?.data?.dns?.["fake-ip-filter"])) {
+            existingFilters.push(...baseProj!.data.dns["fake-ip-filter"].filter((x: unknown): x is string => typeof x === "string"));
+          }
+          const mergeId = hostItem?.option?.merge;
+          if (typeof mergeId === "string") {
+            const mergeComp = await out.relatedProfile(mergeId).catch(() => null);
+            if (Array.isArray(mergeComp?.data?.dns?.["fake-ip-filter"])) {
+              existingFilters.push(...mergeComp!.data.dns["fake-ip-filter"].filter((x: unknown): x is string => typeof x === "string"));
+            }
+          }
+        }
+        const mergedFilterList = [...new Set([...existingFilters, ...DEV_REQUIRED_FAKE_IP_FILTERS])];
+        dnsPatch["fake-ip-filter"] = mergedFilterList;
+      }
+      changes.push({
+        companion: "merge",
+        action: "configure_dns",
+        preserve_provider_dns: true,
+        dns: dnsPatch,
+      });
+    }
+
+    return {
+      changes,
+      label: `recipe:dev_toolchain_friendly (target=${targetGroup}, cn_mirrors_direct=${directCnMirrors}, disable_ipv6=${disableIpv6Blackhole}, fake_ip_filter=${configureFakeIp})`,
+    };
+  }
+
+  throw new Error(`Unknown recipe '${recipeName}'. Supported recipes: service_egress, tun_safe_guard, cloudflare_human_friendly, browser_privacy_shield, multi_provider_federation, travel_region_mode, tiktok_multiplatform, dev_toolchain_friendly.`);
 }
 
 function canonicalizeRuleType(rawType: string): string {

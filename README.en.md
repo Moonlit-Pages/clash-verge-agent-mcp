@@ -6,7 +6,7 @@
 
 A review-first, local `stdio` **Model Context Protocol (MCP)** server for **Clash Verge Rev / Mihomo**. It strictly separates **configuration review** from **live network mutation**: validate with the real `mihomo -t` core, preview redacted diffs, confirm with single-use cryptographic tokens, and roll back atomically.
 
-> **Version: 2.4.0 (2.x Production GA — Backwards-Compatible with 1.x/2.0 Tool Contracts)**. 100% pure Node.js ESM (`npx -y clash-verge-agent-mcp`), featuring **Cross-Device Standalone YAML Compiler (`export_standalone_profile` for Android CMFA / iOS Stash / OpenWrt OpenClash)**, **Semantic Backup Transaction Diff (`diff_backup_versions`)**, **10-Service Geo-Unlock Matrix (`audit_service_matrix`)**, **Modern ECH / DNS Type-65 HTTPS & SNI Privacy Auditor (`audit_sni_privacy`)**, **Double-`lstat` TOCTOU Read Consistency**, **Multi-Client Profile Driver + Read-Only LAN Gateway Mode**, and **4D `select_optimal_proxy`**. Verified on Node.js ≥ 22 with real `mihomo -t` validation, full MCP `tools` (47) + `resources` (4) + `prompts` (5), non-root `Dockerfile`, and Windows Defender (`MpCmdRun`) zero-false-positive compliance. See [`SECURITY.md`](SECURITY.md) for the formal threat model.
+> **Version: 2.5.0 (2.x Production GA — Backwards-Compatible with 1.x/2.0 Tool Contracts)**. 100% pure Node.js ESM (`npx -y clash-verge-agent-mcp`), featuring **Developer Toolchain & Dual-Stack IPv6 Blackhole Auditor (`audit_dev_toolchain_proxy` + `dev_toolchain_friendly` recipe)**, **Cross-Device Standalone YAML Compiler (`export_standalone_profile`)**, **Semantic Backup Transaction Diff (`diff_backup_versions`)**, **10-Service Geo-Unlock Matrix (`audit_service_matrix`)**, **Modern ECH / SNI Privacy Auditor (`audit_sni_privacy`)**, **Double-`lstat` TOCTOU Read Consistency**, and **4D `select_optimal_proxy`**. Verified on Node.js ≥ 22 with real `mihomo -t` validation, full MCP `tools` (48) + `resources` (4) + `prompts` (5) + `recipes` (8), non-root `Dockerfile`, and Windows Defender (`MpCmdRun`) zero-false-positive compliance. See [`SECURITY.md`](SECURITY.md) for the formal threat model.
 
 ---
 
@@ -29,7 +29,7 @@ A review-first, local `stdio` **Model Context Protocol (MCP)** server for **Clas
 
 ## Safety & Privacy Boundaries
 
-| Layer | v2.4.0 Guarantee |
+| Layer | v2.5.0 Guarantee |
 |---|---|
 | **Editable Targets** | Only manifest-registered local profiles and `rules` / `proxies` / `groups` / `merge` companions. Never overwrites subscription URLs or Clash Verge's own `clash-verge.yaml`. |
 | **Two-Phase Commit** | `preview_change` is dry-run only; `apply_change` requires single-use `preview_id` + `confirm_preview` and verifies SHA-256 against concurrent edits. |
@@ -79,13 +79,13 @@ node dist/cli.js --doctor
 
 ---
 
-## Tools (47), Resources (4) & Prompts (5)
+## Tools (48), Resources (4) & Prompts (5)
 
 | Category | Tools |
 |---|---|
 | **Read, Inventory, Portable Blueprints & Standalone Compiler** | `get_status`, `list_profiles`, `read_config`, `subscription_quota`, `compare_profiles`, `export_policy_bundle`, `import_policy_bundle`, `export_standalone_profile` (mobile/router standalone YAML compiler + real `mihomo -t` check + sandboxed `agent-exports/`), `diff_subscription_update`, `adapter_status` |
-| **Validate, Preview, Apply, Semantic Diff & Rollback** | `validate_config`, `preview_change` (single / `changes[]` bundle / `upsert_chained_proxy` 2-hop `dialer-proxy` / `upsert_ruleset` HTTPS sandbox / `service_egress`, `tun_safe_guard`, `cloudflare_human_friendly`, `browser_privacy_shield`, `multi_provider_federation`, `travel_region_mode` & `tiktok_multiplatform` recipes), `apply_change`, `rollback_change`, `list_backups` (with `workspaceIntegrity` SHA-256 boundary digest), `diff_backup_versions` (semantic rule/group/DNS transaction diff & rollback readiness) |
-| **Geodata, Compound Rule Penetration, Matrix, ECH & Quota Audit** | `inspect_geodata`, `inspect_rules`, `audit_routing`, `audit_service_matrix` (10-service panoramic geo-unlock & CDN split matrix), `audit_sni_privacy` (ECH / DNS Type-65 HTTPS & sniffer override-destination auditor), `audit_ip_leak`, `audit_captcha_friction`, `audit_tiktok_access`, `audit_travel_readiness`, `audit_process_egress`, `audit_proxy_security`, `diff_runtime`, `audit_companions` |
+| **Validate, Preview, Apply, Semantic Diff & Rollback** | `validate_config`, `preview_change` (single / `changes[]` bundle / `upsert_chained_proxy` 2-hop `dialer-proxy` / `upsert_ruleset` HTTPS sandbox / `service_egress`, `tun_safe_guard`, `cloudflare_human_friendly`, `browser_privacy_shield`, `multi_provider_federation`, `travel_region_mode`, `tiktok_multiplatform` & `dev_toolchain_friendly` recipes), `apply_change`, `rollback_change`, `list_backups` (with `workspaceIntegrity` SHA-256 boundary digest), `diff_backup_versions` (semantic rule/group/DNS transaction diff & rollback readiness) |
+| **Geodata, Compound Rule Penetration, Matrix, ECH, Dev & Quota Audit** | `inspect_geodata`, `inspect_rules`, `audit_routing`, `audit_service_matrix`, `audit_sni_privacy`, `audit_dev_toolchain_proxy` (Docker/WSL2 Fake-IP, Git SSH:22, dual-stack IPv6 Happy Eyeballs blackhole & AI API/registry auditor), `audit_ip_leak`, `audit_captcha_friction`, `audit_tiktok_access`, `audit_travel_readiness`, `audit_process_egress`, `audit_proxy_security`, `diff_runtime`, `audit_companions` |
 | **Live Telemetry, Reliability Ledger & Stall Root-Cause** | `query_dns`, `test_delay`, `verify_route`, `diagnose_connection_stall`, `inspect_node_reliability` (passive probe successRate, P50/P95 jitter & flapping node ledger), `inspect_runtime_metrics`, `read_logs` |
 | **Guarded Runtime, UI Sync & TUN Posture Controls** | `set_proxy`, `select_fastest_proxy`, `select_optimal_proxy` (ASN.mmdb ISP vs Datacenter Hosting reputation + live exit probe + latency optimizer), `selector_snapshot`, `set_mode`, `set_network_switch`, `configure_tun_posture`, `inspect_connections`, `flush_dns_cache`, `update_subscription`, `sync_runtime_ui` (zero-delay kernel + desktop UI runtime preview sync with Selector preservation) |
 

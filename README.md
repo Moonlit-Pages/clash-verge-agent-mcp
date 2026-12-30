@@ -6,7 +6,7 @@
 
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
-> **适用版本：2.4.0（2.x 正式生产版 GA，向后完全兼容 1.x/2.0 全量工具契约）**。100% 纯 Node.js ESM（零 Python 依赖），支持 `npx -y clash-verge-agent-mcp` 零安装启动，**一套安全闸通吃 Clash Verge Rev、Clash Nyanpasu、Mihomo Party、FlClash 与家庭 OpenWrt 旁路由只读巡检**；已验证 Node.js ≥22、真实 `mihomo -t` 校验、双 `lstat` TOCTOU 读一致性防护与零内容工作区边界指纹、完整 MCP `tools`(47) / `resources`(4) / `prompts`(5) / `recipes`(7) 协议、**跨端单文件自包含 YAML 编译器（`export_standalone_profile`：Android CMFA / iOS Stash / OpenWrt OpenClash 一键编译）**、**历史事务语义级 Diff 与回滚漂移审计（`diff_backup_versions`）**、十大 AI/流媒体全景解锁矩阵（`audit_service_matrix`）、现代 ECH/SNI 隐私巡检（`audit_sni_privacy`）、进程耗流治理、TikTok 多端审计、跨国出差自适应、四维智能择优以及 Windows Defender 零误报安全规范。部署前请先阅读[安全边界](#安全边界)与 [`SECURITY.md`](SECURITY.md)。
+> **适用版本：2.5.0（2.x 正式生产版 GA，向后完全兼容 1.x/2.0 全量工具契约）**。100% 纯 Node.js ESM（零 Python 依赖），支持 `npx -y clash-verge-agent-mcp` 零安装启动，**一套安全闸通吃 Clash Verge Rev、Clash Nyanpasu、Mihomo Party、FlClash 与家庭 OpenWrt 旁路由只读巡检**；已验证 Node.js ≥22、真实 `mihomo -t` 校验、双 `lstat` TOCTOU 读一致性防护与零内容工作区边界指纹、完整 MCP `tools`(48) / `resources`(4) / `prompts`(5) / `recipes`(8) 协议、**开发者工具链代理协同与双栈 IPv6 黑洞审计（`audit_dev_toolchain_proxy` + `dev_toolchain_friendly` 配方）**、跨端单文件 YAML 编译器（`export_standalone_profile`）、历史事务语义级 Diff（`diff_backup_versions`）、十大 AI/流媒体全景解锁矩阵、现代 ECH/SNI 隐私巡检、进程耗流治理、TikTok 多端审计、四维智能择优以及 Windows Defender 零误报安全规范。部署前请先阅读[安全边界](#安全边界)与 [`SECURITY.md`](SECURITY.md)。
 
 ## 它能做什么
 
@@ -21,7 +21,7 @@
 
 ## 安全边界
 
-| 层面 | 2.4.0 的行为 |
+| 层面 | 2.5.0 的行为 |
 |---|---|
 | 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile、限定配套项（`rules` / `proxies` / `groups` / `merge`）及 `configure_tun_posture` 下的受控 TUN 块（`strict-route`、`route-exclude-address`、`stack` 等两阶段备份/回滚）；不改订阅 URL。 |
 | 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
@@ -83,7 +83,7 @@ corepack pnpm test
 
 未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
 
-**发布前验证结果（2026-12-30）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，35/35 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、**`export_standalone_profile`（面向 Android CMFA / iOS Stash / OpenWrt OpenClash / 通用 Mihomo 的跨设备单文件自包含 YAML 编译、`mihomo -t` 真核验证、零凭据预览脱敏与 `agent-exports/` 沙箱确认写盘）**、**`diff_backup_versions`（历史备份事务前后语义级 Diff：规则增删与顺序位移、策略组变更、DNS/TUN/Sniffer 键值对对比及外部修改漂移回滚预检）**、`audit_service_matrix`、`audit_sni_privacy`、双 `lstat` TOCTOU 一致性读锁与 `workspaceIntegrity` 边界哈希、`audit_process_egress`、`audit_tiktok_access` + `tiktok_multiplatform`、`audit_travel_readiness`、四维 `select_optimal_proxy`、MCP `tools`（47 个工具）/ `resources`（4）/ `prompts`（5）与 `check:hygiene` 防 ClickFix 门禁。
+**发布前验证结果（2026-12-30）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，36/36 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、**`audit_dev_toolchain_proxy` + `dev_toolchain_friendly`（巡检 Docker/WSL2 `fake-ip-filter` 缺口、Git SSH `TCP:22` 对齐与 Sniffer 22 端口碰撞、双栈 IPv6 Happy Eyeballs AAAA 黑洞、国内外包镜像与 AI 编码 API 分流，并保留已有用户过滤器与机场 DNS）**、`export_standalone_profile`、`diff_backup_versions`、`audit_service_matrix`、`audit_sni_privacy`、双 `lstat` TOCTOU 一致性读锁、`audit_process_egress`、`audit_tiktok_access` + `tiktok_multiplatform`、`audit_travel_readiness`、四维 `select_optimal_proxy`、MCP `tools`（48 个工具）/ `resources`（4）/ `prompts`（5）/ `recipes`（8）与 `check:hygiene` 防 ClickFix 门禁。
 
 ## 接入 MCP 客户端
 
@@ -119,7 +119,7 @@ corepack pnpm test
 | `CLASH_VERGE_UNIX_SOCKET` | 可选，Unix socket 的绝对路径；用于支持该控制方式的系统。 |
 | `CLASH_VERGE_ADAPTER_MODE` / `CLASH_VERGE_ADAPTER_BIN` | 可选重载模式：默认 `none`（仅写盘）；`mihomo-reload`（独立文件平滑热重载并保持 Selector 选择）；`ui-sync`（热重载同时备份并同步客户端运行时预览文件 `clash-verge.yaml` / `clash-nyanpasu.yaml` / `work/config.yaml` 使桌面 UI 视图零延迟一致）；`app-confirm`（调用外部适配器）。 |
 
-Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入（可用 `node dist/cli.js --print-mcp-config` 自动生成零密钥正斜杠配置），并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 47 个工具，且只读调用 `get_status` / `list_profiles`（或终端运行 `node dist/cli.js --doctor`）能成功。
+Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入（可用 `node dist/cli.js --print-mcp-config` 自动生成零密钥正斜杠配置），并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 48 个工具，且只读调用 `get_status` / `list_profiles`（或终端运行 `node dist/cli.js --doctor`）能成功。
 
 ## 推荐工作流
 
@@ -138,7 +138,7 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 
 ## 工具、资源与提示模板一览
 
-共 47 个工具、4 个只读 MCP Resources（`clash-verge://status`、`clash-verge://profiles`、`clash-verge://companions/audit`、`clash-verge://backups`）与 5 个引导式 MCP Prompts（`route-services`、`diagnose-domain`、`heal-after-update`、`optimize-daily-browsing`、`optimize-browsing`）。完整契约见[工具契约](docs/TOOLS.md)。
+共 48 个工具、4 个只读 MCP Resources（`clash-verge://status`、`clash-verge://profiles`、`clash-verge://companions/audit`、`clash-verge://backups`）与 5 个引导式 MCP Prompts（`route-services`、`diagnose-domain`、`heal-after-update`、`optimize-daily-browsing`、`optimize-browsing`）。完整契约见[工具契约](docs/TOOLS.md)。
 
 | 工具 | 作用 | 性质 |
 |---|---|---|
@@ -178,6 +178,7 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 | `audit_process_egress` | 按本地应用/进程文件名（自动剥离用户路径）统计代理 vs 直连耗流账单，揪出 BT/P2P、国内网盘/IM、后台更新与高倍率偷跑流量并生成 `PROCESS-NAME` 卸载预览 | 只读、脱敏 |
 | `audit_service_matrix` | 并行扫描 OpenAI、Claude、Gemini、YouTube、TikTok、Netflix、Disney+、Spotify、Meta、GitHub 十大服务解锁状态、锁区冲突与主站/CDN 出口撕裂 | 只读 |
 | `audit_sni_privacy` | 探测内核 DNS Type-65 HTTPS `ech=` 记录透传、明文 DNS 剥离风险、Sniffer `override-destination` 外层 ECH 域名碰撞与 QUIC/uTLS 隐私姿态 | 只读 |
+| `audit_dev_toolchain_proxy` | 审计开发者 CLI / IDE / Docker / WSL2 代理摩擦（`fake-ip-filter` 缺口、私网/容器网段、Git SSH `22` 端口对齐与 Sniffer 冲突、双栈 IPv6 Happy Eyeballs AAAA 黑洞、国内外包镜像与 AI 编码 API），生成 `dev_toolchain_friendly` 配方预览 | 只读 |
 | `audit_proxy_security` | 审计节点池 `skip-cert-verify:true` TLS 中间人风险、淘汰弱加密算法、uTLS 指纹缺失与当前活动组高危暴露状态（零地址/密码回显） | 只读、脱敏 |
 | `diagnose_connection_stall` | 融合实时出口测速、活跃连接单向 0 字节 QUIC UDP:443 黑洞/陈旧连接池与内核错误日志，定位卡顿/断流根因并给出最小修复建议 | 只读、脱敏 |
 | `inspect_node_reliability` | 查看或重置本地脱敏节点历史可靠性账本（成功率、连续超时、P50/P95 抖动与间歇性抽风节点识别） | `reset` 时需确认 |
