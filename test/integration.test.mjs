@@ -2677,3 +2677,172 @@ rules:
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v2.4.0: export_standalone_profile (android_cmfa/ios_stash/openwrt_openclash/mihomo_generic real mihomo -t + zero-secret redaction + sandboxed agent-exports/) and diff_backup_versions (semantic rules/groups/DNS diff & drift detection)",async()=>{
+  const f=await fixture();
+  try {
+    // Prepare remote profile + companions with secrets, desktop & Android process rules, and provider DNS
+    const remoteYaml=`mode: rule
+mixed-port: 18998
+secret: ctrl-super-secret-999
+external-controller-pipe: '\\\\.\\pipe\\verge-mihomo-test'
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://doh.pub/dns-query
+  nameserver-policy:
+    '+.airport-entry-secret.example.net': 223.5.5.5
+proxies:
+  - name: "🇺🇸US-Node-01"
+    type: vless
+    server: airport-entry-secret.example.net
+    port: 443
+    uuid: 11111111-aaaa-bbbb-cccc-999999999999
+    tls: true
+    servername: sni-secret.example.net
+    network: ws
+    ws-opts:
+      path: /super-secret-ws-path
+      headers:
+        Host: ws-host-secret.example.net
+  - name: "🇭🇰HK-Node-01"
+    type: trojan
+    server: 198.51.100.88
+    port: 443
+    password: trojan-secret-pass-777
+proxy-groups:
+  - { name: Proxy, type: select, proxies: ["🇺🇸US-Node-01", "🇭🇰HK-Node-01", DIRECT] }
+rules:
+  - 'PROCESS-NAME,ToDesk.exe,DIRECT'
+  - 'PROCESS-NAME,com.ss.android.ugc.aweme,DIRECT'
+  - 'DOMAIN-SUFFIX,openai.com,Proxy'
+  - 'MATCH,DIRECT'
+`;
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: R-main
+items:
+  - uid: R-main
+    type: remote
+    name: RemoteSub
+    file: R-main.yaml
+    url: https://sub.example.invalid/token/secret-sub-token-123
+    option:
+      rules: R-rules
+      groups: R-groups
+      merge: R-merge
+  - uid: R-rules
+    type: rules
+    file: R-rules.yaml
+  - uid: R-groups
+    type: groups
+    file: R-groups.yaml
+  - uid: R-merge
+    type: merge
+    file: R-merge.yaml
+`);
+    await writeFile(path.join(f.root,"profiles","R-main.yaml"),remoteYaml);
+    await writeFile(path.join(f.root,"profiles","R-rules.yaml"),"prepend:\n  - 'PROCESS-NAME,BaiduNetdisk.exe,DIRECT'\nappend: []\ndelete: []\n");
+    await writeFile(path.join(f.root,"profiles","R-groups.yaml"),"prepend: []\nappend: []\ndelete: []\n");
+    await writeFile(path.join(f.root,"profiles","R-merge.yaml"),"dns:\n  ipv6: true\n");
+
+    // 1. Compile for android_cmfa (read-only preview + real mihomo -t)
+    const expAndroid=await tool(f.v,"export_standalone_profile",{profile:"R-main",target_platform:"android_cmfa"});
+    assert.equal(expAndroid.coreValidation,"passed",JSON.stringify(expAndroid));
+    assert.equal(expAndroid.containsSecretsInResponse,false);
+    assert.equal(expAndroid.exportedFile,null);
+    assert.equal(expAndroid.stats.strippedProcessRuleCount,2,JSON.stringify(expAndroid.stats)); // ToDesk.exe & BaiduNetdisk.exe stripped; com.ss.android.ugc.aweme preserved!
+    assert.ok(expAndroid.redactedPreviewYaml.includes("com.ss.android.ugc.aweme"));
+    assert.ok(!expAndroid.redactedPreviewYaml.includes("ToDesk.exe"));
+    assert.ok(!expAndroid.redactedPreviewYaml.includes("BaiduNetdisk.exe"));
+    // Verify ZERO secrets/entry-domains leaked into preview
+    for (const secretStr of ["11111111-aaaa-bbbb-cccc-999999999999","trojan-secret-pass-777","airport-entry-secret.example.net","sni-secret.example.net","/super-secret-ws-path","ws-host-secret.example.net","ctrl-super-secret-999"]) {
+      assert.ok(!expAndroid.redactedPreviewYaml.includes(secretStr),`Secret leaked into preview: ${secretStr}`);
+    }
+
+    // 2. Compile for ios_stash, openwrt_openclash, and mihomo_generic — all pass real mihomo -t!
+    const expIos=await tool(f.v,"export_standalone_profile",{profile:"R-main",target_platform:"ios_stash"});
+    assert.equal(expIos.coreValidation,"passed",JSON.stringify(expIos));
+    assert.equal(expIos.stats.strippedProcessRuleCount,3); // all 3 PROCESS-NAME rules stripped on iOS
+    assert.ok(!expIos.redactedPreviewYaml.includes("\ntun:"));
+
+    const expOpenwrt=await tool(f.v,"export_standalone_profile",{profile:"R-main",target_platform:"openwrt_openclash"});
+    assert.equal(expOpenwrt.coreValidation,"passed",JSON.stringify(expOpenwrt));
+    assert.equal(expOpenwrt.stats.strippedProcessRuleCount,3);
+    assert.ok(expOpenwrt.redactedPreviewYaml.includes("allow-lan: true"));
+    assert.ok(expOpenwrt.redactedPreviewYaml.includes("find-process-mode: off"));
+
+    const expGeneric=await tool(f.v,"export_standalone_profile",{profile:"R-main",target_platform:"mihomo_generic"});
+    assert.equal(expGeneric.coreValidation,"passed",JSON.stringify(expGeneric));
+    assert.equal(expGeneric.stats.strippedProcessRuleCount,0);
+
+    // 3. Guarded sandboxed export write (requires confirm & rejects traversal)
+    const noConfirmErr=await callTool("export_standalone_profile",{profile:"R-main",target_platform:"android_cmfa",write_to_exports:true,export_filename:"phone.yaml"},f.v);
+    assert.equal(noConfirmErr.isError,true);
+    assert.match(noConfirmErr.content[0].text,/CONFIRMATION_REQUIRED/);
+
+    const travErr=await callTool("export_standalone_profile",{profile:"R-main",target_platform:"android_cmfa",write_to_exports:true,export_filename:"../escape.yaml",confirm:"approve export"},f.v);
+    assert.equal(travErr.isError,true);
+    assert.match(travErr.content[0].text,/INVALID_EXPORT_FILENAME/);
+
+    const expWritten=await tool(f.v,"export_standalone_profile",{profile:"R-main",target_platform:"android_cmfa",write_to_exports:true,export_filename:"android-ready.yaml",confirm:"approve android export"});
+    assert.equal(expWritten.exportedFile.written,true);
+    assert.equal(expWritten.exportedFile.relativePath,"agent-exports/android-ready.yaml");
+    assert.equal(expWritten.exportedFile.redacted,false);
+    const diskBytes=await readFile(path.join(f.root,"agent-exports","android-ready.yaml"),"utf8");
+    assert.ok(diskBytes.includes("airport-entry-secret.example.net"));
+    assert.ok(!diskBytes.includes("ctrl-super-secret-999"));
+
+    // 4. Semantic backup diff: apply Tx1 (bundle: group + rules + DNS) then Tx2 (rule hoist)
+    const pv1=await tool(f.v,"preview_change",{
+      profile:"R-main",
+      label:"tx1-bundle",
+      changes:[
+        {companion:"groups",action:"upsert_group",group_spec:{name:"US-Auto",type:"fallback",proxies:["🇺🇸US-Node-01"]}},
+        {companion:"rules",action:"prepend_rules",rules:["DOMAIN-SUFFIX,chatgpt.com,US-Auto","DOMAIN-SUFFIX,claude.ai,US-Auto"]},
+        {companion:"merge",action:"configure_dns",dns:{ipv6:false}},
+      ],
+    });
+    assert.equal(pv1.valid,true,JSON.stringify(pv1));
+    const ap1=await tool(f.v,"apply_change",{profile:"R-main",preview_id:pv1.preview_id,confirm_preview:pv1.confirm_preview});
+    assert.equal(ap1.ok,true);
+
+    const diff1=await tool(f.v,"diff_backup_versions",{backup_id:pv1.preview_id});
+    assert.equal(diff1.compareMode,"transaction_delta");
+    assert.equal(diff1.identical,false);
+    assert.equal(diff1.rollbackReadiness.isRollbackEligible,true,JSON.stringify(diff1.rollbackReadiness));
+    const grpTarget=diff1.targets.find(t=>t.role==="groups");
+    const ruleTarget=diff1.targets.find(t=>t.role==="rules");
+    const mergeTarget=diff1.targets.find(t=>t.role==="merge");
+    assert.equal(grpTarget.groups.addedGroups[0].name,"US-Auto");
+    assert.equal(ruleTarget.rules.prepend.totalAdded,2);
+    assert.ok(mergeTarget.settingsChanged.some(s=>s.path==="dns.ipv6"&&s.before===true&&s.after===false),JSON.stringify(mergeTarget.settingsChanged));
+
+    // Apply Tx2: prepend a new rule to the top (shifting existing rules' indices)
+    const pv2=await tool(f.v,"preview_change",{
+      profile:"R-main",
+      label:"tx2-hoist",
+      action:"prepend_rules",
+      rules:["DOMAIN-SUFFIX,tiktok.com,US-Auto"],
+    });
+    assert.equal(pv2.valid,true,JSON.stringify(pv2));
+    await tool(f.v,"apply_change",{profile:"R-main",preview_id:pv2.preview_id,confirm_preview:pv2.confirm_preview});
+
+    const diff2=await tool(f.v,"diff_backup_versions",{backup_id:pv2.preview_id});
+    assert.equal(diff2.targets[0].rules.prepend.added[0],"DOMAIN-SUFFIX,tiktok.com,US-Auto");
+    assert.ok(diff2.targets[0].rules.prepend.reordered.some(r=>r.rule==="DOMAIN-SUFFIX,chatgpt.com,US-Auto"&&r.delta===1),JSON.stringify(diff2.targets[0].rules.prepend));
+
+    // Cross-backup diff (Tx1 vs Tx2)
+    const diffCross=await tool(f.v,"diff_backup_versions",{backup_id:pv1.preview_id,other_backup_id:pv2.preview_id});
+    assert.equal(diffCross.compareMode,"backup_vs_backup");
+    assert.ok(diffCross.targets.some(t=>t.role==="rules"&&t.rules.prepend.added.includes("DOMAIN-SUFFIX,tiktok.com,US-Auto")));
+
+    // Simulate external manual edit on R-rules.yaml -> applied_vs_current detects drift!
+    const curRules=await readFile(path.join(f.root,"profiles","R-rules.yaml"),"utf8");
+    await writeFile(path.join(f.root,"profiles","R-rules.yaml"),curRules.replace("prepend:\n","prepend:\n  - 'DOMAIN,manual-drift.test,DIRECT'\n"));
+    const diffDrift=await tool(f.v,"diff_backup_versions",{backup_id:pv2.preview_id,compare_mode:"applied_vs_current"});
+    assert.equal(diffDrift.rollbackReadiness.isRollbackEligible,false);
+    assert.ok(diffDrift.rollbackReadiness.driftedTargets.includes("R-rules"));
+    assert.ok(diffDrift.targets[0].rules.prepend.added.includes("DOMAIN,manual-drift.test,DIRECT"));
+  } finally {
+    await rm(f.root,{recursive:true,force:true});
+  }
+});

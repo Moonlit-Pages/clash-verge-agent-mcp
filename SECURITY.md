@@ -1,11 +1,12 @@
-# Security Policy & Threat Model (`v1.0.0`)
+# Security Policy & Threat Model (`v2.x`)
 
 ## Supported Versions
 
 | Version | Supported |
 |---|---|
-| `1.0.x` | Yes (SemVer 1.x stable contract) |
-| `< 1.0.0` | No (upgrade to `>= 1.0.0`) |
+| `2.x` | Yes (current GA line, backwards-compatible with 1.x tool contracts) |
+| `1.x` | Security fixes only |
+| `< 1.0.0` | No (upgrade to `>= 2.0.0`) |
 
 ## Core Security Architecture
 

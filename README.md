@@ -6,7 +6,7 @@
 
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
-> **适用版本：2.3.0（2.x 正式生产版 GA，向后完全兼容 1.x/2.0 全量工具契约）**。100% 纯 Node.js ESM（零 Python 依赖），支持 `npx -y clash-verge-agent-mcp` 零安装启动，**一套安全闸通吃 Clash Verge Rev、Clash Nyanpasu、Mihomo Party、FlClash 与家庭 OpenWrt 旁路由只读巡检**；已验证 Node.js ≥22、真实 `mihomo -t` 校验、双 `lstat` TOCTOU 读一致性防护与零内容工作区边界指纹、完整 MCP `tools`(45) / `resources`(4) / `prompts`(5) / `recipes`(7) 协议、**十大 AI 与流媒体全景解锁矩阵（`audit_service_matrix`）**、**现代 ECH / Type-65 HTTPS DNS 与 SNI 隐私巡检（`audit_sni_privacy`）**、进程流量账单治理（`audit_process_egress`）、TikTok 多端审计、跨国出差自适应、四维智能择优以及 Windows Defender 零误报安全规范。部署前请先阅读[安全边界](#安全边界)与 [`SECURITY.md`](SECURITY.md)。
+> **适用版本：2.4.0（2.x 正式生产版 GA，向后完全兼容 1.x/2.0 全量工具契约）**。100% 纯 Node.js ESM（零 Python 依赖），支持 `npx -y clash-verge-agent-mcp` 零安装启动，**一套安全闸通吃 Clash Verge Rev、Clash Nyanpasu、Mihomo Party、FlClash 与家庭 OpenWrt 旁路由只读巡检**；已验证 Node.js ≥22、真实 `mihomo -t` 校验、双 `lstat` TOCTOU 读一致性防护与零内容工作区边界指纹、完整 MCP `tools`(47) / `resources`(4) / `prompts`(5) / `recipes`(7) 协议、**跨端单文件自包含 YAML 编译器（`export_standalone_profile`：Android CMFA / iOS Stash / OpenWrt OpenClash 一键编译）**、**历史事务语义级 Diff 与回滚漂移审计（`diff_backup_versions`）**、十大 AI/流媒体全景解锁矩阵（`audit_service_matrix`）、现代 ECH/SNI 隐私巡检（`audit_sni_privacy`）、进程耗流治理、TikTok 多端审计、跨国出差自适应、四维智能择优以及 Windows Defender 零误报安全规范。部署前请先阅读[安全边界](#安全边界)与 [`SECURITY.md`](SECURITY.md)。
 
 ## 它能做什么
 
@@ -21,7 +21,7 @@
 
 ## 安全边界
 
-| 层面 | 2.3.0 的行为 |
+| 层面 | 2.4.0 的行为 |
 |---|---|
 | 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile、限定配套项（`rules` / `proxies` / `groups` / `merge`）及 `configure_tun_posture` 下的受控 TUN 块（`strict-route`、`route-exclude-address`、`stack` 等两阶段备份/回滚）；不改订阅 URL。 |
 | 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
@@ -83,7 +83,7 @@ corepack pnpm test
 
 未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
 
-**发布前验证结果（2026-12-30）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，34/34 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、**`audit_service_matrix`（十大 AI/流媒体服务全景解锁与主站-CDN 出口撕裂矩阵）**、**`audit_sni_privacy`（DNS Type-65 HTTPS `ech=` 透传探测、Sniffer `override-destination` 外层 ECH 域名碰撞与明文 DNS 降级巡检）**、**借鉴官方 `clash-verge-rev-harness` 洁净室实现的双 `lstat` TOCTOU 一致性读锁、零内容工作区边界哈希 `workspaceIntegrity` 及 P50/P95 流量分位数遥测**、`audit_process_egress`、`audit_tiktok_access` + `tiktok_multiplatform`、`audit_travel_readiness`、`CLASH_VERGE_ALLOW_LAN_READONLY=1` 旁路由只读巡检、四维 `select_optimal_proxy`、`multi_provider_federation`、`travel_region_mode`、MCP `tools`（45 个工具）/ `resources`（4）/ `prompts`（5）与 `check:hygiene` 防 ClickFix 门禁。
+**发布前验证结果（2026-12-30）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，35/35 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、**`export_standalone_profile`（面向 Android CMFA / iOS Stash / OpenWrt OpenClash / 通用 Mihomo 的跨设备单文件自包含 YAML 编译、`mihomo -t` 真核验证、零凭据预览脱敏与 `agent-exports/` 沙箱确认写盘）**、**`diff_backup_versions`（历史备份事务前后语义级 Diff：规则增删与顺序位移、策略组变更、DNS/TUN/Sniffer 键值对对比及外部修改漂移回滚预检）**、`audit_service_matrix`、`audit_sni_privacy`、双 `lstat` TOCTOU 一致性读锁与 `workspaceIntegrity` 边界哈希、`audit_process_egress`、`audit_tiktok_access` + `tiktok_multiplatform`、`audit_travel_readiness`、四维 `select_optimal_proxy`、MCP `tools`（47 个工具）/ `resources`（4）/ `prompts`（5）与 `check:hygiene` 防 ClickFix 门禁。
 
 ## 接入 MCP 客户端
 
@@ -119,7 +119,7 @@ corepack pnpm test
 | `CLASH_VERGE_UNIX_SOCKET` | 可选，Unix socket 的绝对路径；用于支持该控制方式的系统。 |
 | `CLASH_VERGE_ADAPTER_MODE` / `CLASH_VERGE_ADAPTER_BIN` | 可选重载模式：默认 `none`（仅写盘）；`mihomo-reload`（独立文件平滑热重载并保持 Selector 选择）；`ui-sync`（热重载同时备份并同步客户端运行时预览文件 `clash-verge.yaml` / `clash-nyanpasu.yaml` / `work/config.yaml` 使桌面 UI 视图零延迟一致）；`app-confirm`（调用外部适配器）。 |
 
-Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入（可用 `node dist/cli.js --print-mcp-config` 自动生成零密钥正斜杠配置），并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 45 个工具，且只读调用 `get_status` / `list_profiles`（或终端运行 `node dist/cli.js --doctor`）能成功。
+Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入（可用 `node dist/cli.js --print-mcp-config` 自动生成零密钥正斜杠配置），并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 47 个工具，且只读调用 `get_status` / `list_profiles`（或终端运行 `node dist/cli.js --doctor`）能成功。
 
 ## 推荐工作流
 
@@ -138,7 +138,7 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 
 ## 工具、资源与提示模板一览
 
-共 45 个工具、4 个只读 MCP Resources（`clash-verge://status`、`clash-verge://profiles`、`clash-verge://companions/audit`、`clash-verge://backups`）与 5 个引导式 MCP Prompts（`route-services`、`diagnose-domain`、`heal-after-update`、`optimize-daily-browsing`、`optimize-browsing`）。完整契约见[工具契约](docs/TOOLS.md)。
+共 47 个工具、4 个只读 MCP Resources（`clash-verge://status`、`clash-verge://profiles`、`clash-verge://companions/audit`、`clash-verge://backups`）与 5 个引导式 MCP Prompts（`route-services`、`diagnose-domain`、`heal-after-update`、`optimize-daily-browsing`、`optimize-browsing`）。完整契约见[工具契约](docs/TOOLS.md)。
 
 | 工具 | 作用 | 性质 |
 |---|---|---|
@@ -167,7 +167,8 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 | `audit_routing` | 批量域名分流审计：自动经内核 DNS 解析 IP 并穿透 GeoSite/GeoIP/MMDB/`.mrs` 汇总走向 | 只读 |
 | `flush_dns_cache` | 清理内核 `fakeip` 与/或 `dns` 缓存（改完 DNS/分流后立即驱逐旧假 IP 映射） | 影响运行时缓存、需确认 |
 | `selector_snapshot` | 保存/列出/删除或恢复命名的运行时 Selector 节点组合与 `rule`/`direct` 模式（拒绝 `GLOBAL`，不改 YAML） | `restore` 时需确认 |
-| `list_backups` | 审计待确认预览、可回滚备份及磁盘文件漂移状态（自动清理过期预览） | 只读 |
+| `list_backups` | 审计待确认预览、可回滚备份、工作区边界哈希与磁盘文件漂移状态（自动清理过期预览） | 只读 |
+| `diff_backup_versions` | 对历史备份事务前后、备份与当前磁盘或任意两次备份做语义级 Diff（规则增删/顺序位移、策略组变更、DNS/TUN/Sniffer 键值对差异与回滚可行性预检） | 只读、脱敏 |
 | `diff_runtime` | 对比磁盘合成配置与实时运行时规则/组/模式差异，检测待重载编辑与降级自动组 | 只读 |
 | `audit_companions` | 巡检配套层悬空节点/组/DNS 引用、被遮蔽死规则与丢失订阅 DNS 策略，生成自愈候选 | 只读 |
 | `audit_ip_leak` | 审计 IP 检测站被订阅规则强制 `DIRECT`、TUN `strict-route:false` 物理网卡绕过与 DNS 泄漏风险，生成一键修复预览参数 | 只读 |
@@ -183,6 +184,7 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 | `compare_profiles` | 对比主备两个 Profile 的节点地区分布、策略组差异与配套层迁移兼容性 | 只读 |
 | `export_policy_bundle` | 导出零凭据可移植策略蓝图（剥离订阅 URL、机场入口域名与节点密钥，将静态节点泛化为地区 + 家宽 ISP 语义槽位） | 只读、脱敏 |
 | `import_policy_bundle` | 跨机/跨端（Verge/Nyanpasu/Mihomo Party/FlClash）智能重绑定策略蓝图（结合 `ASN.mmdb` 与主 Selector 自动映射生成两阶段预览） | 写预审文件，不激活 |
+| `export_standalone_profile` | 将桌面端多层伴生配置编译为面向 Android CMFA / iOS Stash / OpenWrt OpenClash / 通用 Mihomo 的单文件自包含 YAML，经真核 `mihomo -t` 校验并全量脱敏预览（确认后可沙箱导出至 `agent-exports/`） | `write_to_exports:true` 时需确认 |
 | `diff_subscription_update` | 订阅更新前后脱敏快照对比：新增/下线节点、家宽 ISP 节点增减、倍率变化及自动衔接 `audit_companions` 自愈预览 | 写脱敏快照 |
 | `update_subscription` | 更新或健康检查已存在的本地 provider（自动附带更新前后 `subscriptionDiff` 与配套层健康度） | 会改变节点可用性、需确认 |
 | `sync_runtime_ui` | 热重载内核、自动保留全部 Selector 当前节点选择并零延迟同步桌面端运行时配置视图与规则计数 | 影响运行时、需确认 |

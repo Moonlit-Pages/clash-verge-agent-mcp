@@ -37,9 +37,10 @@ import { handleInspectNodeReliability } from "./reliability.js";
 import { handleAuditTiktokAccess, handleAuditTravelReadiness } from "./tiktok_travel.js";
 import { handleAuditProcessEgress } from "./process_profiler.js";
 import { handleAuditServiceMatrix, handleAuditSniPrivacy } from "./service_matrix_ech.js";
+import { handleDiffBackupVersions, handleExportStandaloneProfile } from "./export_diff.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "audit_tiktok_access" | "audit_travel_readiness" | "audit_process_egress" | "audit_service_matrix" | "audit_sni_privacy" | "audit_proxy_security" | "diagnose_connection_stall" | "inspect_node_reliability" | "compare_profiles" | "export_policy_bundle" | "import_policy_bundle" | "diff_subscription_update" | "update_subscription" | "sync_runtime_ui" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "audit_tiktok_access", "audit_travel_readiness", "audit_process_egress", "audit_service_matrix", "audit_sni_privacy", "audit_proxy_security", "diagnose_connection_stall", "inspect_node_reliability", "compare_profiles", "export_policy_bundle", "import_policy_bundle", "diff_subscription_update", "update_subscription", "sync_runtime_ui", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_backup_versions" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "audit_tiktok_access" | "audit_travel_readiness" | "audit_process_egress" | "audit_service_matrix" | "audit_sni_privacy" | "audit_proxy_security" | "diagnose_connection_stall" | "inspect_node_reliability" | "compare_profiles" | "export_policy_bundle" | "import_policy_bundle" | "export_standalone_profile" | "diff_subscription_update" | "update_subscription" | "sync_runtime_ui" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_backup_versions", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "audit_tiktok_access", "audit_travel_readiness", "audit_process_egress", "audit_service_matrix", "audit_sni_privacy", "audit_proxy_security", "diagnose_connection_stall", "inspect_node_reliability", "compare_profiles", "export_policy_bundle", "import_policy_bundle", "export_standalone_profile", "diff_subscription_update", "update_subscription", "sync_runtime_ui", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "remove_group", "upsert_proxy", "remove_proxy", "prepend_rules", "remove_rules", "remove_rules_by_targets", "configure_dns", "upsert_ruleset", "remove_ruleset", "upsert_chained_proxy", "remove_chained_proxy"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -94,6 +95,9 @@ const ERROR_RECOVERY_HINTS: Record<string, string> = {
   DIALER_PROXY_CYCLE: "Ensure the landing node/group and its upstream dialer_proxy do not reference or contain each other.",
   LAN_SECRET_REQUIRED: "Set a non-empty CLASH_VERGE_SECRET matching your OpenWrt / FlClash LAN gateway controller secret.",
   LAN_READONLY_ENFORCED: "LAN gateway mode (CLASH_VERGE_ALLOW_LAN_READONLY=1) is strictly read-only; run mutations locally on the gateway device.",
+  INVALID_BACKUP_ID: "Call list_backups first and pass a valid backup ID matching /^b-[A-Za-z0-9-]+$/.",
+  INVALID_EXPORT_FILENAME: "Use a plain filename ending in .yaml or .yml (no directory separators or '..'); files are always confined to agent-exports/.",
+  EXPORT_VALIDATION_FAILED: "Fix the reported YAML/rule issue in the source profile/companions before writing an exported standalone YAML file.",
   PROVIDER_NAME_REQUIRED: "Pass an existing provider name visible in the live controller, never a subscription URL.",
   LOCK_ACTIVE: "Wait for the active operation to complete; stale locks from dead PIDs are reclaimed automatically.",
   UNAVAILABLE: "Ensure Clash Verge Rev is running and the local controller (Pipe/Unix/Loopback) is reachable.",
@@ -916,6 +920,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
     };
   }
   if (name === "list_backups") return await handleListBackups(out, v);
+  if (name === "diff_backup_versions") return await handleDiffBackupVersions(out, v);
   if (name === "diff_runtime") {
     const idx = await out.profileIndex();
     const sel = pid(v.profile) || idx.current;
@@ -1423,6 +1428,18 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       { ...v, profile: pid(v.profile) },
       loadCachedProviderCatalog,
       (previewArgs) => dispatch("preview_change", previewArgs, out, signal),
+    );
+  }
+  if (name === "export_standalone_profile") {
+    return await handleExportStandaloneProfile(
+      out,
+      { ...v, profile: pid(v.profile) },
+      async (profUid) => {
+        const idx = await out.profileIndex();
+        return await synthesizeVergeRender(out, idx, profUid, new Map());
+      },
+      confirmation,
+      signal,
     );
   }
   if (name === "diff_subscription_update") {

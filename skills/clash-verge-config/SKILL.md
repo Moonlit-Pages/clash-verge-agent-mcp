@@ -35,7 +35,7 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `inspect_geodata` | 只读；查询本机 `geosite.dat`、`geoip.dat`、`Country.mmdb`、`ASN.mmdb` 类目或按域名/IP 反查国家码与 ASN/运营商 |
 | `query_dns` `test_delay` | 只读；验证内核 DNS 解析分流结果、测量单节点或策略组实时延迟与存活状态 |
 | `verify_route` | 只读；经本地 `mixed-port` 发起无状态探针并关联 `/connections`，一键验证真实命中规则与代理出口链 |
-| `read_logs` `list_backups` | 只读；读取 `logs/` 磁盘日志或 `source:"stream"` 实时采样 `/logs` 核心流（全量脱敏）、审计备份漂移 |
+| `read_logs` `list_backups` `diff_backup_versions` | 只读脱敏；读取 `logs/` 日志或实时 `/logs` 流、审计备份漂移与 `workspaceIntegrity` 边界哈希，并对历史事务前后或跨备份做规则/策略组/DNS 语义级 Diff 与回滚预检 |
 | `inspect_runtime_metrics` `subscription_quota` | 只读；实时采样网速/内核内存与进程流量 Top 榜、零联网查看订阅剩余流量与到期日 |
 | `audit_routing` `flush_dns_cache` | `audit_routing` 只读批量解析域名 IP 并跨全引擎追踪首条命中；`flush_dns_cache` 需确认清理 `fakeip`/`dns` 缓存 |
 | `selector_snapshot` | 保存/列出/删除或经用户 `confirm` 恢复运行时 Selector 节点组合与 `rule`/`direct` 模式（拒绝 `GLOBAL`，不改持久化 YAML） |
@@ -53,6 +53,7 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `compare_profiles` | 只读；对比两个 Profile 的节点地区分布、策略组差异及当前配套层迁移兼容性 |
 | `export_policy_bundle` | 只读脱敏；将当前配套层分流架构一键导出为零凭据可移植策略蓝图（剥离机场入口域名与密钥，泛化地区与家宽 ISP 语义槽位） |
 | `import_policy_bundle` | 写预审候选（需后续 `apply_change` 确认）；跨机/跨端自动结合目标订阅与 `ASN.mmdb` 重绑定节点槽位与主 Selector 名称并经 `mihomo -t` 校验 |
+| `export_standalone_profile` | 将桌面端多层伴生配置编译为 Android CMFA / iOS Stash / OpenWrt OpenClash / 通用 Mihomo 的单文件自包含 YAML，经真核 `mihomo -t` 校验并全量脱敏预览；仅在显式 `write_to_exports:true` + `confirm` 时原子写入沙箱 `agent-exports/` |
 | `diff_subscription_update` | 订阅更新前后脱敏快照对比（`snapshot`/`diff`/`list`/`delete`）：报告新增/下线节点、家宽 ISP 节点增减、倍率异动，并自动衔接 `audit_companions` 自愈预览 |
 | `update_subscription` | **节点和出口会变、用户确认**；已配置本地 provider 刷新并自动返回 `subscriptionDiff` 与 `companionHealth`，不给订阅 URL |
 | `sync_runtime_ui` | **需用户确认**；热重载内核、自动保留全部 Selector 选择并同步客户端运行时预览文件（`clash-verge.yaml` / `clash-nyanpasu.yaml` / `work/config.yaml`）使桌面 UI 视图零延迟一致 |
