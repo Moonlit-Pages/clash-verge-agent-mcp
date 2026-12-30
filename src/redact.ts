@@ -1,9 +1,36 @@
 const secretKey = /^(secret|password|passwd|token|authorization|proxy-authorization|private-key|api[-_]?key|webdav-password|webdav-username|uuid|pre-shared-key|auth-str|auth|psk|username)$/i;
 const credential = /\bBearer\s+[^\s"']+/gi;
-const keyed = /((?:secret|password|passwd|token|uuid|auth[-_](?:str|key)|webdav[-_]password|private[-_]key|pre[-_]shared[-_]key)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi;
+const keyed = /((?:secret|password|passwd|username|token|uuid|auth[-_](?:str|key)|webdav[-_](?:password|username)|private[-_]key|pre[-_]shared[-_]key)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi;
 const dohPathToken = /(\bhttps?:\/\/[^\s"'#?]+\/dns-query\/)[A-Za-z0-9._~-]{8,}/gi;
 const urlQuerySecret = /([?&](?:token|access_token|api_key|apikey|key|auth|secret|password|passwd|sign|signature|sig|jwt)=)[^&#\s"']+/gi;
+const compactProxyCreds = /\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+:\d{2,5}):[^\s:'",;]+:[^\s'",;]+/gi;
 const pemPrivateKey = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+
+/**
+ * Single-enterprise ICANN Brand TLDs (such as `.microsoft` used by `copilot.cloud.microsoft`
+ * and `m365.cloud.microsoft`) that safely scope `drain_domains` to one vendor, whereas
+ * generic/country public TLDs (`com`, `net`, `org`, `cn`, `ai`, `io`, etc.) remain forbidden.
+ */
+export const SINGLE_BRAND_ICANN_TLDS = new Set([
+  "microsoft",
+  "google",
+  "bing",
+  "azure",
+  "office",
+  "windows",
+  "skype",
+  "apple",
+  "youtube",
+  "aws",
+  "amazon",
+  "meta",
+]);
+
+export function isAllowedDrainSuffix(cleanHostname: string): boolean {
+  const clean = cleanHostname.trim().toLowerCase().replace(/\.$/, "");
+  if (!clean) return false;
+  return clean.includes(".") || SINGLE_BRAND_ICANN_TLDS.has(clean);
+}
 
 /** Prefer credentials at the parser level. This is the boundary for arbitrary diagnostics. */
 export function redactText(input: unknown, limit = 6000): string {
@@ -12,6 +39,7 @@ export function redactText(input: unknown, limit = 6000): string {
     .replace(credential, "Bearer [REDACTED]")
     .replace(keyed, "$1[REDACTED]")
     .replace(/\b(?:https?|socks5?h?):\/\/[^\s/@:]+:[^\s/@]+@/gi, "[REDACTED-URL]")
+    .replace(compactProxyCreds, "$1:[REDACTED]:[REDACTED]")
     .replace(dohPathToken, "$1[REDACTED]")
     .replace(urlQuerySecret, "$1[REDACTED]");
   return s.length > limit ? s.slice(0, limit) + " [truncated]" : s;

@@ -6,7 +6,7 @@ import { isIP } from "node:net";
 import { clip, hash, type Vault } from "./safety.js";
 import { parseConfig, serializeConfig, object } from "./schema.js";
 import { MihomoClient } from "./client.js";
-import { isLoopback, redact, redactText } from "./redact.js";
+import { isAllowedDrainSuffix, isLoopback, redact, redactText } from "./redact.js";
 import { classifyNodeReputation, RESIDENTIAL_NODE_RE, type ReputationTier } from "./recipes.js";
 import { extractMmdbSummary, loadMmdb, lookupMmdbIp } from "./mmdb_mrs.js";
 import { readClientRuntimeConfigs, resolveItemAbsolutePath } from "./drivers.js";
@@ -886,7 +886,7 @@ export async function handleSelectFastestProxy(out: Vault, v: Record<string, any
     if (v.drain_domains.length > 5) throw new Error("SCOPED_DRAIN_LIMIT: drain_domains accepts at most 5 concrete domain suffixes.");
     const suffixes = v.drain_domains.map((d: unknown) => {
       const clean = ensurePublicHostname(String(d ?? "").replace(/^\+\./, "").replace(/^\./, ""));
-      if (!clean.includes(".")) throw new Error(`Invalid drain domain '${String(d)}'.`);
+      if (!isAllowedDrainSuffix(clean)) throw new Error(`Invalid drain domain '${String(d)}'.`);
       return clean;
     });
     const maxClose = Math.max(1, Math.min(50, Math.trunc(v.max_close ?? 25)));
@@ -1254,7 +1254,7 @@ export async function handleSelectOptimalProxy(out: Vault, v: Record<string, any
     if (v.drain_domains.length > 5) throw new Error("SCOPED_DRAIN_LIMIT: drain_domains accepts at most 5 concrete domain suffixes.");
     const suffixes = v.drain_domains.map((d: unknown) => {
       const clean = ensurePublicHostname(String(d ?? "").replace(/^\+\./, "").replace(/^\./, ""));
-      if (!clean.includes(".")) throw new Error(`Invalid drain domain '${String(d)}'.`);
+      if (!isAllowedDrainSuffix(clean)) throw new Error(`Invalid drain domain '${String(d)}'.`);
       return clean;
     });
     const maxClose = Math.max(1, Math.min(50, Math.trunc(v.max_close ?? 25)));

@@ -311,7 +311,7 @@ export async function buildDoctorReport(vault = new Vault(resolvePaths())) {
 
   return redact({
     package: "clash-verge-agent-mcp",
-    version: "2.5.0",
+    version: "2.6.0",
     platform: process.platform,
     nodeVersion: process.version,
     healthy: checks.every((c) => c.ok),

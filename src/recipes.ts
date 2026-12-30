@@ -1,5 +1,14 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { loadGeoIp, loadGeoSite, type GeoIpIndex, type GeoSiteIndex } from "./geodata.js";
 import { DEV_AI_CODING_APIS, DEV_DOMESTIC_MIRROR_DOMAINS, DEV_OVERSEAS_REGISTRIES, DEV_REQUIRED_FAKE_IP_FILTERS } from "./dev_toolchain.js";
+import {
+  COPILOT_M365_UNIFIED_SUFFIXES,
+  discoverMetaAiCandidateNodes,
+  META_AI_CORE_SUFFIXES,
+  parseResidentialIspProxyInput,
+  WINDOWS_UPDATE_DIRECT_SUFFIXES,
+} from "./meta_copilot.js";
 import { isLoopback } from "./redact.js";
 import type { Vault } from "./safety.js";
 import { object, splitTopLevelRule } from "./schema.js";
@@ -8,6 +17,7 @@ import { isIP } from "node:net";
 export interface ServiceCatalogEntry {
   geosite: string;
   googleDirectExceptions?: boolean;
+  windowsUpdateDirectExceptions?: boolean;
   extraRules: (group: string) => string[];
   fallbackDomains: string[];
 }
@@ -18,6 +28,16 @@ const SERVICE_ALIASES: Record<string, string> = {
   google: "google",
   youtube: "youtube",
   meta: "meta",
+  meta_ai: "meta_ai",
+  "meta-ai": "meta_ai",
+  "meta.ai": "meta_ai",
+  llama: "meta_ai",
+  copilot: "microsoft_copilot",
+  microsoft_copilot: "microsoft_copilot",
+  "microsoft-copilot": "microsoft_copilot",
+  m365_copilot: "microsoft_copilot",
+  bing_copilot: "microsoft_copilot",
+  bing: "microsoft_copilot",
   facebook: "facebook",
   instagram: "instagram",
   whatsapp: "whatsapp",
@@ -112,6 +132,41 @@ const SERVICE_CATALOG: Record<string, ServiceCatalogEntry> = {
     fallbackDomains: [
       "+.facebook.com", "+.fbcdn.net", "+.fbsbx.com", "+.fb.com", "+.fb.me",
       "+.messenger.com", "+.instagram.com", "+.cdninstagram.com", "+.whatsapp.com", "+.whatsapp.net", "+.meta.com", "+.threads.net", "+.oculus.com",
+    ],
+  },
+  meta_ai: {
+    geosite: "meta-ai",
+    extraRules: (g) => [
+      "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,meta.ai)),REJECT",
+      `DOMAIN-SUFFIX,meta.ai,${g}`,
+      `DOMAIN-SUFFIX,metaaiusercontent.com,${g}`,
+      `DOMAIN-SUFFIX,metaaivm.com,${g}`,
+      `DOMAIN-SUFFIX,llama.com,${g}`,
+      `DOMAIN-SUFFIX,meta.com,${g}`,
+      `DOMAIN-SUFFIX,facebook.com,${g}`,
+      `DOMAIN-SUFFIX,fbcdn.net,${g}`,
+      `DOMAIN-SUFFIX,instagram.com,${g}`,
+      `DOMAIN-SUFFIX,cdninstagram.com,${g}`,
+      `IP-CIDR,57.144.0.0/14,${g},no-resolve`,
+      `IP-CIDR,157.240.0.0/16,${g},no-resolve`,
+      `IP-CIDR,31.13.64.0/18,${g},no-resolve`,
+    ],
+    fallbackDomains: [
+      "+.meta.ai", "+.metaaiusercontent.com", "+.metaaivm.com", "+.llama.com",
+      "+.meta.com", "+.facebook.com", "+.fbcdn.net", "+.instagram.com",
+    ],
+  },
+  microsoft_copilot: {
+    geosite: "bing",
+    windowsUpdateDirectExceptions: true,
+    extraRules: (g) => [
+      ...COPILOT_M365_UNIFIED_SUFFIXES.map((suf) => `DOMAIN-SUFFIX,${suf},${g}`),
+      `DOMAIN-SUFFIX,bing.com,${g}`,
+    ],
+    fallbackDomains: [
+      "+.microsoft", "+.microsoft.com", "+.bing.com", "+.office.com", "+.office.net",
+      "+.office365.com", "+.microsoft365.com", "+.microsoftonline.com", "+.live.com",
+      "+.msauth.net", "+.msftauth.net", "+.sharepoint.com",
     ],
   },
   facebook: {
@@ -355,11 +410,15 @@ const KNOWN_DATACENTER_ASNS = new Set<number>([
   53667,  // FranTech Solutions (BuyVM)
   136787, // Packethub / Surfshark DC
   212238, // Datacamp / CDNext
+  206092, // GTHost (Global Telehost Corp.)
+  40065,  // CNSERVERS / Misaka
+  3214,   // xTom GmbH
+  53808,  // Kurun Cloud
 ]);
 
 const RESIDENTIAL_ASN_ORG_RE = /\b(HKT|PCCW|HKBN|Hong Kong Broadband|HGC|SmarTone|HiNet|Chunghwa Telecom|Data Communication Business Group|Taiwan Mobile|Far EasTone|Comcast|AT&T|Verizon|Charter|Spectrum|Cox Communications|KDDI|SoftBank|OCN|So-net|Korea Telecom|KT Corp|SK Broadband|LG Uplus|SingNet|Singtel|StarHub|British Telecom|Virgin Media|Deutsche Telekom|Vodafone|Orange|Free SAS|Bell Canada|Rogers|Telstra|Optus)\b/i;
 
-const DATACENTER_ASN_ORG_RE = /\b(Black Mesa|Choopa|Vultr|Constant Company|DigitalOcean|Hetzner|M247|Datacamp|CDN77|OVH|Amazon|AWS|Google Cloud|Microsoft|Oracle|Linode|Akamai Connected Cloud|Cloudflare|Contabo|ColoCrossing|QuadraNet|Psychz|Sharktech|Multacom|Zenlayer|DMIT|IT7 Networks|FranTech|RackNerd|Spartan Host|GreenCloud|LeaseWeb|HostRoyale|Alibaba|Aliyun|Tencent Cloud|UCloud|Kamatera|Scaleway|UpCloud|Hivelocity|Hostinger)\b/i;
+const DATACENTER_ASN_ORG_RE = /\b(GTHost|Global Telehost|Misaka|xTom|Kurun|CeraNetworks|Black Mesa|Choopa|Vultr|Constant Company|DigitalOcean|Hetzner|M247|Datacamp|CDN77|OVH|Amazon|AWS|Google Cloud|Microsoft|Oracle|Linode|Akamai Connected Cloud|Cloudflare|Contabo|ColoCrossing|QuadraNet|Psychz|Sharktech|Multacom|Zenlayer|DMIT|IT7 Networks|FranTech|RackNerd|Spartan Host|GreenCloud|LeaseWeb|HostRoyale|Alibaba|Aliyun|Tencent Cloud|UCloud|Kamatera|Scaleway|UpCloud|Hivelocity|Hostinger)\b/i;
 
 export function classifyNodeReputation(
   nodeName: string,
@@ -480,6 +539,11 @@ export async function expandPolicyRecipe(
       pushRule("DOMAIN,dl.google.com,DIRECT");
       pushRule("DOMAIN,mtalk.google.com,DIRECT");
       pushRule("DOMAIN-SUFFIX,googletraveladservices.com,DIRECT");
+    }
+    if (resolvedEntries.some((e) => e.entry?.windowsUpdateDirectExceptions)) {
+      for (const wu of WINDOWS_UPDATE_DIRECT_SUFFIXES) {
+        pushRule(`DOMAIN-SUFFIX,${wu},DIRECT`);
+      }
     }
 
     for (const item of resolvedEntries) {
@@ -1236,7 +1300,325 @@ export async function expandPolicyRecipe(
     };
   }
 
-  throw new Error(`Unknown recipe '${recipeName}'. Supported recipes: service_egress, tun_safe_guard, cloudflare_human_friendly, browser_privacy_shield, multi_provider_federation, travel_region_mode, tiktok_multiplatform, dev_toolchain_friendly.`);
+  if (recipeName === "meta_copilot_unlock") {
+    const usGroup = String(spec.us_group ?? spec.target_group ?? "US-Fallback").trim();
+    if (!usGroup || ["DIRECT", "REJECT", "GLOBAL"].includes(usGroup.toUpperCase())) {
+      throw new Error("meta_copilot_unlock requires a valid non-DIRECT/non-GLOBAL us_group (e.g. 'US-Fallback').");
+    }
+    const isolateMetaGroup = spec.isolate_meta_ai_group !== false;
+    const metaGroup = isolateMetaGroup
+      ? String(spec.meta_ai_group ?? "Meta-AI").trim()
+      : usGroup;
+    if (!metaGroup || ["DIRECT", "REJECT", "GLOBAL"].includes(metaGroup.toUpperCase())) {
+      throw new Error("meta_copilot_unlock requires a valid non-DIRECT/non-GLOBAL meta_ai_group.");
+    }
+    const enableMeta = spec.enable_meta_ai !== false;
+    const enableCopilot = spec.enable_copilot !== false;
+    if (!enableMeta && !enableCopilot) {
+      throw new Error("meta_copilot_unlock requires at least one of enable_meta_ai or enable_copilot to be true.");
+    }
+
+    const idx = await out.profileIndex().catch(() => ({ items: [] as any[], current: undefined }));
+    const hostUid = (typeof spec.profile === "string" && spec.profile) || idx.current;
+    const hostItem = hostUid ? idx.items.find((i: any) => i.uid === hostUid) : undefined;
+    const baseProj = hostUid ? await out.readProject(hostUid).catch(() => null) : null;
+    const baseData = object(baseProj?.data);
+
+    const [geo, geoip] = await Promise.all([
+      loadGeoSite(out.paths.root),
+      loadGeoIp(out.paths.root),
+    ]);
+    const hasAsnMmdb = existsSync(path.join(out.paths.root, "ASN.mmdb"));
+
+    const changes: Record<string, any>[] = [];
+    const mountedIspNodeNames: string[] = [];
+    let residentialGatewayDomain: string | null = null;
+
+    // Gather existing node & group inventory from host + groups companion
+    const existingGroupNames = new Set<string>(
+      (Array.isArray(baseData["proxy-groups"]) ? baseData["proxy-groups"] : [])
+        .map((g: any) => g?.name)
+        .filter((n: unknown): n is string => typeof n === "string"),
+    );
+    if (typeof hostItem?.option?.groups === "string") {
+      const grpComp = await out.relatedProfile(hostItem.option.groups).catch(() => null);
+      for (const sec of ["prepend", "append"]) {
+        for (const g of (Array.isArray(grpComp?.data?.[sec]) ? grpComp!.data[sec] : [])) {
+          if (typeof g?.name === "string") existingGroupNames.add(g.name);
+        }
+      }
+    }
+    const inlineNodeNames: string[] = (Array.isArray(baseData.proxies) ? baseData.proxies : [])
+      .map((p: any) => p?.name)
+      .filter((n: unknown): n is string => typeof n === "string");
+
+    // Step 1: Ensure US-Fallback / usGroup exists if requested or missing
+    const shouldCreateUsGroup = spec.create_us_group === true || !existingGroupNames.has(usGroup);
+    if (shouldCreateUsGroup && typeof hostItem?.option?.groups === "string") {
+      const defaultUsRegex = "🇺🇸|美国|\\bUS(?:[-_ ]?\\d+|\\b)|America";
+      const hasMatchingUsInline = inlineNodeNames.some((n) => new RegExp(defaultUsRegex, "i").test(n));
+      const hasProviders = Object.keys(object(baseData["proxy-providers"])).length > 0;
+      changes.push({
+        companion: "groups",
+        action: "upsert_group",
+        group_spec: {
+          name: usGroup,
+          type: spec.us_group_type ?? "fallback",
+          filter_regex: typeof spec.us_filter_regex === "string" && spec.us_filter_regex.trim()
+            ? spec.us_filter_regex.trim()
+            : (hasMatchingUsInline || hasProviders ? defaultUsRegex : ".+"),
+          exclude_filter: "🇭🇰|香港|\\bHK\\b|🇲🇴|澳门|\\bMO\\b|官网|到期|剩余",
+          url: "https://www.gstatic.com/generate_204",
+          interval: 300,
+          timeout: 5000,
+          lazy: false,
+        },
+      });
+      existingGroupNames.add(usGroup);
+    }
+
+    // Step 2 (Optional): Mount user-supplied static US Residential ISP proxy with Direct + Chain dual channels!
+    if (spec.residential_isp_proxy !== undefined && spec.residential_isp_proxy !== null) {
+      if (typeof hostItem?.option?.proxies !== "string") {
+        throw new Error(`Mounting residential_isp_proxy requires a 'proxies' companion linked on profile '${hostUid ?? "current"}'.`);
+      }
+      const parsedIsp = parseResidentialIspProxyInput(spec.residential_isp_proxy);
+      residentialGatewayDomain = parsedIsp.registrableDomain ?? (isIP(parsedIsp.server) === 0 ? parsedIsp.server.toLowerCase() : null);
+
+      let effectiveTransitDialer = parsedIsp.transitDialer;
+      const includeDirect = parsedIsp.mode === "direct_and_chain" || parsedIsp.mode === "direct_only";
+      const includeChain = parsedIsp.mode === "direct_and_chain" || parsedIsp.mode === "chain_only";
+
+      if (includeChain && !effectiveTransitDialer) {
+        const transitGroupName = `${parsedIsp.namePrefix}-Transit`;
+        const escapedPrefix = parsedIsp.namePrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (typeof hostItem?.option?.groups === "string") {
+          changes.push({
+            companion: "groups",
+            action: "upsert_group",
+            group_spec: {
+              name: transitGroupName,
+              type: "url-test",
+              filter_regex: ".+",
+              exclude_filter: `^${escapedPrefix}-|官网|到期|剩余|流量`,
+              url: "https://www.gstatic.com/generate_204",
+              interval: 300,
+              timeout: 5000,
+              tolerance: 50,
+            },
+          });
+          effectiveTransitDialer = transitGroupName;
+        } else {
+          effectiveTransitDialer = usGroup;
+        }
+      }
+
+      const protocols: Array<"socks5" | "http"> = parsedIsp.protocol === "both"
+        ? ["socks5", "http"]
+        : [parsedIsp.protocol];
+
+      for (const modeTag of (includeDirect && includeChain ? ["Direct", "Chain"] : includeDirect ? ["Direct"] : ["Chain"])) {
+        for (const proto of protocols) {
+          const nodeName = `${parsedIsp.namePrefix}-${modeTag}-${proto.toUpperCase()}`;
+          const nodeSpec: Record<string, any> = {
+            name: nodeName,
+            type: proto,
+            server: parsedIsp.server,
+            port: parsedIsp.port,
+            ...(parsedIsp.username !== undefined ? { username: parsedIsp.username } : {}),
+            ...(parsedIsp.password !== undefined ? { password: parsedIsp.password } : {}),
+            ...(proto === "socks5" ? { udp: true } : {}),
+            ...(modeTag === "Chain" && effectiveTransitDialer ? { "dialer-proxy": effectiveTransitDialer } : {}),
+          };
+          changes.push({
+            companion: "proxies",
+            action: "upsert_proxy",
+            proxy_spec: nodeSpec,
+          });
+          mountedIspNodeNames.push(nodeName);
+        }
+      }
+    }
+
+    // Step 3: Create/update isolated Meta-AI group prioritizing Residential ISP -> Open-Region Home -> Cold Open-Regions -> US-04/02 -> usGroup
+    if (enableMeta && isolateMetaGroup && metaGroup !== usGroup && typeof hostItem?.option?.groups === "string") {
+      const discovered = discoverMetaAiCandidateNodes(inlineNodeNames);
+      const orderedMembers = [
+        ...mountedIspNodeNames,
+        ...(Array.isArray(spec.meta_proxies) ? spec.meta_proxies.map(String) : []),
+        ...discovered.openRegionResidentialNodes.slice(0, 6),
+        ...discovered.coldOpenRegionNodes.slice(0, 6),
+        ...discovered.secondaryUsNodes.slice(0, 4),
+        usGroup,
+      ].filter((v, idxArr, arr) => Boolean(v) && arr.indexOf(v) === idxArr);
+
+      changes.push({
+        companion: "groups",
+        action: "upsert_group",
+        group_spec: {
+          name: metaGroup,
+          type: spec.meta_group_type ?? "select",
+          proxies: orderedMembers,
+        },
+      });
+    }
+
+    // Step 4: Ordered rules suite (Windows Update DIRECT -> Meta QUIC REJECT -> Meta AI 4-layer + WhatsApp offload -> Copilot M365 full chain)
+    const rules: string[] = [];
+    const seen = new Set<string>();
+    const pushRule = (r: string) => { if (!seen.has(r)) { seen.add(r); rules.push(r); } };
+
+    if (enableCopilot) {
+      // Hoist Windows Update & NCSI DIRECT above microsoft.com so OS updates never burn US proxy quota!
+      for (const wu of WINDOWS_UPDATE_DIRECT_SUFFIXES) {
+        pushRule(`DOMAIN-SUFFIX,${wu},DIRECT`);
+      }
+    }
+
+    if (enableMeta) {
+      const blockMetaQuic = spec.block_meta_quic !== false;
+      const hasMetaGeosite = Boolean(geo?.categories.has("meta"));
+      const hasMetaAiGeosite = Boolean(geo?.categories.has("meta-ai"));
+      const hasWhatsappGeosite = Boolean(geo?.categories.has("whatsapp"));
+      const hasFacebookGeoip = Boolean(geoip?.categories.has("facebook"));
+
+      if (blockMetaQuic) {
+        if (hasMetaGeosite) {
+          pushRule("AND,((NETWORK,UDP),(DST-PORT,443),(GEOSITE,meta)),REJECT");
+        } else {
+          pushRule("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,meta.ai)),REJECT");
+          pushRule("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,facebook.com)),REJECT");
+          pushRule("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,fbcdn.net)),REJECT");
+        }
+      }
+
+      for (const suf of META_AI_CORE_SUFFIXES) {
+        pushRule(`DOMAIN-SUFFIX,${suf},${metaGroup}`);
+      }
+      if (hasMetaAiGeosite) {
+        pushRule(`GEOSITE,meta-ai,${metaGroup}`);
+      }
+
+      // Offload WhatsApp to general usGroup BEFORE GEOSITE,meta and BEFORE Meta IP/ASN rules!
+      if (spec.offload_whatsapp !== false && metaGroup !== usGroup) {
+        if (hasWhatsappGeosite) {
+          pushRule(`GEOSITE,whatsapp,${usGroup}`);
+        } else {
+          pushRule(`DOMAIN-SUFFIX,whatsapp.com,${usGroup}`);
+          pushRule(`DOMAIN-SUFFIX,whatsapp.net,${usGroup}`);
+          pushRule(`DOMAIN-SUFFIX,whatsapp.biz,${usGroup}`);
+        }
+      }
+
+      if (hasMetaGeosite) {
+        pushRule(`GEOSITE,meta,${metaGroup}`);
+      } else {
+        for (const fbSuf of ["meta.com", "facebook.com", "fb.com", "fbcdn.net", "fbsbx.com", "instagram.com", "cdninstagram.com", "threads.net"]) {
+          pushRule(`DOMAIN-SUFFIX,${fbSuf},${metaGroup}`);
+        }
+      }
+
+      // Pure-IP / Chrome Secure DNS zero-escape catch-all (AS32934 + GEOIP,facebook + core Meta IPv4 CIDRs)
+      if (hasFacebookGeoip) {
+        pushRule(`GEOIP,facebook,${metaGroup},no-resolve`);
+      } else {
+        pushRule(`IP-CIDR,57.144.0.0/14,${metaGroup},no-resolve`);
+        pushRule(`IP-CIDR,157.240.0.0/16,${metaGroup},no-resolve`);
+        pushRule(`IP-CIDR,31.13.64.0/18,${metaGroup},no-resolve`);
+      }
+      if (hasAsnMmdb) {
+        pushRule(`IP-ASN,32934,${metaGroup},no-resolve`);
+      }
+    }
+
+    if (enableCopilot) {
+      const hasBingGeosite = Boolean(geo?.categories.has("bing"));
+      pushRule(`DOMAIN-SUFFIX,microsoft,${usGroup}`);
+      if (hasBingGeosite) {
+        pushRule(`GEOSITE,bing,${usGroup}`);
+      } else {
+        pushRule(`DOMAIN-SUFFIX,bing.com,${usGroup}`);
+      }
+      for (const suf of COPILOT_M365_UNIFIED_SUFFIXES) {
+        if (suf === "microsoft") continue;
+        pushRule(`DOMAIN-SUFFIX,${suf},${usGroup}`);
+      }
+    }
+
+    changes.push({
+      companion: "rules",
+      action: "remove_rules",
+      rules,
+    });
+    changes.push({
+      companion: "rules",
+      action: "prepend_rules",
+      rules,
+    });
+
+    // Step 5: Synchronized anti-poisoning tunneled DoH + Windows Update domestic DoH + residential ISP fake-ip-filter
+    if (spec.configure_dns !== false) {
+      const usDoh = [`https://1.1.1.1/dns-query#${usGroup}`, `https://8.8.8.8/dns-query#${usGroup}`];
+      const cnDoh = ["https://doh.pub/dns-query", "https://dns.alidns.com/dns-query"];
+      const nsPolicy: Record<string, string[]> = {};
+
+      if (enableMeta) {
+        if (geo?.categories.has("meta-ai")) nsPolicy["geosite:meta-ai"] = usDoh;
+        if (geo?.categories.has("meta")) nsPolicy["geosite:meta"] = usDoh;
+        for (const suf of META_AI_CORE_SUFFIXES) {
+          nsPolicy[`+.${suf}`] = usDoh;
+        }
+      }
+      if (enableCopilot) {
+        nsPolicy["+.windowsupdate.com"] = cnDoh;
+        nsPolicy["+.update.microsoft.com"] = cnDoh;
+        nsPolicy["+.delivery.mp.microsoft.com"] = cnDoh;
+        nsPolicy["+.do.dsp.mp.microsoft.com"] = cnDoh;
+        if (geo?.categories.has("bing")) nsPolicy["geosite:bing"] = usDoh;
+        else nsPolicy["+.bing.com"] = usDoh;
+        nsPolicy["+.microsoft"] = usDoh;
+        for (const suf of ["microsoft.com", "office.com", "office.net", "office365.com", "microsoft365.com", "microsoftonline.com", "live.com", "msauth.net", "msftauth.net", "sharepoint.com"]) {
+          nsPolicy[`+.${suf}`] = usDoh;
+        }
+      }
+      if (residentialGatewayDomain) {
+        nsPolicy[`+.${residentialGatewayDomain}`] = usDoh;
+      }
+
+      const dnsPatch: Record<string, any> = {
+        ipv6: false,
+        "nameserver-policy": nsPolicy,
+      };
+
+      if (residentialGatewayDomain) {
+        const existingFilters: string[] = [];
+        if (Array.isArray(baseData.dns?.["fake-ip-filter"])) {
+          existingFilters.push(...baseData.dns["fake-ip-filter"].filter((x: unknown): x is string => typeof x === "string"));
+        }
+        if (typeof hostItem?.option?.merge === "string") {
+          const mergeComp = await out.relatedProfile(hostItem.option.merge).catch(() => null);
+          if (Array.isArray(mergeComp?.data?.dns?.["fake-ip-filter"])) {
+            existingFilters.push(...mergeComp!.data.dns["fake-ip-filter"].filter((x: unknown): x is string => typeof x === "string"));
+          }
+        }
+        dnsPatch["fake-ip-filter"] = [...new Set([...existingFilters, `+.${residentialGatewayDomain}`])];
+      }
+
+      changes.push({
+        companion: "merge",
+        action: "configure_dns",
+        preserve_provider_dns: true,
+        dns: dnsPatch,
+      });
+    }
+
+    return {
+      changes,
+      label: `recipe:meta_copilot_unlock (meta=${enableMeta ? metaGroup : "off"}, copilot=${enableCopilot ? usGroup : "off"}, custom_isp=${mountedIspNodeNames.length > 0})`,
+    };
+  }
+
+  throw new Error(`Unknown recipe '${recipeName}'. Supported recipes: service_egress, tun_safe_guard, cloudflare_human_friendly, browser_privacy_shield, multi_provider_federation, travel_region_mode, tiktok_multiplatform, dev_toolchain_friendly, meta_copilot_unlock.`);
 }
 
 function canonicalizeRuleType(rawType: string): string {

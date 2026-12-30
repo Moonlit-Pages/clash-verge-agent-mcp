@@ -61,6 +61,18 @@ export const SERVICE_UNLOCK_MATRIX_SPECS: MatrixServiceSpec[] = [
     blockedRegions: ["CN", "RU"],
   },
   {
+    id: "meta_ai",
+    title: "Meta AI (meta.ai & Llama)",
+    probes: ["www.meta.ai", "metaaiusercontent.com", "llama.com", "imagine.meta.com"],
+    blockedRegions: ["CN", "HK", "MO", "RU", "BY", "IR"],
+  },
+  {
+    id: "microsoft_copilot",
+    title: "Microsoft 365 & Bing Copilot",
+    probes: ["copilot.cloud.microsoft", "copilot.microsoft.com", "teams.microsoft.com", "graph.microsoft.com", "login.microsoftonline.com", "sydney.bing.com"],
+    blockedRegions: ["CN", "HK", "MO", "RU", "BY", "IR"],
+  },
+  {
     id: "meta_social",
     title: "Meta (Instagram / WhatsApp / FB)",
     probes: ["www.instagram.com", "www.facebook.com", "web.whatsapp.com"],
@@ -206,7 +218,9 @@ export async function handleAuditServiceMatrix(
         status: row.status,
         suggestion: row.id === "tiktok"
           ? "Apply preview_change({ recipe: 'tiktok_multiplatform', recipe_spec: { target_group: 'US-Fallback' } }) to route all TikTok & TTNet domains away from HK/CN."
-          : `Route '${row.title}' away from ${row.distinctExitLeaves.join("/")} (blocked in ${row.blockedRegionsForService.join(",")}) to a US/TW/SG/JP group via recipe='service_egress'.`,
+          : (row.id === "meta_ai" || row.id === "microsoft_copilot")
+            ? "Apply preview_change({ recipe: 'meta_copilot_unlock', recipe_spec: { us_group: 'US-Fallback', isolate_meta_ai_group: true } }) to unlock Meta AI (4-layer QUIC/AS32934/residential lock) & Microsoft Copilot (.microsoft + Teams/Graph + Windows Update DIRECT)."
+            : `Route '${row.title}' away from ${row.distinctExitLeaves.join("/")} (blocked in ${row.blockedRegionsForService.join(",")}) to a US/TW/SG/JP group via recipe='service_egress'.`,
       });
     } else if (row.status === "degraded_split_egress") {
       remediations.push({

@@ -85,3 +85,4 @@ jobs:
           echo "$RESP" | grep -q '"export_standalone_profile"'
           echo "$RESP" | grep -q '"diff_backup_versions"'
           echo "$RESP" | grep -q '"audit_dev_toolchain_proxy"'
+          echo "$RESP" | grep -q '"audit_meta_copilot_access"'

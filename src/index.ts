@@ -4,12 +4,12 @@ import { callTool, runSummary, toolNames, type ToolName } from "./intent.js";
 import { resolvePaths, Vault } from "./safety.js";
 
 export function createServer(vault = new Vault(resolvePaths())) {
-  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "2.5.0" });
+  const server = new McpServer({ name: "clash-verge-agent-mcp", version: "2.6.0" });
   const readConfig = z.object({
     profile: z.string().optional(), controller: z.string().optional(), unix_socket: z.string().optional(), named_pipe: z.string().optional(),
   });
   const actionEnum = z.enum(["domain_direct", "domain_node", "offload_process", "lan_guard", "upsert_group", "remove_group", "upsert_proxy", "remove_proxy", "prepend_rules", "remove_rules", "configure_dns", "upsert_ruleset", "remove_ruleset", "upsert_chained_proxy", "remove_chained_proxy"]);
-  const recipeEnum = z.enum(["service_egress", "tun_safe_guard", "cloudflare_human_friendly", "browser_privacy_shield", "multi_provider_federation", "travel_region_mode", "tiktok_multiplatform", "dev_toolchain_friendly"]);
+  const recipeEnum = z.enum(["service_egress", "tun_safe_guard", "cloudflare_human_friendly", "browser_privacy_shield", "multi_provider_federation", "travel_region_mode", "tiktok_multiplatform", "dev_toolchain_friendly", "meta_copilot_unlock"]);
   const recipeSpecSchema = z.object({
     services: z.array(z.string().min(1).max(64)).min(1).max(12).optional(),
     group_name: z.string().min(1).max(80).optional(),
@@ -66,6 +66,32 @@ export function createServer(vault = new Vault(resolvePaths())) {
     direct_cn_mirrors: z.boolean().optional(),
     disable_ipv6_blackhole: z.boolean().optional(),
     protect_ssh_port_22: z.boolean().optional(),
+    us_group: z.string().min(1).max(80).optional(),
+    create_us_group: z.boolean().optional(),
+    us_group_type: z.enum(["fallback", "url-test", "select"]).optional(),
+    us_filter_regex: z.string().max(240).optional(),
+    isolate_meta_ai_group: z.boolean().optional(),
+    meta_ai_group: z.string().min(1).max(80).optional(),
+    meta_group_type: z.enum(["select", "fallback", "url-test"]).optional(),
+    meta_proxies: z.array(z.string().min(1)).max(30).optional(),
+    enable_meta_ai: z.boolean().optional(),
+    enable_copilot: z.boolean().optional(),
+    offload_whatsapp: z.boolean().optional(),
+    block_meta_quic: z.boolean().optional(),
+    residential_isp_proxy: z.union([
+      z.string().min(3).max(400),
+      z.object({
+        server: z.string().min(1).max(253),
+        port: z.number().int().min(1).max(65535),
+        username: z.string().max(200).optional(),
+        password: z.string().max(200).optional(),
+        protocol: z.enum(["socks5", "http", "both"]).optional(),
+        mode: z.enum(["direct_and_chain", "chain_only", "direct_only"]).optional(),
+        transit_dialer: z.string().max(80).optional(),
+        name_prefix: z.string().max(36).optional(),
+        allow_loopback_landing: z.boolean().optional(),
+      }),
+    ]).optional(),
   });
   const groupSpecSchema = z.object({
     name: z.string().min(1).max(120),
@@ -189,9 +215,10 @@ export function createServer(vault = new Vault(resolvePaths())) {
     audit_ip_leak: { title: "Audit IP / DNS / TUN leak vectors", description: "Read-only IP leak & egress exposure auditor: scans common IP-check / STUN / leak-test sites for subscription DIRECT rule bypasses (such as DOMAIN-SUFFIX,whatismyip.com,DIRECT), inspects TUN strict-route vs soft-route interface-binding risk, checks DNS fake-ip & fallback anti-poisoning posture, and returns ready-to-preview companion fix arguments.", input: readConfig.extend({ target_group: z.string().max(80).optional(), extra_domains: z.array(z.string().min(1).max(253)).max(20).optional() }), destructive: false, readOnly: true },
     audit_captcha_friction: { title: "Audit Cloudflare Turnstile / CAPTCHA friction vectors", description: "Read-only anti-CAPTCHA friction auditor: detects split-egress mismatches between default browsing traffic and challenge domains (challenges.cloudflare.com / *.challenges.cloudflare.com / arkoselabs / hcaptcha / recaptcha), checks dual-stack IPv4/IPv6 token drift, identifies low-friction residential/ISP nodes in the profile, and returns ready-to-preview cloudflare_human_friendly arguments.", input: readConfig.extend({ browsing_group: z.string().max(80).optional() }), destructive: false, readOnly: true },
     audit_tiktok_access: { title: "Audit TikTok PC & Android TTNet routing, HK ban & DNS-poisoning traps", description: "Read-only TikTok multi-platform auditor (PC Web + Android TTNet/Cronet): traces all 22 TikTok, ByteDance Overseas HTTP-DNS (ttoversea.net / ttdns2.com), Gecko WebView (bytegecko-i18n.com), and CDN domains; detects Hong Kong/Macau/India regional ban leaks, IP-CIDR 127.0.0.1 DNS-poisoning rule-order hijacks (on musical.ly / ttoversea.net), TLS sniffer & QUIC UDP:443 buffering risks, domestic Douyin separation, and returns tiktok_multiplatform preview args + Android SIM/FlClash guide.", input: readConfig, destructive: false, readOnly: true },
+    audit_meta_copilot_access: { title: "Audit Meta AI (meta.ai) & Microsoft 365/Bing Copilot unlock posture for China users", description: "Read-only deep auditor for https://meta.ai/ and https://copilot.cloud.microsoft/ (online or offline-static): checks Meta AI 4-layer protection (CN/HK geo-block, pure-IP AS32934 / 57.144.220.154 Chrome Secure-DNS escape, mvfst QUIC UDP:443 leak, '?hatch_aymh_complete=1' facebook/instagram redirect alignment, datacenter hosting ASN / crowded US-01 '送中' risk, and WhatsApp residential quota offload) + Microsoft Copilot full-chain alignment ('.microsoft' brand TLD vs subscription 'microsoft.com,DIRECT' Teams/Graph WebSocket CN-IP leak, Office/Entra auth, and Windows Update DIRECT quota guard), returning meta_copilot_unlock preview args & browser checklist.", input: readConfig.extend({ us_group: z.string().max(80).optional() }), destructive: false, readOnly: true },
     audit_travel_readiness: { title: "Audit pre-trip offline & cross-border travel readiness", description: "Read-only pre-flight travel readiness check: detects single/China-transit entry server SPOFs (which fail abroad when domestic entry servers block foreign source IPs), checks multi-provider backup federation, domestic-only bootstrap DNS, and local offline geodata completeness.", input: z.object({ profile: z.string().max(96).optional() }), destructive: false, readOnly: true },
     audit_process_egress: { title: "Profile per-process proxy quota consumption & misrouted domestic/P2P apps", description: "Read-only process traffic & quota-drain auditor: aggregates active /connections (with optional sample_ms live throughput window) by stripped executable basename (never exposing user directory paths); identifies BitTorrent/P2P clients (DMCA & account-ban risk), domestic IM/cloud-drive apps, OS updaters, game downloaders, and >1x high-multiplier node burns, returning minimal PROCESS-NAME,<proc>,DIRECT preview arguments.", input: readConfig.extend({ sample_ms: z.number().int().min(0).max(5000).optional(), min_proxy_mb: z.number().min(0).optional(), limit: z.number().int().min(1).max(100).optional(), extra_offload_processes: z.array(z.string().min(1).max(120)).max(20).optional() }), destructive: false, readOnly: true },
-    audit_service_matrix: { title: "Panoramic geo-unlock & split-egress matrix across 10 flagship AI/streaming services", description: "Read-only full-stack unlock matrix scanning OpenAI/ChatGPT, Anthropic/Claude, Google/Gemini, YouTube, TikTok (Web & TTNet), Netflix, Disney+, Spotify, Meta, and GitHub/Copilot in parallel: checks matched rules, active exit regions, residential ISP status, geo-ban conflicts (e.g. HK exit on OpenAI/Claude/Gemini/TikTok), main-vs-CDN split-egress, and QUIC UDP:443 policy.", input: readConfig.extend({ services: z.array(z.string().min(1).max(40)).max(15).optional() }), destructive: false, readOnly: true },
+    audit_service_matrix: { title: "Panoramic geo-unlock & split-egress matrix across 12 flagship AI/streaming services", description: "Read-only full-stack unlock matrix scanning OpenAI/ChatGPT, Anthropic/Claude, Google/Gemini, Meta AI (meta.ai), Microsoft 365 & Bing Copilot (copilot.cloud.microsoft), YouTube, TikTok (Web & TTNet), Netflix, Disney+, Spotify, Meta Social, and GitHub/Copilot in parallel: checks matched rules, active exit regions, residential ISP status, geo-ban conflicts (e.g. HK/CN exit on OpenAI/Claude/Gemini/Meta AI/Microsoft Copilot/TikTok), main-vs-CDN split-egress, and QUIC UDP:443 policy.", input: readConfig.extend({ services: z.array(z.string().min(1).max(40)).max(15).optional() }), destructive: false, readOnly: true },
     audit_sni_privacy: { title: "Audit ECH (Encrypted Client Hello), DNS Type-65 HTTPS passthrough & SNI privacy", description: "Read-only modern TLS & DNS privacy auditor: probes live DNS Type-65 (HTTPS / SVCB 'ech=') record passthrough via /dns/query, detects plaintext upstream DNS that strips ECH parameters, checks Mihomo sniffer 'override-destination:true' collisions with ECH outer public SNIs (e.g. cloudflare-ech.com), inspects QUIC Initial cleartext SNI exposure, and audits outer tunnel uTLS client-fingerprint hygiene.", input: readConfig.extend({ probe_domain: z.string().max(253).optional() }), destructive: false, readOnly: true },
     audit_dev_toolchain_proxy: { title: "Audit developer CLI / IDE / Docker / WSL2 proxy friction & dual-stack IPv6 blackholes", description: "Read-only developer toolchain & dual-stack IPv6 auditor (works live or offline-static): inspects dns.fake-ip-filter coverage for Docker/WSL2/mDNS/NTP (*.lan, *.local, host.docker.internal), verifies private loopback/container CIDR DIRECT protection, checks Git SSH (TCP:22) alignment & TLS sniffer port-22 collisions, audits overseas registries (GitHub, npm, PyPI, Docker Hub, crates.io, Go) & AI coding APIs vs domestic mirrors, and detects IPv6 Happy Eyeballs AAAA blackholes on IPv4-only proxy exits — returning dev_toolchain_friendly preview args.", input: readConfig.extend({ target_group: z.string().max(80).optional(), check_ipv6_aaaa: z.boolean().optional(), extra_dev_domains: z.array(z.string().min(1).max(253)).max(15).optional() }), destructive: false, readOnly: true },
     audit_proxy_security: { title: "Audit proxy encryption strength, MITM cert-skip & anti-probing hygiene", description: "Read-only cryptographic & anti-probing security auditor across all profile/provider proxy nodes (zero server/password exposure): flags critical 'skip-cert-verify:true' TLS MITM risks, plaintext HTTP/SOCKS5 endpoints, deprecated weak stream ciphers (rc4-md5, aes-*-cfb, non-AEAD VMess alterId>0), missing uTLS client-fingerprint (Go JA3/JA4 exposure), and checks whether any active group currently routes through a Grade-F node.", input: readConfig.extend({ include_all_nodes: z.boolean().optional() }), destructive: false, readOnly: true },
@@ -322,6 +349,25 @@ export function createServer(vault = new Vault(resolvePaths())) {
         content: {
           type: "text",
           text: `Perform a full-stack passive health, privacy, and anti-CAPTCHA inspection for '${grp}':\n1. Call inspect_runtime_metrics({ sample_ms: 800 }) and diff_runtime({}) to inspect live traffic/memory, degraded automatic fallback groups, and un-reloaded disk drift.\n2. Call audit_ip_leak({}) and audit_captcha_friction({ browsing_group: ${JSON.stringify(grp)} }).\n3. Call select_optimal_proxy({ group: ${JSON.stringify(grp)}, prefer: "balanced", dry_run: true }) to compare the current active node against available residential ISP and low-latency candidates.\n4. Report all findings and recommended minimal preview/switch actions without mutating configuration until I confirm.`,
+        },
+      }],
+    };
+  });
+
+  server.registerPrompt("unlock-meta-and-copilot", {
+    title: "Unlock Meta AI (meta.ai) & Microsoft 365/Bing Copilot for China users",
+    description: "Guided workflow diagnosing and fixing Meta AI (QUIC mvfst, AS32934 pure-IP DoH escape, datacenter/hatch_aymh geo-lock & WhatsApp quota offload) and Microsoft Copilot (.microsoft brand TLD vs subscription microsoft.com DIRECT split + Windows Update DIRECT protection).",
+    argsSchema: {
+      us_group: z.string().optional().describe("Target US fallback/auto group name (default: US-Fallback)"),
+    },
+  }, ({ us_group }) => {
+    const grp = us_group?.trim() || "US-Fallback";
+    return {
+      messages: [{
+        role: "user",
+        content: {
+          type: "text",
+          text: `Audit and unlock https://meta.ai/ and https://copilot.cloud.microsoft/ using a strict review-first workflow:\n1. Call audit_meta_copilot_access({ us_group: ${JSON.stringify(grp)} }) and audit_service_matrix({ services: ["meta_ai", "microsoft_copilot"] }) to inspect pure-IP AS32934 catch-all, Meta mvfst QUIC suppression, datacenter ASN / '?hatch_aymh_complete=1' risk, '.microsoft' vs 'microsoft.com,DIRECT' Teams/Graph WebSocket leaks, and Windows Update DIRECT protection.\n2. Run preview_change with recipe="meta_copilot_unlock" (using suggestedPreviewArgs), show me the redacted diff, and wait for my explicit confirmation before calling apply_change / sync_runtime_ui.\n3. After I confirm apply, drain stale connections on ["microsoft", "microsoft.com", "office.com", "bing.com", "meta.ai"], verify with verify_route, and remind me of the browser Incognito datr cookie checklist.`,
         },
       }],
     };

@@ -28,6 +28,10 @@ const RULES = [
     name: "ClickFix inline PowerShell dropper pattern",
     re: /powershell(?:\.exe)?\b[^\r\n]*-Command\s+@['"][\s\S]{0,400}?Set-Content/i,
   },
+  {
+    name: "Non-example 4-part host:port:user:pass proxy credential",
+    re: /\b(?![a-z0-9.-]*\.example\.(?:com|net|org|test|invalid):\d{2,5}:)(?![a-z0-9.-]*\.(?:test|invalid):\d{2,5}:)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+:\d{2,5}:(?!\[REDACTED\])[A-Za-z0-9_@!#$%^&*.-]{4,}:(?!\[REDACTED\])[A-Za-z0-9_@!#$%^&*.-]{4,}/i,
+  },
 ];
 
 const violations = [];

@@ -4,7 +4,7 @@ import { isIP } from "node:net";
 import { clip, hash, runProcess, type Vault } from "./safety.js";
 import { serializeConfig, splitTopLevelRule, validateConfig, parseConfig, object, type Finding } from "./schema.js";
 import { ControllerError, MihomoClient } from "./client.js";
-import { isLoopback, redact, redactText } from "./redact.js";
+import { isAllowedDrainSuffix, isLoopback, redact, redactText } from "./redact.js";
 import { mkdir, readFile } from "node:fs/promises";
 import {
   findMatchingGeoCategories,
@@ -39,9 +39,10 @@ import { handleAuditProcessEgress } from "./process_profiler.js";
 import { handleAuditServiceMatrix, handleAuditSniPrivacy } from "./service_matrix_ech.js";
 import { handleDiffBackupVersions, handleExportStandaloneProfile } from "./export_diff.js";
 import { handleAuditDevToolchainProxy } from "./dev_toolchain.js";
+import { handleAuditMetaCopilotAccess } from "./meta_copilot.js";
 
-export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_backup_versions" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "audit_tiktok_access" | "audit_travel_readiness" | "audit_process_egress" | "audit_service_matrix" | "audit_sni_privacy" | "audit_dev_toolchain_proxy" | "audit_proxy_security" | "diagnose_connection_stall" | "inspect_node_reliability" | "compare_profiles" | "export_policy_bundle" | "import_policy_bundle" | "export_standalone_profile" | "diff_subscription_update" | "update_subscription" | "sync_runtime_ui" | "adapter_status";
-export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_backup_versions", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "audit_tiktok_access", "audit_travel_readiness", "audit_process_egress", "audit_service_matrix", "audit_sni_privacy", "audit_dev_toolchain_proxy", "audit_proxy_security", "diagnose_connection_stall", "inspect_node_reliability", "compare_profiles", "export_policy_bundle", "import_policy_bundle", "export_standalone_profile", "diff_subscription_update", "update_subscription", "sync_runtime_ui", "adapter_status"];
+export type ToolName = "get_status" | "list_profiles" | "read_config" | "validate_config" | "preview_change" | "apply_change" | "rollback_change" | "set_proxy" | "select_fastest_proxy" | "select_optimal_proxy" | "set_mode" | "set_network_switch" | "configure_tun_posture" | "inspect_connections" | "inspect_rules" | "inspect_geodata" | "query_dns" | "test_delay" | "verify_route" | "read_logs" | "inspect_runtime_metrics" | "subscription_quota" | "audit_routing" | "flush_dns_cache" | "selector_snapshot" | "list_backups" | "diff_backup_versions" | "diff_runtime" | "audit_companions" | "audit_ip_leak" | "audit_captcha_friction" | "audit_tiktok_access" | "audit_meta_copilot_access" | "audit_travel_readiness" | "audit_process_egress" | "audit_service_matrix" | "audit_sni_privacy" | "audit_dev_toolchain_proxy" | "audit_proxy_security" | "diagnose_connection_stall" | "inspect_node_reliability" | "compare_profiles" | "export_policy_bundle" | "import_policy_bundle" | "export_standalone_profile" | "diff_subscription_update" | "update_subscription" | "sync_runtime_ui" | "adapter_status";
+export const toolNames: ToolName[] = ["get_status", "list_profiles", "read_config", "validate_config", "preview_change", "apply_change", "rollback_change", "set_proxy", "select_fastest_proxy", "select_optimal_proxy", "set_mode", "set_network_switch", "configure_tun_posture", "inspect_connections", "inspect_rules", "inspect_geodata", "query_dns", "test_delay", "verify_route", "read_logs", "inspect_runtime_metrics", "subscription_quota", "audit_routing", "flush_dns_cache", "selector_snapshot", "list_backups", "diff_backup_versions", "diff_runtime", "audit_companions", "audit_ip_leak", "audit_captcha_friction", "audit_tiktok_access", "audit_meta_copilot_access", "audit_travel_readiness", "audit_process_egress", "audit_service_matrix", "audit_sni_privacy", "audit_dev_toolchain_proxy", "audit_proxy_security", "diagnose_connection_stall", "inspect_node_reliability", "compare_profiles", "export_policy_bundle", "import_policy_bundle", "export_standalone_profile", "diff_subscription_update", "update_subscription", "sync_runtime_ui", "adapter_status"];
 
 const COMPANION_ACTIONS = new Set(["upsert_group", "remove_group", "upsert_proxy", "remove_proxy", "prepend_rules", "remove_rules", "remove_rules_by_targets", "configure_dns", "upsert_ruleset", "remove_ruleset", "upsert_chained_proxy", "remove_chained_proxy"]);
 const PROTECTED_MERGE_KEYS = new Set(["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "secret"]);
@@ -768,7 +769,7 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
       }
       const suffixes = v.drain_domains.map((d: unknown) => {
         const clean = typeof d === "string" ? ensureDomain(d.trim().replace(/^\+\./, "").replace(/^\./, "")) : null;
-        if (!clean || !clean.includes(".")) throw new Error(`Invalid drain domain '${String(d)}'; wildcards, TLD-only, or IP literals are rejected.`);
+        if (!clean || !isAllowedDrainSuffix(clean)) throw new Error(`Invalid drain domain '${String(d)}'; wildcards, generic public TLDs, or IP literals are rejected.`);
         return clean;
       });
       const maxClose = Math.max(1, Math.min(50, Math.trunc(v.max_close ?? 25)));
@@ -1393,6 +1394,30 @@ async function dispatch(name: ToolName, v: Record<string, any>, out: Vault, sign
         const hit = rules.find((r) => !r.extra?.disabled && runtimeRuleMatchesTarget(r, dom, undefined, geo, undefined, undefined, undefined, ruleSets.sets, dims));
         return hit ? { index: hit.index ?? 0, type: String(hit.type ?? ""), payload: String(hit.payload ?? ""), proxy: String(hit.proxy ?? "DIRECT") } : null;
       },
+      signal,
+    );
+  }
+  if (name === "audit_meta_copilot_access") {
+    return await handleAuditMetaCopilotAccess(
+      out,
+      { ...v, profile: pid(v.profile) },
+      async (profUid) => {
+        const idx = await out.profileIndex();
+        const rendered = await synthesizeVergeRender(out, idx, profUid, new Map());
+        return rendered ? parseConfig(rendered.yaml).data : (await out.readProject(profUid)).data;
+      },
+      async (rules, dom, ipStr, profUid, dims) => {
+        const [geo, geoip, countryMmdb, asnMmdb, ruleSets] = await Promise.all([
+          loadGeoSite(out.paths.root),
+          loadGeoIp(out.paths.root),
+          loadMmdb(out.paths.root, "country").catch(() => undefined),
+          loadMmdb(out.paths.root, "asn").catch(() => undefined),
+          loadProfileRuleSets(out, profUid),
+        ]);
+        const hit = rules.find((r) => !r.extra?.disabled && runtimeRuleMatchesTarget(r, dom, ipStr, geo, geoip, countryMmdb, asnMmdb, ruleSets.sets, dims));
+        return hit ? { index: hit.index ?? 0, type: String(hit.type ?? ""), payload: String(hit.payload ?? ""), proxy: String(hit.proxy ?? "DIRECT") } : null;
+      },
+      loadCachedProviderCatalog,
       signal,
     );
   }

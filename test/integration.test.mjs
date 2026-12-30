@@ -973,7 +973,7 @@ test("v0.7.0: --doctor CLI (Markdown & JSON privacy), MCP resources/prompts prot
 
     const promptList=await client.listPrompts();
     const promptNames=promptList.prompts.map(p=>p.name);
-    assert.deepEqual(promptNames.sort(),["diagnose-domain","heal-after-update","optimize-browsing","optimize-daily-browsing","route-services"]);
+    assert.deepEqual(promptNames.sort(),["diagnose-domain","heal-after-update","optimize-browsing","optimize-daily-browsing","route-services","unlock-meta-and-copilot"]);
     const routePrompt=await client.getPrompt({name:"route-services",arguments:{services:"chatgpt,google",node_filter:"US",group_name:"US-Auto"}});
     assert.match(routePrompt.messages[0].content.text,/service_egress/);
     assert.match(routePrompt.messages[0].content.text,/US-Auto/);
@@ -1809,7 +1809,7 @@ test("v1.5.0: Multi-Client Profile Driver (Clash Nyanpasu, Mihomo Party +rules/+
     const [tList,rList,pList]=await Promise.all([stdioClient.listTools(),stdioClient.listResources(),stdioClient.listPrompts()]);
     assert.equal(tList.tools.length,toolNames.length);
     assert.equal(rList.resources.length,4);
-    assert.equal(pList.prompts.length,5);
+    assert.equal(pList.prompts.length,6);
   } finally {
     if(stdioClient) await stdioClient.close().catch(()=>{});
     if(ctrlSrv) await new Promise(r=>ctrlSrv.close(r));
@@ -2965,6 +2965,173 @@ rules:
   } finally {
     delete process.env.CLASH_VERGE_CONTROLLER;
     if(devSrv) await new Promise(r=>devSrv.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});
+test("v2.6.0: audit_meta_copilot_access + meta_copilot_unlock recipe (Meta AI 4-layer AS32934/QUIC/WhatsApp-offload + dual Direct/Chain residential ISP zero-secret mounting + M365 Copilot .microsoft/Teams/Graph + Windows Update DIRECT + brand-TLD drain_domains) with real mihomo -t",async()=>{
+  const f=await fixture();
+  let mcSrv;
+  const deletedConns=[];
+  try {
+    // Write ASN.mmdb fixture recognizing 57.0.0.0/8 as AS32934 (Facebook, Inc.) and 198.0.0.0/8 as AS206092 (GTHost datacenter)
+    await writeFile(
+      path.join(f.root,"ASN.mmdb"),
+      makeIpv4MmdbFixture(
+        "GeoLite2-ASN",
+        57,
+        mmdbMap([["autonomous_system_number",mmdbUint32(32934)],["autonomous_system_organization",mmdbStr("Facebook, Inc.")]]),
+      ),
+    );
+    await writeFile(path.join(f.root,"profiles.yaml"),`current: R-mc
+items:
+  - uid: R-mc
+    type: remote
+    name: ChinaSub
+    file: R-mc.yaml
+    url: https://sub.example.invalid/token/mc-sub-secret
+    option:
+      rules: R-mc-rules
+      groups: R-mc-groups
+      proxies: R-mc-proxies
+      merge: R-mc-merge
+  - uid: R-mc-rules
+    type: rules
+    file: R-mc-rules.yaml
+  - uid: R-mc-groups
+    type: groups
+    file: R-mc-groups.yaml
+  - uid: R-mc-proxies
+    type: proxies
+    file: R-mc-proxies.yaml
+  - uid: R-mc-merge
+    type: merge
+    file: R-mc-merge.yaml
+`);
+    // Simulate typical Chinese subscription traps:
+    // 1. meta.ai hits category-ai -> US01 (GTHost crowded #1 node), while pure-IP 57.144.220.154 falls into MATCH -> Proxy (HK!) and QUIC UDP:443 is unblocked;
+    // 2. copilot.cloud.microsoft hits US-Fallback, while teams.microsoft.com & graph.microsoft.com hit subscription's DOMAIN-SUFFIX,microsoft.com,DIRECT!
+    await writeFile(path.join(f.root,"profiles","R-mc.yaml"),`mode: rule
+mixed-port: 18996
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter:
+    - '*.lan'
+  nameserver:
+    - https://doh.pub/dns-query
+  nameserver-policy:
+    '+.provider-entry.example.invalid': 223.5.5.5
+proxies:
+  - { name: "🇭🇰香港01", type: vless, server: provider-entry.example.invalid, port: 443, uuid: 11111111-2222-3333-4444-555555555555, tls: true, client-fingerprint: chrome }
+  - { name: "🇺🇸美国01-GTHost", type: vless, server: 198.51.100.11, port: 443, uuid: 11111111-2222-3333-4444-555555555556, tls: true, client-fingerprint: chrome }
+  - { name: "🇹🇼台湾03(home)", type: vless, server: 198.51.100.12, port: 443, uuid: 11111111-2222-3333-4444-555555555557, tls: true, client-fingerprint: chrome }
+  - { name: "🇨🇦加拿大01", type: vless, server: 198.51.100.13, port: 443, uuid: 11111111-2222-3333-4444-555555555558, tls: true, client-fingerprint: chrome }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: ["🇭🇰香港01", "🇺🇸美国01-GTHost", "🇹🇼台湾03(home)", "🇨🇦加拿大01", DIRECT] }
+  - { name: US-Fallback, type: fallback, proxies: ["🇺🇸美国01-GTHost"] }
+rules:
+  - 'DOMAIN-SUFFIX,meta.ai,US-Fallback'
+  - 'DOMAIN-SUFFIX,cloud.microsoft,US-Fallback'
+  - 'DOMAIN-SUFFIX,microsoft.com,DIRECT'
+  - 'MATCH,Proxy'
+`);
+    await writeFile(path.join(f.root,"profiles","R-mc-rules.yaml"),"prepend: []\nappend: []\ndelete: []\n");
+    await writeFile(path.join(f.root,"profiles","R-mc-groups.yaml"),"prepend: []\nappend: []\ndelete: []\n");
+    await writeFile(path.join(f.root,"profiles","R-mc-proxies.yaml"),"prepend: []\nappend: []\ndelete: []\n");
+    await writeFile(path.join(f.root,"profiles","R-mc-merge.yaml"),"{}\n");
+
+    mcSrv=http.createServer((req,res)=>{
+      const u=new URL(req.url,"http://localhost");
+      if(req.method==="DELETE"&&u.pathname.startsWith("/connections/")){
+        deletedConns.push(decodeURIComponent(u.pathname.slice("/connections/".length)));
+        res.writeHead(204);
+        return res.end();
+      }
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/configs") return res.end(JSON.stringify({mode:"rule",ipv6:false,"mixed-port":18996}));
+      if(u.pathname==="/proxies") return res.end(JSON.stringify({proxies:{
+        Proxy:{name:"Proxy",type:"Selector",now:"🇭🇰香港01",all:["🇭🇰香港01","🇺🇸美国01-GTHost","🇹🇼台湾03(home)","🇨🇦加拿大01"]},
+        "US-Fallback":{name:"US-Fallback",type:"Fallback",now:"🇺🇸美国01-GTHost",all:["🇺🇸美国01-GTHost"]},
+      }}));
+      if(u.pathname==="/rules") return res.end(JSON.stringify({rules:[
+        {index:0,type:"DomainSuffix",payload:"meta.ai",proxy:"US-Fallback",extra:{disabled:false}},
+        {index:1,type:"DomainSuffix",payload:"cloud.microsoft",proxy:"US-Fallback",extra:{disabled:false}},
+        {index:2,type:"DomainSuffix",payload:"microsoft.com",proxy:"DIRECT",extra:{disabled:false}},
+        {index:3,type:"Match",payload:"",proxy:"Proxy",extra:{disabled:false}},
+      ]}));
+      if(u.pathname==="/connections") return res.end(JSON.stringify({connections:[
+        {id:"conn-ms-brand",chains:["DIRECT"],metadata:{host:"copilot.cloud.microsoft"}},
+        {id:"conn-ms-teams",chains:["DIRECT"],metadata:{host:"teams.microsoft.com"}},
+        {id:"conn-unrelated",chains:["Proxy"],metadata:{host:"www.youtube.com"}},
+      ]}));
+      res.end("{}");
+    });
+    await new Promise(r=>mcSrv.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${mcSrv.address().port}`;
+
+    // 1. Audit detects all real-world Meta AI & Microsoft Copilot traps + 12-service matrix detects them too!
+    const [mcAudit,mat12]=await Promise.all([
+      tool(f.v,"audit_meta_copilot_access",{profile:"R-mc"}),
+      tool(f.v,"audit_service_matrix",{profile:"R-mc"}),
+    ]);
+    assert.equal(mcAudit.allHealthy,false,JSON.stringify(mcAudit));
+    assert.equal(mcAudit.metaAiReady,false);
+    assert.equal(mcAudit.copilotReady,false);
+    const vCodes=mcAudit.vectors.map(x=>x.code);
+    for(const exp of [
+      "META_AI_GEO_BLOCKED_OR_DIRECT", // imagine.meta.com / facebook.com falling into HK Proxy!
+      "META_AI_PURE_IP_DOH_BYPASS_UNPROTECTED", // 57.144.220.154 falling into Match -> HK!
+      "META_MVFST_QUIC_NOT_SUPPRESSED",
+      "COPILOT_MICROSOFT_DIRECT_OR_GEO_BLOCKED", // teams.microsoft.com & graph.microsoft.com hitting microsoft.com,DIRECT!
+      "WINDOWS_UPDATE_BURNING_PROXY_QUOTA", // windowsupdate.com falling into Match -> Proxy!
+    ]){
+      assert.ok(vCodes.includes(exp),`Expected ${exp} in ${JSON.stringify(vCodes)}`);
+    }
+    assert.ok(mcAudit.metaAi.availableOpenRegionResidentialNodes.includes("🇹🇼台湾03(home)"));
+    assert.ok(mcAudit.metaAi.availableColdOpenRegionNodes.includes("🇨🇦加拿大01"));
+    assert.equal(mat12.summary.totalEvaluated,12);
+    assert.equal(mat12.matrix.find(r=>r.id==="microsoft_copilot").status,"region_blocked");
+
+    // 2. Preview meta_copilot_unlock with dual Direct+Chain residential ISP proxy — passes real verge-mihomo -t & leaks ZERO credentials!
+    const pv=await tool(f.v,"preview_change",{
+      profile:"R-mc",
+      recipe:"meta_copilot_unlock",
+      recipe_spec:{
+        us_group:"US-Fallback",
+        isolate_meta_ai_group:true,
+        meta_ai_group:"Meta-AI",
+        residential_isp_proxy:"isp-gw.example.invalid:51080:synthUserSecret77:synthPassSecret88",
+      },
+    });
+    assert.equal(pv.valid,true,JSON.stringify(pv));
+    const serializedPv=JSON.stringify(pv);
+    assert.ok(!serializedPv.includes("synthUserSecret77"),"Username leaked in preview diff!");
+    assert.ok(!serializedPv.includes("synthPassSecret88"),"Password leaked in preview diff!");
+
+    const ap=await tool(f.v,"apply_change",{profile:"R-mc",preview_id:pv.preview_id,confirm_preview:pv.confirm_preview});
+    assert.equal(ap.ok,true);
+
+    // Verify generated companions: Direct+Chain SOCKS5/HTTP, Meta-AI priority order, IP-ASN 32934, WhatsApp offload, Windows Update DIRECT above microsoft.com, and ISP gateway fake-ip-filter!
+    const proxiesDisk=await readFile(path.join(f.root,"profiles","R-mc-proxies.yaml"),"utf8");
+    assert.ok(proxiesDisk.includes("US-ISP-Direct-SOCKS5")&&proxiesDisk.includes("US-ISP-Chain-SOCKS5"),proxiesDisk);
+    const groupsDisk=await readFile(path.join(f.root,"profiles","R-mc-groups.yaml"),"utf8");
+    assert.ok(groupsDisk.includes("Meta-AI")&&groupsDisk.includes("🇹🇼台湾03(home)")&&groupsDisk.includes("🇨🇦加拿大01"),groupsDisk);
+    const rulesDisk=await readFile(path.join(f.root,"profiles","R-mc-rules.yaml"),"utf8");
+    assert.ok(rulesDisk.indexOf("DOMAIN-SUFFIX,windowsupdate.com,DIRECT")<rulesDisk.indexOf("DOMAIN-SUFFIX,microsoft.com,US-Fallback"),rulesDisk);
+    assert.ok(rulesDisk.indexOf("DOMAIN-SUFFIX,whatsapp.com,US-Fallback")<rulesDisk.indexOf("IP-ASN,32934,Meta-AI,no-resolve"),rulesDisk);
+    assert.ok(rulesDisk.includes("DOMAIN-SUFFIX,microsoft,US-Fallback"),rulesDisk);
+    const mergeDisk=await readFile(path.join(f.root,"profiles","R-mc-merge.yaml"),"utf8");
+    assert.ok(mergeDisk.includes("+.example.invalid")&&mergeDisk.includes("+.provider-entry.example.invalid"),mergeDisk);
+
+    // 3. Verify brand-TLD 'microsoft' works in drain_domains while generic TLD 'com' is still rejected!
+    const badTld=await callTool("inspect_connections",{drain_domains:["com"],confirm:"reject generic com"},f.v);
+    assert.equal(badTld.isError,true);
+    const okDrain=await tool(f.v,"inspect_connections",{drain_domains:["microsoft","microsoft.com"],confirm:"drain stale copilot sockets"});
+    assert.equal(okDrain.closedCount,2,JSON.stringify(okDrain));
+    assert.deepEqual(deletedConns.sort(),["conn-ms-brand","conn-ms-teams"]);
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(mcSrv) await new Promise(r=>mcSrv.close(r));
     await rm(f.root,{recursive:true,force:true});
   }
 });

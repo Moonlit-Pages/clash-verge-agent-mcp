@@ -43,6 +43,7 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `audit_ip_leak` | 只读；审计常见 IP 查询站是否被订阅隐藏规则强制 `DIRECT`、TUN 是否缺少 `strict-route` 或 `dns-hijack:['any:53']`、MTU 分片风险、代理入口 Bootstrap DNS 死锁以及 Windows 多宿主并行 DNS（SMHNR）逃逸风险，自动生成 `suggestedPreviewArgs` 与 `suggestedTunPostureArgs` |
 | `audit_captcha_friction` | 只读；审计 Cloudflare Turnstile / CAPTCHA 验证框与网页主出口是否撕裂、双栈 IPv4/IPv6 是否漂移以及订阅中是否存在低风控家宽原生节点（只做合法网络路由一致性与 ISP 出口优选，不篡改浏览器指纹） |
 | `audit_tiktok_access` | 只读；审计 TikTok PC 与 Android `TTNet` 全套 22 个域名（含 `ttoversea.net`/`ttdns2.com`/`bytegecko-i18n.com`）是否误走香港锁区节点或被 `IP-CIDR 127.0.0.0/8` 劫持污染域名，返回 `tiktok_multiplatform` 预览参数与 Android SIM/FlClash 指南 |
+| `audit_meta_copilot_access` | 只读（在线/离线双模式）；专项审计中国区访问 `meta.ai`（`mvfst` QUIC、`AS32934` 纯 IP 防安全 DNS 绕过、`?hatch_aymh_complete=1` 机房/送中风控、WhatsApp 省流剥离）与 `copilot.cloud.microsoft`（`.microsoft` 顶级域 vs 订阅 `microsoft.com,DIRECT` 后台裸连撕裂、Windows Update 直连省流），返回 `meta_copilot_unlock` 配方（支持独享家宽 Direct+Chain 双通道零密钥编排）与无痕 `datr` 排查清单 |
 | `audit_travel_readiness` | 只读；出国行前检查单一国内中转入口境外失联风险、主备机场联邦容灾、Bootstrap DNS 与离线地理库完整性 |
 | `audit_process_egress` | 只读脱敏；按进程文件名统计代理 vs 直连流量账单，自动揪出 BT/P2P 封号风险、国内网盘/IM、后台更新与高倍率偷跑流量并生成 `PROCESS-NAME,<proc>,DIRECT` 卸载预览 |
 | `audit_service_matrix` | 只读；并行生成 OpenAI、Claude、Gemini、YouTube、TikTok、Netflix、Disney+、Spotify、Meta、GitHub 十大服务全景解锁矩阵（检查锁区冲突与主站/CDN 出口撕裂） |
