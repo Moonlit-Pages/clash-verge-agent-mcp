@@ -200,8 +200,9 @@ export function evaluateQuickProxySecurityGrade(
   const serverStr = typeof p.server === "string" ? p.server.trim() : "";
   const isLocal = Boolean(serverStr && (isLoopback(serverStr) || serverStr === "localhost"));
 
+  const hasDialerProxy = typeof p["dialer-proxy"] === "string" && p["dialer-proxy"].trim().length > 0;
   if (p["skip-cert-verify"] === true && tlsEnabled && !realityEnabled) return "F";
-  if ((type === "http" || type === "socks5") && !tlsEnabled && !isLocal) return "F";
+  if ((type === "http" || type === "socks5") && !tlsEnabled && !isLocal) return hasDialerProxy ? "B" : "F";
   if ((type === "ss" || type === "ssr") && (!cipher || WEAK_CIPHER_QUICK_RE.test(cipher))) return "F";
   if (type === "vmess" && cipher && (WEAK_CIPHER_QUICK_RE.test(cipher) || (cipher.toLowerCase() === "none" && !tlsEnabled))) return "F";
   if (type === "vmess" && Number(p.alterId ?? 0) > 0) return "C";

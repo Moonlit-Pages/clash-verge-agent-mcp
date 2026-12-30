@@ -49,6 +49,7 @@ description: 审阅和安全修改 Clash Verge Rev 的 YAML、订阅增强、代
 | `audit_service_matrix` | 只读；并行生成 OpenAI、Claude、Gemini、YouTube、TikTok、Netflix、Disney+、Spotify、Meta、GitHub 十大服务全景解锁矩阵（检查锁区冲突与主站/CDN 出口撕裂） |
 | `audit_sni_privacy` | 只读；探测内核 DNS Type-65 HTTPS `ech=` 记录透传、明文 DNS 剥离 ECH 风险、Sniffer `override-destination` 外层 ECH 域名碰撞与 QUIC/uTLS 隐私姿态 |
 | `audit_dev_toolchain_proxy` | 只读（在线/离线双模式）；巡检 Docker/WSL2 `fake-ip-filter` 缺口、私网/容器网段直连、Git SSH `22` 端口对齐、双栈 IPv6 Happy Eyeballs AAAA 黑洞、国内外包镜像与 AI 编码 API 分流，并生成 `dev_toolchain_friendly` 配方预览 |
+| `audit_ruleset_supply_chain` | 只读（在线/离线双模式）；审计外部 `rule-providers` 与 `./ruleset/` 缓存健康（非 HTTPS 源、0 条目/HTML 错误页污染、过期/缺失缓存、明文大规则集内存膨胀、孤立未引用源、悬空 `RULE-SET` 与 `≥50%` 重复重叠率） |
 | `audit_proxy_security` | 只读脱敏；静态审计节点池是否存在 `skip-cert-verify:true` TLS 中间人风险、淘汰弱加密算法、uTLS 指纹缺失，以及当前活动组是否正在走高危节点 |
 | `diagnose_connection_stall` | 只读脱敏；融合实时节点测速、活跃连接表（单向 0 字节 QUIC UDP:443 黑洞、陈旧连接池）与内核错误日志，一键定位网页卡顿/断流根因 |
 | `inspect_node_reliability` | 查看或经 `confirm` 重置本地脱敏节点历史可靠性账本（`agent-reliability.json`），联动 `select_optimal_proxy` 实现“延迟 + ASN 信誉 + 防 MITM 安全等级 + 历史稳定性”四维择优 |

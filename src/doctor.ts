@@ -311,7 +311,7 @@ export async function buildDoctorReport(vault = new Vault(resolvePaths())) {
 
   return redact({
     package: "clash-verge-agent-mcp",
-    version: "2.6.0",
+    version: "2.7.0",
     platform: process.platform,
     nodeVersion: process.version,
     healthy: checks.every((c) => c.ok),
@@ -320,6 +320,192 @@ export async function buildDoctorReport(vault = new Vault(resolvePaths())) {
     checks,
     privacyNote: "Filesystem paths, usernames, profile UIDs, node names, subscription URLs, and credentials are intentionally omitted.",
   }) as Record<string, any>;
+}
+
+export async function buildComprehensiveAuditReport(
+  vault = new Vault(resolvePaths()),
+  minScore = 70,
+): Promise<Record<string, any>> {
+  const doctor = await buildDoctorReport(vault);
+  const controllerOnline = Boolean(
+    (doctor.checks ?? []).find((c: any) => c?.check === "live_controller")?.ok,
+  );
+
+  const [
+    matrixRes,
+    metaCopilotRes,
+    tiktokRes,
+    sniRes,
+    ipLeakRes,
+    devRes,
+    supplyRes,
+    secRes,
+  ] = await Promise.all([
+    controllerOnline ? unwrapTool(vault, "audit_service_matrix") : Promise.resolve({ error: true, skipped: "controller_offline" }),
+    unwrapTool(vault, "audit_meta_copilot_access"),
+    controllerOnline ? unwrapTool(vault, "audit_tiktok_access") : Promise.resolve({ error: true, skipped: "controller_offline" }),
+    controllerOnline ? unwrapTool(vault, "audit_sni_privacy") : Promise.resolve({ error: true, skipped: "controller_offline" }),
+    controllerOnline ? unwrapTool(vault, "audit_ip_leak") : Promise.resolve({ error: true, skipped: "controller_offline" }),
+    unwrapTool(vault, "audit_dev_toolchain_proxy"),
+    unwrapTool(vault, "audit_ruleset_supply_chain"),
+    unwrapTool(vault, "audit_proxy_security"),
+  ]);
+
+  let score = 100;
+  const deductions: Array<{ code: string; points: number }> = [];
+  const deduct = (code: string, pts: number) => {
+    score = Math.max(0, score - pts);
+    deductions.push({ code, points: pts });
+  };
+
+  if (!doctor.controlPlaneReady) deduct("CONTROL_PLANE_NOT_READY", 35);
+  else if (!doctor.healthy) deduct("DOCTOR_CHECK_WARNING", 10);
+
+  if (!secRes.error && secRes.highRiskDetected === true) deduct("HIGH_RISK_MITM_OR_WEAK_PROXY_ACTIVE", 20);
+  if (!ipLeakRes.error && ipLeakRes.leakDetected === true) deduct("IP_OR_TUN_LEAK_DETECTED", 15);
+  if (!matrixRes.error && (matrixRes.summary?.regionBlockedCount ?? 0) > 0) {
+    deduct("FLAGSHIP_SERVICE_REGION_BLOCKED", Math.min(20, (matrixRes.summary.regionBlockedCount ?? 1) * 5));
+  }
+  if (!matrixRes.error && (matrixRes.summary?.splitEgressCount ?? 0) > 0) deduct("SERVICE_CDN_SPLIT_EGRESS", 8);
+  if (!metaCopilotRes.error && (!metaCopilotRes.metaAiReady || !metaCopilotRes.copilotReady)) deduct("META_AI_OR_COPILOT_NOT_READY", 10);
+  if (!sniRes.error && sniRes.sniPrivacyHealthy === false) deduct("ECH_OR_SNI_PRIVACY_RISK", 10);
+  if (!supplyRes.error && supplyRes.supplyChainHealthy === false) deduct("RULESET_SUPPLY_CHAIN_RISK", 10);
+  if (!devRes.error && devRes.devToolchainHealthy === false) deduct("DEV_TOOLCHAIN_PROXY_FRICTION", 5);
+
+  const grade = score >= 95 ? "A+" : score >= 85 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : "F";
+  const threshold = Math.max(0, Math.min(100, Math.trunc(minScore)));
+  const passedGate = Boolean(doctor.controlPlaneReady) && score >= threshold;
+
+  const extractCodes = (res: any): string[] =>
+    Array.isArray(res?.vectors) ? res.vectors.map((v: any) => String(v?.code ?? "")).filter(Boolean) : [];
+
+  return redact({
+    package: "clash-verge-agent-mcp",
+    version: "2.7.0",
+    generatedAt: new Date().toISOString(),
+    platform: process.platform,
+    nodeVersion: process.version,
+    healthScore: score,
+    grade,
+    minScoreThreshold: threshold,
+    passedGate,
+    controlPlaneReady: Boolean(doctor.controlPlaneReady),
+    doctorHealthy: Boolean(doctor.healthy),
+    deductions,
+    modules: {
+      doctor: {
+        healthy: Boolean(doctor.healthy),
+        checksPassed: (doctor.checks ?? []).filter((c: any) => c?.ok).length,
+        checksTotal: (doctor.checks ?? []).length,
+        checks: doctor.checks ?? [],
+      },
+      serviceMatrix: matrixRes.error
+        ? { available: false, reason: matrixRes.skipped || "unavailable" }
+        : {
+            available: true,
+            allServicesHealthy: Boolean(matrixRes.allServicesHealthy),
+            summary: matrixRes.summary ?? null,
+            services: Array.isArray(matrixRes.matrix)
+              ? matrixRes.matrix.map((r: any) => ({
+                  id: r.id,
+                  status: r.status,
+                  exitRegion: r.primaryExitRegion,
+                  isResidentialIsp: Boolean(r.isResidentialIsp),
+                  quicSuppressed: Boolean(r.quicUdp443Suppressed),
+                }))
+              : [],
+          },
+      metaCopilot: metaCopilotRes.error
+        ? { available: false }
+        : {
+            available: true,
+            allHealthy: Boolean(metaCopilotRes.allHealthy),
+            metaAiReady: Boolean(metaCopilotRes.metaAiReady),
+            copilotReady: Boolean(metaCopilotRes.copilotReady),
+            staticCdnAccelerated: Boolean(metaCopilotRes.metaAi?.staticCdnAccelerated),
+            vectorCodes: extractCodes(metaCopilotRes),
+          },
+      tiktok: tiktokRes.error
+        ? { available: false, reason: tiktokRes.skipped || "unavailable" }
+        : {
+            available: true,
+            tiktokReadyOnPcNetwork: Boolean(tiktokRes.tiktokReadyOnPcNetwork),
+            blockedOrDirectDomainCount: tiktokRes.posture?.blockedOrDirectDomainCount ?? null,
+            vectorCodes: extractCodes(tiktokRes),
+          },
+      sniPrivacy: sniRes.error
+        ? { available: false, reason: sniRes.skipped || "unavailable" }
+        : {
+            available: true,
+            sniPrivacyHealthy: Boolean(sniRes.sniPrivacyHealthy),
+            encryptedPrimaryDoH: Boolean(sniRes.posture?.encryptedPrimaryDoH),
+            tunneledOverseasDoHFallback: Boolean(sniRes.posture?.tunneledOverseasDoHFallback),
+            snifferOverrideDestinationSafe: Boolean(sniRes.posture?.snifferOverrideDestinationSafe),
+            vectorCodes: extractCodes(sniRes),
+          },
+      ipLeak: ipLeakRes.error
+        ? { available: false, reason: ipLeakRes.skipped || "unavailable" }
+        : {
+            available: true,
+            leakDetected: Boolean(ipLeakRes.leakDetected),
+            strictRoute: Boolean(ipLeakRes.posture?.strictRoute),
+            vectorCodes: extractCodes(ipLeakRes),
+          },
+      devToolchain: devRes.error
+        ? { available: false }
+        : {
+            available: true,
+            devToolchainHealthy: Boolean(devRes.devToolchainHealthy),
+            happyEyeballsBlackholeRisk: Boolean(devRes.posture?.ipv6?.happyEyeballsBlackholeRisk),
+            gitSshAligned: Boolean(devRes.posture?.gitSsh?.aligned),
+            missingFakeIpFilterCount: devRes.posture?.missingFakeIpFilterCount ?? 0,
+            vectorCodes: extractCodes(devRes),
+          },
+      rulesetSupplyChain: supplyRes.error
+        ? { available: false }
+        : {
+            available: true,
+            supplyChainHealthy: Boolean(supplyRes.supplyChainHealthy),
+            summary: supplyRes.summary ?? null,
+            vectorCodes: extractCodes(supplyRes),
+          },
+      proxySecurity: secRes.error
+        ? { available: false }
+        : {
+            available: true,
+            highRiskDetected: Boolean(secRes.highRiskDetected),
+            gradeSummary: secRes.gradeSummary ?? null,
+          },
+    },
+    privacyNote: "Zero-PII headless audit: filesystem paths, usernames, profile UIDs, node names, subscription URLs, and credentials are intentionally omitted.",
+  }) as Record<string, any>;
+}
+
+export function formatComprehensiveAuditMarkdown(report: Record<string, any>): string {
+  const m = report.modules ?? {};
+  const lines: string[] = [
+    `# Clash Verge Agent MCP Comprehensive Audit (v${report.version})`,
+    `- Health Score: **${report.healthScore} / 100** (Grade **${report.grade}**) | Gate (>=${report.minScoreThreshold}): **${report.passedGate ? "PASS" : "FAIL"}**`,
+    `- Control Plane Ready: **${report.controlPlaneReady ? "YES" : "NO"}** | Platform: \`${report.platform}\` | Node: \`${report.nodeVersion}\``,
+    "",
+    "## Module Summary",
+    `- **Doctor**: ${m.doctor?.checksPassed ?? 0}/${m.doctor?.checksTotal ?? 0} checks passed`,
+    `- **12-Service Unlock Matrix**: ${m.serviceMatrix?.available ? `${m.serviceMatrix.summary?.unlockedOrOptimalCount ?? 0}/${m.serviceMatrix.summary?.totalEvaluated ?? 0} unlocked` : "skipped (controller offline)"}`,
+    `- **Meta AI & Microsoft Copilot**: metaAiReady=\`${m.metaCopilot?.metaAiReady}\`, copilotReady=\`${m.metaCopilot?.copilotReady}\`, staticCdnAccelerated=\`${m.metaCopilot?.staticCdnAccelerated}\``,
+    `- **ECH & SNI Privacy**: healthy=\`${m.sniPrivacy?.sniPrivacyHealthy ?? "n/a"}\``,
+    `- **IP / TUN Leak Guard**: leakDetected=\`${m.ipLeak?.leakDetected ?? "n/a"}\``,
+    `- **Developer Toolchain & IPv6**: healthy=\`${m.devToolchain?.devToolchainHealthy}\`, happyEyeballsBlackhole=\`${m.devToolchain?.happyEyeballsBlackholeRisk}\``,
+    `- **Ruleset Supply Chain**: healthy=\`${m.rulesetSupplyChain?.supplyChainHealthy}\` (providers=${m.rulesetSupplyChain?.summary?.declaredProviderCount ?? 0})`,
+    `- **Proxy Crypto Security**: highRiskDetected=\`${m.proxySecurity?.highRiskDetected}\` (\`${JSON.stringify(m.proxySecurity?.gradeSummary ?? {})}\`)`,
+  ];
+  if (Array.isArray(report.deductions) && report.deductions.length > 0) {
+    lines.push("", "## Score Deductions");
+    for (const d of report.deductions) {
+      lines.push(`- \`${d.code}\`: **-${d.points}** pts`);
+    }
+  }
+  lines.push("", `> ${report.privacyNote}`);
+  return lines.join("\n");
 }
 
 export function formatDoctorMarkdown(report: Record<string, any>): string {

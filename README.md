@@ -6,7 +6,7 @@
 
 让 AI Agent 通过 MCP 读取、审阅并受控修改 Clash Verge Rev 配置。这是一个本地 `stdio` MCP 服务：把**审阅配置**与**改变运行时网络**分开，先预览、再确认、可回溯。
 
-> **适用版本：2.6.0（2.x 正式生产版 GA，向后完全兼容 1.x/2.0 全量工具契约）**。100% 纯 Node.js ESM（零 Python 依赖），支持 `npx -y clash-verge-agent-mcp` 零安装启动，**一套安全闸通吃 Clash Verge Rev、Clash Nyanpasu、Mihomo Party、FlClash 与家庭 OpenWrt 旁路由只读巡检**；已验证 Node.js ≥22、真实 `mihomo -t` 校验、双 `lstat` TOCTOU 读一致性防护与零内容工作区边界指纹、完整 MCP `tools`(49) / `resources`(4) / `prompts`(6) / `recipes`(9) 协议、**Meta AI（`meta.ai`）与 Microsoft 365/Bing Copilot 中国区全链路解锁引擎（`audit_meta_copilot_access` + `meta_copilot_unlock` 配方 + 独享美国家宽直连/中转双通道零密钥挂载）**、开发者工具链与双栈 IPv6 黑洞审计、跨端单文件 YAML 编译器、历史事务语义级 Diff、十二大 AI/流媒体全景解锁矩阵、现代 ECH/SNI 隐私巡检以及 Windows Defender 零误报安全规范。部署前请先阅读[安全边界](#安全边界)与 [`SECURITY.md`](SECURITY.md)。
+> **适用版本：2.7.0（2.x 正式生产版 GA，向后完全兼容 1.x/2.0 全量工具契约）**。100% 纯 Node.js ESM（零 Python 依赖），支持 `npx -y clash-verge-agent-mcp` 零安装启动，**一套安全闸通吃 Clash Verge Rev、Clash Nyanpasu、Mihomo Party、FlClash 与家庭 OpenWrt 旁路由只读巡检**；已验证 Node.js ≥22、真实 `mihomo -t` 校验、双 `lstat` TOCTOU 读一致性防护与零内容工作区边界指纹、完整 MCP `tools`(50) / `resources`(4) / `prompts`(6) / `recipes`(9) 协议、**外部规则集供应链守卫（`audit_ruleset_supply_chain`）与 `--audit-json` 9 模块无头综合健康门禁 CLI**、**Meta AI（含静态 CDN 动静分离加速）与 Microsoft 365/Bing Copilot 中国区全链路解锁引擎**、开发者工具链与双栈 IPv6 黑洞审计、跨端单文件 YAML 编译器、历史事务语义级 Diff 以及 Windows Defender 零误报安全规范。部署前请先阅读[安全边界](#安全边界)与 [`SECURITY.md`](SECURITY.md)。
 
 ## 它能做什么
 
@@ -21,7 +21,7 @@
 
 ## 安全边界
 
-| 层面 | 2.6.0 的行为 |
+| 层面 | 2.7.0 的行为 |
 |---|---|
 | 编辑对象 | 只编辑 `profiles.yaml` 登记的**本地** profile、限定配套项（`rules` / `proxies` / `groups` / `merge`）及 `configure_tun_posture` 下的受控 TUN 块（`strict-route`、`route-exclude-address`、`stack` 等两阶段备份/回滚）；不改订阅 URL。 |
 | 两阶段提交 | `preview_change` 只生成候选、备份与票据；`apply_change` 必须使用对应的 `preview_id` 和 `confirm_preview`，票据一次性使用。 |
@@ -61,6 +61,7 @@ corepack pnpm install --frozen-lockfile
 corepack pnpm build
 node dist/cli.js --print-mcp-config --client claude    # 支持 standard | claude | cursor | opencode | codex(TOML)
 node dist/cli.js --doctor
+node dist/cli.js --audit-json --min-score 80           # 9 模块零隐私 0-100 综合健康评分门禁（支持开机自检/CI）
 ```
 
 也可以直接把一句话交给 AI Agent 自动完成安装（详见 [`SETUP.md`](SETUP.md)）：
@@ -83,7 +84,7 @@ corepack pnpm test
 
 未设置 `CLASH_VERGE_TEST_MIHOMO` 时，测试会尝试 `/tmp/clash-mcp-core/mihomo`；找不到内核时，需要真实内核的用例会失败，这是预期的 release gate，不应跳过。
 
-**发布前验证结果（2026-12-30）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，37/37 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、**`audit_meta_copilot_access` + `meta_copilot_unlock`（Meta AI 四重防护：阻断 `mvfst` QUIC、`AS32934`/`GEOIP,facebook` 防浏览器内置安全 DNS 纯 IP 逃逸、`?hatch_aymh_complete=1` 鉴权对齐、WhatsApp 省流量剥离与可选独享美国家宽 Direct+Chain 双通道零密钥挂载；Microsoft Copilot 全链路修复：前置 Windows Update 直连省流、统一 `.microsoft` 品牌顶级域与 `Teams`/`Graph`/`Office`/`Entra` 覆盖订阅 `microsoft.com,DIRECT` 裸连国内 IP 漏点，并支持 `.microsoft` 品牌顶级域受控连接排空）**、`audit_dev_toolchain_proxy` + `dev_toolchain_friendly`、`export_standalone_profile`、`diff_backup_versions`、12 大服务 `audit_service_matrix`、`audit_sni_privacy`、MCP `tools`（49 个工具）/ `resources`（4）/ `prompts`（6）/ `recipes`（9）与 `check:hygiene` 防 ClickFix 门禁。
+**发布前验证结果（2026-12-30）**：在 Windows、Node v24.21.0、mihomo v1.19.35（windows amd64）及 Windows Defender `MpCmdRun -ScanType 3` 扫描下运行，38/38 通过（零威胁告警，实机 `--doctor` 6/6 全绿 `Overall Healthy: YES`）。覆盖真实 `-t` 接受/拒绝、**`audit_ruleset_supply_chain`（外部 `rule-providers` 非 HTTPS 防篡改、HTML 错误页空缓存断流、孤立未引用源、悬空 `RULE-SET` 与 `≥50%` 重复重叠率巡检）**、**`--audit-json` / `--audit` 9 模块无头 0–100 健康评分门禁 CLI**、**`audit_meta_copilot_access` + `meta_copilot_unlock`（新增 `fbcdn.net`/`fbsbx.com`/`cdninstagram.com` 静态 CDN 动静分离加速 `offload_meta_static_cdn`，解决低带宽住宅家宽 SOCKS5 加载 `meta.ai` 缓慢问题）**、`audit_dev_toolchain_proxy`、`export_standalone_profile`、`diff_backup_versions`、12 大服务 `audit_service_matrix`、`audit_sni_privacy`、MCP `tools`（50 个工具）/ `resources`（4）/ `prompts`（6）/ `recipes`（9）与 `check:hygiene` 防 ClickFix 门禁。
 
 ## 接入 MCP 客户端
 
@@ -119,7 +120,7 @@ corepack pnpm test
 | `CLASH_VERGE_UNIX_SOCKET` | 可选，Unix socket 的绝对路径；用于支持该控制方式的系统。 |
 | `CLASH_VERGE_ADAPTER_MODE` / `CLASH_VERGE_ADAPTER_BIN` | 可选重载模式：默认 `none`（仅写盘）；`mihomo-reload`（独立文件平滑热重载并保持 Selector 选择）；`ui-sync`（热重载同时备份并同步客户端运行时预览文件 `clash-verge.yaml` / `clash-nyanpasu.yaml` / `work/config.yaml` 使桌面 UI 视图零延迟一致）；`app-confirm`（调用外部适配器）。 |
 
-Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入（可用 `node dist/cli.js --print-mcp-config` 自动生成零密钥正斜杠配置），并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 49 个工具，且只读调用 `get_status` / `list_profiles`（或终端运行 `node dist/cli.js --doctor`）能成功。
+Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口各不相同，请按所用版本的原生 MCP 配置接入（可用 `node dist/cli.js --print-mcp-config` 自动生成零密钥正斜杠配置），并将 [`skills/clash-verge-config`](skills/clash-verge-config/SKILL.md) 放到该宿主认可的位置。一个成功的接入至少应满足：`tools/list` 返回全部 50 个工具，且只读调用 `get_status` / `list_profiles`（或终端运行 `node dist/cli.js --doctor`）能成功。
 
 ## 推荐工作流
 
@@ -138,7 +139,7 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 
 ## 工具、资源与提示模板一览
 
-共 49 个工具、4 个只读 MCP Resources（`clash-verge://status`、`clash-verge://profiles`、`clash-verge://companions/audit`、`clash-verge://backups`）与 6 个引导式 MCP Prompts（`route-services`、`diagnose-domain`、`heal-after-update`、`optimize-daily-browsing`、`optimize-browsing`、`unlock-meta-and-copilot`）。完整契约见[工具契约](docs/TOOLS.md)。
+共 50 个工具、4 个只读 MCP Resources（`clash-verge://status`、`clash-verge://profiles`、`clash-verge://companions/audit`、`clash-verge://backups`）与 6 个引导式 MCP Prompts（`route-services`、`diagnose-domain`、`heal-after-update`、`optimize-daily-browsing`、`optimize-browsing`、`unlock-meta-and-copilot`）。完整契约见[工具契约](docs/TOOLS.md)。
 
 | 工具 | 作用 | 性质 |
 |---|---|---|
@@ -180,6 +181,7 @@ Claude Code、Codex、DeepSeek Harness 等宿主的技能目录与注册入口�
 | `audit_service_matrix` | 并行扫描 OpenAI、Claude、Gemini、Meta AI、Microsoft Copilot、YouTube、TikTok、Netflix、Disney+、Spotify、Meta 社交、GitHub 十二大服务解锁状态、锁区冲突与主站/CDN 出口撕裂 | 只读 |
 | `audit_sni_privacy` | 探测内核 DNS Type-65 HTTPS `ech=` 记录透传、明文 DNS 剥离风险、Sniffer `override-destination` 外层 ECH 域名碰撞与 QUIC/uTLS 隐私姿态 | 只读 |
 | `audit_dev_toolchain_proxy` | 审计开发者 CLI / IDE / Docker / WSL2 代理摩擦（`fake-ip-filter` 缺口、私网/容器网段、Git SSH `22` 端口对齐与 Sniffer 冲突、双栈 IPv6 Happy Eyeballs AAAA 黑洞、国内外包镜像与 AI 编码 API），生成 `dev_toolchain_friendly` 配方预览 | 只读 |
+| `audit_ruleset_supply_chain` | 审计第三方 `rule-providers` 与 `./ruleset/` 缓存供应链健康（非 HTTPS 防篡改、空文件/HTML 错误页损坏、缓存过期/缺失、大体积明文规则集内存膨胀、孤立源、悬空 `RULE-SET` 与 `≥50%` 规则重叠率） | 只读 |
 | `audit_proxy_security` | 审计节点池 `skip-cert-verify:true` TLS 中间人风险、淘汰弱加密算法、uTLS 指纹缺失与当前活动组高危暴露状态（零地址/密码回显） | 只读、脱敏 |
 | `diagnose_connection_stall` | 融合实时出口测速、活跃连接单向 0 字节 QUIC UDP:443 黑洞/陈旧连接池与内核错误日志，定位卡顿/断流根因并给出最小修复建议 | 只读、脱敏 |
 | `inspect_node_reliability` | 查看或重置本地脱敏节点历史可靠性账本（成功率、连续超时、P50/P95 抖动与间歇性抽风节点识别） | `reset` 时需确认 |

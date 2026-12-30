@@ -6,6 +6,7 @@ import {
   COPILOT_M365_UNIFIED_SUFFIXES,
   discoverMetaAiCandidateNodes,
   META_AI_CORE_SUFFIXES,
+  META_STATIC_CDN_SUFFIXES,
   parseResidentialIspProxyInput,
   WINDOWS_UPDATE_DIRECT_SUFFIXES,
 } from "./meta_copilot.js";
@@ -1417,7 +1418,7 @@ export async function expandPolicyRecipe(
         ? ["socks5", "http"]
         : [parsedIsp.protocol];
 
-      for (const modeTag of (includeDirect && includeChain ? ["Direct", "Chain"] : includeDirect ? ["Direct"] : ["Chain"])) {
+      for (const modeTag of (includeDirect && includeChain ? ["Chain", "Direct"] : includeChain ? ["Chain"] : ["Direct"])) {
         for (const proto of protocols) {
           const nodeName = `${parsedIsp.namePrefix}-${modeTag}-${proto.toUpperCase()}`;
           const nodeSpec: Record<string, any> = {
@@ -1499,7 +1500,7 @@ export async function expandPolicyRecipe(
         pushRule(`GEOSITE,meta-ai,${metaGroup}`);
       }
 
-      // Offload WhatsApp to general usGroup BEFORE GEOSITE,meta and BEFORE Meta IP/ASN rules!
+      // Offload WhatsApp AND stateless static bundle CDNs (fbcdn.net / fbsbx.com / cdninstagram.com) to fast US IEPL group BEFORE GEOSITE,meta and BEFORE Meta IP/ASN rules!
       if (spec.offload_whatsapp !== false && metaGroup !== usGroup) {
         if (hasWhatsappGeosite) {
           pushRule(`GEOSITE,whatsapp,${usGroup}`);
@@ -1507,6 +1508,11 @@ export async function expandPolicyRecipe(
           pushRule(`DOMAIN-SUFFIX,whatsapp.com,${usGroup}`);
           pushRule(`DOMAIN-SUFFIX,whatsapp.net,${usGroup}`);
           pushRule(`DOMAIN-SUFFIX,whatsapp.biz,${usGroup}`);
+        }
+      }
+      if (spec.offload_meta_static_cdn !== false && metaGroup !== usGroup) {
+        for (const cdnSuf of META_STATIC_CDN_SUFFIXES) {
+          pushRule(`DOMAIN-SUFFIX,${cdnSuf},${usGroup}`);
         }
       }
 

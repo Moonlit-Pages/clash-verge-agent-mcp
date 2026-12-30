@@ -91,9 +91,15 @@ function evaluateSingleProxySecurity(p: any, globalFingerprint: string | null): 
   }
 
   // 2. Plaintext / Weak Cipher Checks
+  const hasDialerProxy = typeof p?.["dialer-proxy"] === "string" && p["dialer-proxy"].trim().length > 0;
   if ((type === "http" || type === "socks5") && !tlsEnabled && !serverIsLoopback) {
-    riskCodes.push("PLAINTEXT_PROXY_PROTOCOL");
-    bump(3);
+    if (hasDialerProxy) {
+      riskCodes.push("TUNNELED_LANDING_SOCKS_HTTP");
+      bump(1);
+    } else {
+      riskCodes.push("PLAINTEXT_PROXY_PROTOCOL");
+      bump(3);
+    }
   }
   if (type === "ss" || type === "ssr") {
     if (!cipher || WEAK_CIPHER_RE.test(cipher)) {

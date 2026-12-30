@@ -3129,9 +3129,161 @@ rules:
     const okDrain=await tool(f.v,"inspect_connections",{drain_domains:["microsoft","microsoft.com"],confirm:"drain stale copilot sockets"});
     assert.equal(okDrain.closedCount,2,JSON.stringify(okDrain));
     assert.deepEqual(deletedConns.sort(),["conn-ms-brand","conn-ms-teams"]);
+    // Also verify static CDN fbcdn.net was hoisted onto US-Fallback above Meta-AI!
+    assert.ok(rulesDisk.indexOf("DOMAIN-SUFFIX,fbcdn.net,US-Fallback")<rulesDisk.indexOf("IP-ASN,32934,Meta-AI,no-resolve"),rulesDisk);
   } finally {
     delete process.env.CLASH_VERGE_CONTROLLER;
     if(mcSrv) await new Promise(r=>mcSrv.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});
+test("v2.7.0: audit_ruleset_supply_chain (non-HTTPS source, HTML error-page corrupted cache, orphaned provider, undeclared RULE-SET & >=50% duplicate overlap), CLI --audit-json zero-PII 0-100 health gate, and META_STATIC_CDN_CHOKING_RESIDENTIAL_ISP detection",async()=>{
+  const f=await fixture();
+  let scSrv;
+  try {
+    await mkdir(path.join(f.root,"ruleset"),{recursive:true});
+    await writeFile(path.join(f.root,"ruleset","html-corrupt.yaml"),"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>\n");
+    await writeFile(path.join(f.root,"ruleset","ai-set-a.yaml"),"payload:\n  - '+.openai.com'\n  - '+.chatgpt.com'\n  - '+.claude.ai'\n  - '+.meta.ai'\n  - '+.llama.com'\n  - '+.gemini.google.com'\n");
+    await writeFile(path.join(f.root,"ruleset","ai-set-b.yaml"),"payload:\n  - '+.openai.com'\n  - '+.chatgpt.com'\n  - '+.claude.ai'\n  - '+.meta.ai'\n  - '+.llama.com'\n");
+    await writeFile(path.join(f.root,"ruleset","untracked-leftover.txt"),"+.old-orphan.example.test\n");
+
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),`mode: rule
+mixed-port: 18994
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://doh.pub/dns-query
+  fallback:
+    - https://1.1.1.1/dns-query#US-Fallback
+rule-providers:
+  insecure-http:
+    type: http
+    behavior: domain
+    format: yaml
+    url: http://insecure.example.invalid/rules.yaml
+    path: ./ruleset/insecure-http.yaml
+    interval: 86400
+  html-corrupt:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.example.invalid/corrupt.yaml
+    path: ./ruleset/html-corrupt.yaml
+    interval: 86400
+  ai-set-a:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.example.invalid/a.yaml
+    path: ./ruleset/ai-set-a.yaml
+    interval: 86400
+  ai-set-b:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.example.invalid/b.yaml
+    path: ./ruleset/ai-set-b.yaml
+    interval: 86400
+  unused-orphan:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.example.invalid/orphan.yaml
+    path: ./ruleset/ai-set-b.yaml
+    interval: 86400
+proxies:
+  - { name: "US-ISP-Direct-SOCKS5", type: socks5, server: 198.51.100.55, port: 1080 }
+  - { name: "🇺🇸美国01", type: vless, server: 198.51.100.56, port: 443, uuid: 11111111-2222-3333-4444-555555555556, tls: true, client-fingerprint: chrome }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: ["🇺🇸美国01", DIRECT] }
+  - { name: US-Fallback, type: fallback, proxies: ["🇺🇸美国01"] }
+  - { name: Meta-AI, type: select, proxies: ["US-ISP-Direct-SOCKS5", "US-Fallback"] }
+rules:
+  - 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'
+  - 'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve'
+  - 'IP-CIDR,172.16.0.0/12,DIRECT,no-resolve'
+  - 'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve'
+  - 'IP-CIDR,169.254.0.0/16,DIRECT,no-resolve'
+  - 'IP-CIDR6,::1/128,DIRECT,no-resolve'
+  - 'IP-CIDR6,fc00::/7,DIRECT,no-resolve'
+  - 'IP-CIDR6,fe80::/10,DIRECT,no-resolve'
+  - 'AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,meta.ai)),REJECT'
+  - 'DOMAIN-SUFFIX,meta.ai,Meta-AI'
+  - 'DOMAIN-SUFFIX,facebook.com,Meta-AI'
+  - 'DOMAIN-SUFFIX,instagram.com,Meta-AI'
+  - 'DOMAIN-SUFFIX,fbcdn.net,Meta-AI'
+  - 'IP-CIDR,57.144.0.0/14,Meta-AI,no-resolve'
+  - 'RULE-SET,insecure-http,US-Fallback'
+  - 'RULE-SET,html-corrupt,US-Fallback'
+  - 'RULE-SET,ai-set-a,US-Fallback'
+  - 'RULE-SET,ai-set-b,US-Fallback'
+  - 'RULE-SET,ghost-undeclared,US-Fallback'
+  - 'MATCH,US-Fallback'
+`);
+
+    // 1. Verify audit_ruleset_supply_chain catches every supply-chain fault + overlap + untracked file!
+    const sc=await tool(f.v,"audit_ruleset_supply_chain",{});
+    assert.equal(sc.supplyChainHealthy,false,JSON.stringify(sc));
+    const scCodes=sc.vectors.map(x=>x.code);
+    for(const expected of [
+      "NON_HTTPS_OR_UNSAFE_RULESET_SOURCE",
+      "EMPTY_OR_CORRUPTED_RULESET_PAYLOAD",
+      "ORPHANED_RULE_PROVIDER",
+      "UNDECLARED_RULESET_REFERENCED",
+      "REDUNDANT_OVERLAPPING_RULESETS",
+    ]){
+      assert.ok(scCodes.includes(expected),`Missing ${expected} in ${JSON.stringify(scCodes)}`);
+    }
+    assert.equal(sc.summary.untrackedDiskCacheFilesCount,1);
+    assert.equal(sc.untrackedCacheFiles[0].relativePath,"ruleset/untracked-leftover.txt");
+
+    // 2. Verify META_STATIC_CDN_CHOKING_RESIDENTIAL_ISP is caught when fbcdn.net shares custom SOCKS5 residential node!
+    const mc=await tool(f.v,"audit_meta_copilot_access",{});
+    assert.equal(mc.metaAi.staticCdnAccelerated,false);
+    assert.ok(mc.vectors.some(v=>v.code==="META_STATIC_CDN_CHOKING_RESIDENTIAL_ISP"),JSON.stringify(mc.vectors));
+
+    // 3. Verify CLI --audit-json headless health gate outputs pure valid JSON, 0..100 score, and zero PII/UID/secrets!
+    scSrv=http.createServer((req,res)=>{
+      const u=new URL(req.url,"http://localhost");
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/version") return res.end(JSON.stringify({version:"v1.19.35",meta:true}));
+      if(u.pathname==="/configs") return res.end(JSON.stringify({mode:"rule",ipv6:false,"mixed-port":18994,tun:{enable:true,"strict-route":true}}));
+      if(u.pathname==="/proxies") return res.end(JSON.stringify({proxies:{
+        Proxy:{name:"Proxy",type:"Selector",now:"🇺🇸美国01",all:["🇺🇸美国01"]},
+        "US-Fallback":{name:"US-Fallback",type:"Fallback",now:"🇺🇸美国01",all:["🇺🇸美国01"]},
+        "Meta-AI":{name:"Meta-AI",type:"Selector",now:"US-ISP-Direct-SOCKS5",all:["US-ISP-Direct-SOCKS5","US-Fallback"]},
+      }}));
+      if(u.pathname==="/rules") return res.end(JSON.stringify({rules:[
+        {index:0,type:"Match",payload:"",proxy:"US-Fallback",extra:{disabled:false}},
+      ]}));
+      res.end("{}");
+    });
+    await new Promise(r=>scSrv.listen(0,"127.0.0.1",r));
+    const runAuditCli=(extraArgs)=>new Promise((res,rej)=>{
+      const p=spawn(process.execPath,[path.join(repo,"dist/cli.js"),"--audit-json",...extraArgs],{
+        env:{...process.env,CLASH_VERGE_DIR:f.root,CLASH_VERGE_CONTROLLER:`127.0.0.1:${scSrv.address().port}`,CLASH_VERGE_SECRET:"cli-secret-token-xyz"},
+      });
+      let out="",err="";
+      p.stdout.on("data",d=>out+=d.toString("utf8"));
+      p.stderr.on("data",d=>err+=d.toString("utf8"));
+      p.on("exit",code=>res({code,out,err}));
+      p.on("error",rej);
+    });
+    const cliRes=await runAuditCli(["--min-score","95"]);
+    const parsedAudit=JSON.parse(cliRes.out);
+    assert.equal(parsedAudit.version,"2.7.0");
+    assert.equal(typeof parsedAudit.healthScore,"number");
+    assert.ok(parsedAudit.healthScore<95,JSON.stringify(parsedAudit));
+    assert.equal(parsedAudit.passedGate,false);
+    assert.equal(cliRes.code,1); // fails gate cleanly when healthScore < min-score 95!
+    assert.ok(!cliRes.out.includes("cli-secret-token-xyz"));
+    assert.ok(!cliRes.out.includes("L-main"));
+    assert.ok(!cliRes.out.includes(f.root));
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(scSrv) await new Promise(r=>scSrv.close(r));
     await rm(f.root,{recursive:true,force:true});
   }
 });

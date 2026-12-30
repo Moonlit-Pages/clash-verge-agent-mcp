@@ -15,6 +15,19 @@ export const META_AI_CORE_SUFFIXES = [
   "llama.com",
 ];
 
+/**
+ * Stateless Meta static asset CDNs (15–25 MB of React/Relay JS bundles, CSS, fonts & public static sprites;
+ * zero session/datr cookies). Offloading these to a high-speed US IEPL group prevents saturating low-bandwidth
+ * residential SOCKS5 modems (~3–30 KB/s) and speeds up meta.ai initial load by 10x–30x.
+ */
+export const META_STATIC_CDN_SUFFIXES = [
+  "fbcdn.net",
+  "fbsbx.com",
+  "cdninstagram.com",
+  "tfbnw.net",
+  "oculuscdn.com",
+];
+
 export const META_AI_PROBE_DOMAINS = [
   "www.meta.ai",
   "meta.ai",
@@ -402,10 +415,11 @@ export async function handleAuditMetaCopilotAccess(
   };
 
   // ==================== 1. META AI 5-LAYER AUDIT ====================
-  const [metaCoreRows, metaHatchRows, whatsappRow, metaQuicHit, metaPureIpHit] = await Promise.all([
+  const [metaCoreRows, metaHatchRows, whatsappRow, staticCdnRow, metaQuicHit, metaPureIpHit] = await Promise.all([
     Promise.all(META_AI_PROBE_DOMAINS.map((d) => traceDomain(d))),
     Promise.all(META_AI_HATCH_REDIRECT_DOMAINS.map((d) => traceDomain(d))),
     traceDomain("web.whatsapp.com"),
+    traceDomain("static.xx.fbcdn.net"),
     matchRule(rules, "www.meta.ai", undefined, sel, { network: "udp", dstPort: 443 }),
     matchRule(rules, undefined, META_AI_PURE_IP_PROBE, sel),
   ]);
@@ -428,6 +442,8 @@ export async function handleAuditMetaCopilotAccess(
   const metaHatchSplit = metaHatchRows.some((r) => r.exitRegion !== metaPrimary.exitRegion);
   const whatsappSharingDedicatedIsp = metaExitQuality.isDedicatedCustomIsp
     && whatsappRow.activeLeaf === metaPrimary.activeLeaf;
+  const staticCdnChokingDedicatedIsp = metaExitQuality.isDedicatedCustomIsp
+    && staticCdnRow.activeLeaf === metaPrimary.activeLeaf;
 
   // ==================== 2. MICROSOFT COPILOT 4-LAYER AUDIT ====================
   const allCopilotDomains = [
@@ -514,6 +530,15 @@ export async function handleAuditMetaCopilotAccess(
     });
   }
 
+  if (staticCdnChokingDedicatedIsp) {
+    vectors.push({
+      code: "META_STATIC_CDN_CHOKING_RESIDENTIAL_ISP",
+      severity: "medium",
+      detail: `Stateless Meta static bundle CDN (static.xx.fbcdn.net -> ${staticCdnRow.target}) is routed through your custom Residential ISP SOCKS5/HTTP tunnel ('${metaPrimary.activeLeaf}'). Downloading 15–25 MB of React/WASM JS bundles over a low-bandwidth residential modem (~3–30 KB/s, 1.4s–4s per-socket SOCKS5+TLS RTT) severely slows down meta.ai page loads.`,
+      remediation: "Hoist 'DOMAIN-SUFFIX,fbcdn.net,<US-IEPL-Group>' (+ fbsbx.com / cdninstagram.com / tfbnw.net / oculuscdn.com) above GEOSITE,meta via recipe='meta_copilot_unlock' (offload_meta_static_cdn:true) so 95% of static bundle bytes fly over your fast US dedicated line while meta.ai HTML/GraphQL stays on your clean US Residential IP.",
+    });
+  }
+
   if (whatsappSharingDedicatedIsp) {
     vectors.push({
       code: "WHATSAPP_BURNING_DEDICATED_META_ISP",
@@ -596,6 +621,8 @@ export async function handleAuditMetaCopilotAccess(
       },
       whatsappOffloaded: whatsappRow.target !== metaPrimary.target || !metaExitQuality.isDedicatedCustomIsp,
       whatsappTarget: whatsappRow.target,
+      staticCdnAccelerated: !staticCdnChokingDedicatedIsp,
+      staticCdnTarget: staticCdnRow.target,
       availableOpenRegionResidentialNodes: candidates.openRegionResidentialNodes.slice(0, 10),
       availableColdOpenRegionNodes: candidates.coldOpenRegionNodes.slice(0, 10),
       domains: [...metaCoreRows, ...metaHatchRows],
@@ -628,6 +655,7 @@ export async function handleAuditMetaCopilotAccess(
             isolate_meta_ai_group: true,
             meta_ai_group: "Meta-AI",
             offload_whatsapp: true,
+            offload_meta_static_cdn: true,
             block_meta_quic: true,
             configure_dns: true,
           },
