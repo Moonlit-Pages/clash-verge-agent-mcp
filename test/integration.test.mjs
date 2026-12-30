@@ -2585,3 +2585,95 @@ test("v2.2.0: audit_process_egress detects P2P BitTorrent, domestic cloud-drive,
     await rm(f.root,{recursive:true,force:true});
   }
 });
+test("v2.3.0: audit_service_matrix (10-service geo-unlock & CDN split-egress detection), audit_sni_privacy (Type-65 HTTPS ECH DNS + sniffer override-destination collision), and harness-inspired double-lstat workspaceIntegrityDigest",async()=>{
+  const f=await fixture();
+  let matSrv;
+  try {
+    // 1. Verify workspaceIntegrityDigest in list_backups (zero-secret cryptographic boundary hash)
+    const bkBefore=await tool(f.v,"list_backups",{});
+    assert.ok(bkBefore.workspaceIntegrity);
+    assert.match(bkBefore.workspaceIntegrity.workspaceSha256,/^[a-f0-9]{64}$/);
+
+    // 2. Configure profile with plaintext DNS + sniffer override-destination:true + split Netflix/HK-blocked OpenAI
+    const sniProfile=`mode: rule
+mixed-port: 18997
+sniffer:
+  enable: true
+  override-destination: true
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - 114.114.114.114
+proxies:
+  - { name: "🇭🇰香港08(家宽)", type: vless, server: 198.51.100.70, port: 443, uuid: 11111111-2222-3333-4444-555555555555, tls: true }
+  - { name: "🇺🇸美国01", type: vless, server: 198.51.100.71, port: 443, uuid: 11111111-2222-3333-4444-555555555556, tls: true, client-fingerprint: chrome }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: ["🇭🇰香港08(家宽)", "🇺🇸美国01", DIRECT] }
+  - { name: US-Auto, type: fallback, proxies: ["🇺🇸美国01"] }
+rules:
+  - 'DOMAIN-SUFFIX,netflix.com,US-Auto'
+  - 'MATCH,Proxy'
+`;
+    await writeFile(path.join(f.root,"profiles","L-main.yaml"),sniProfile);
+    const bkAfter=await tool(f.v,"list_backups",{});
+    assert.notEqual(bkAfter.workspaceIntegrity.workspaceSha256,bkBefore.workspaceIntegrity.workspaceSha256);
+
+    matSrv=http.createServer((req,res)=>{
+      const u=new URL(req.url,"http://localhost");
+      res.writeHead(200,{"content-type":"application/json"});
+      if(u.pathname==="/proxies") return res.end(JSON.stringify({proxies:{
+        Proxy:{name:"Proxy",type:"Selector",now:"🇭🇰香港08(家宽)",all:["🇭🇰香港08(家宽)","🇺🇸美国01"]},
+        "US-Auto":{name:"US-Auto",type:"Fallback",now:"🇺🇸美国01",all:["🇺🇸美国01"]},
+      }}));
+      if(u.pathname==="/rules") return res.end(JSON.stringify({rules:[
+        {index:0,type:"DomainSuffix",payload:"netflix.com",proxy:"US-Auto",extra:{disabled:false}},
+        {index:1,type:"DomainSuffix",payload:"tiktok.com",proxy:"US-Auto",extra:{disabled:false}},
+        {index:2,type:"DomainSuffix",payload:"tiktokv.com",proxy:"US-Auto",extra:{disabled:false}},
+        {index:3,type:"DomainSuffix",payload:"ttoversea.net",proxy:"US-Auto",extra:{disabled:false}},
+        {index:4,type:"DomainSuffix",payload:"bytegecko-i18n.com",proxy:"US-Auto",extra:{disabled:false}},
+        {index:5,type:"Match",payload:"",proxy:"Proxy",extra:{disabled:false}},
+      ]}));
+      if(u.pathname==="/dns/query"){
+        if(u.searchParams.get("type")==="HTTPS"){
+          return res.end(JSON.stringify({Status:0,Answer:[{name:"cloudflare.com.",type:65,TTL:300,data:'1 . alpn="h3,h2" ech="AEX+DQBB..."'}]}));
+        }
+        return res.end(JSON.stringify({Status:0,Answer:[]}));
+      }
+      if(u.pathname==="/traffic") return res.end('{"up":1000,"down":4000}\n{"up":3000,"down":9000}\n');
+      if(u.pathname==="/memory") return res.end('{"inuse":41943040}\n');
+      if(u.pathname==="/connections") return res.end(JSON.stringify({connections:[]}));
+      if(u.pathname==="/configs") return res.end(JSON.stringify({mode:"rule",ipv6:false,"mixed-port":18997}));
+      res.end("{}");
+    });
+    await new Promise(r=>matSrv.listen(0,"127.0.0.1",r));
+    process.env.CLASH_VERGE_CONTROLLER=`127.0.0.1:${matSrv.address().port}`;
+
+    // 3. Verify P50/P95 percentile metrics in inspect_runtime_metrics
+    const met=await tool(f.v,"inspect_runtime_metrics",{sample_ms:350});
+    assert.equal(met.traffic.downP50Bps,4000,JSON.stringify(met.traffic));
+    assert.equal(met.traffic.downP95Bps,9000);
+
+    // 4. audit_service_matrix detects OpenAI on HK (region_blocked), Netflix main(US) vs nflxvideo.net(HK) (degraded_split_egress), and TikTok (unlocked on US)!
+    const mat=await tool(f.v,"audit_service_matrix",{});
+    assert.equal(mat.allServicesHealthy,false,JSON.stringify(mat.summary));
+    const oaiRow=mat.matrix.find(r=>r.id==="openai_chatgpt");
+    const nflxRow=mat.matrix.find(r=>r.id==="netflix");
+    const ttRow=mat.matrix.find(r=>r.id==="tiktok");
+    assert.equal(oaiRow.status,"region_blocked");
+    assert.equal(nflxRow.status,"degraded_split_egress");
+    assert.equal(ttRow.status,"unlocked");
+
+    // 5. audit_sni_privacy detects Type-65 HTTPS ech= parameter, plaintext DNS risk, and sniffer override-destination ECH collision!
+    const sni=await tool(f.v,"audit_sni_privacy",{probe_domain:"cloudflare.com"});
+    assert.equal(sni.posture.echConfigObservedInDns,true,JSON.stringify(sni));
+    assert.equal(sni.sniPrivacyHealthy,false);
+    const sniCodes=sni.vectors.map(v=>v.code);
+    assert.ok(sniCodes.includes("PLAINTEXT_DNS_STRIPS_ECH_AND_LEAKS_SNI_INTENT"),JSON.stringify(sniCodes));
+    assert.ok(sniCodes.includes("SNIFFER_OVERRIDE_DESTINATION_BREAKS_ECH_ROUTING"),JSON.stringify(sniCodes));
+  } finally {
+    delete process.env.CLASH_VERGE_CONTROLLER;
+    if(matSrv) await new Promise(r=>matSrv.close(r));
+    await rm(f.root,{recursive:true,force:true});
+  }
+});

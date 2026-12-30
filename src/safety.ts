@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
 import { constants as fsConstants, existsSync } from "node:fs";
-import { access, chmod, copyFile, lstat, mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, lstat, mkdir, open, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir, platform, tmpdir } from "node:os";
 import path from "node:path";
 import { redactText } from "./redact.js";
@@ -39,7 +39,28 @@ export function resolvePaths(input?: string): Paths {
 
 async function exists(p: string) { try { await access(p, fsConstants.R_OK); return true; } catch { return false; } }
 async function isPlainFileOrMissing(p: string) {
-  try { const s = await lstat(p); return s.isFile(); } catch (e: any) { return e.code === "ENOENT"; }
+  try { const s = await lstat(p); return s.isFile() && !s.isSymbolicLink(); } catch (e: any) { return e.code === "ENOENT"; }
+}
+
+async function readConsistentRegularBytes(file: string): Promise<Buffer> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const before = await lstat(file);
+    if (!before.isFile() || before.isSymbolicLink()) {
+      throw new Error("Target is not a regular non-symlink file.");
+    }
+    const bytes = await readFile(file);
+    const after = await lstat(file);
+    if (
+      after.isFile()
+      && !after.isSymbolicLink()
+      && before.size === after.size
+      && before.mtimeMs === after.mtimeMs
+      && (before.ino === 0 || before.ino === after.ino)
+    ) {
+      return bytes;
+    }
+  }
+  throw new Error("CONFLICT: configuration file was modified concurrently during read; retry after background write completes.");
 }
 
 export class Vault {
@@ -64,6 +85,32 @@ export class Vault {
   clientKind(): ClientKind {
     return detectClientKind(this.paths.root);
   }
+  async workspaceIntegrityDigest(): Promise<{ fileCount: number; workspaceSha256: string }> {
+    const records: string[] = [];
+    const scanFlatDir = async (relDir: string) => {
+      const absDir = path.join(this.paths.root, relDir);
+      const dirSt = await lstat(absDir).catch(() => null);
+      if (!dirSt || !dirSt.isDirectory() || dirSt.isSymbolicLink()) return;
+      const entries = (await readdir(absDir).catch(() => [] as string[])).sort();
+      for (const name of entries) {
+        if (!/\.(?:ya?ml|json|js)$/i.test(name)) continue;
+        const full = path.join(absDir, name);
+        const bytes = await readConsistentRegularBytes(full).catch(() => null);
+        if (bytes) records.push(`${relDir}/${name}:${bytes.length}:${hash(bytes)}`);
+      }
+    };
+    for (const topManifest of ["profiles.yaml", "profile.yaml", "override.yaml", "config.json"]) {
+      const full = path.join(this.paths.root, topManifest);
+      const bytes = await readConsistentRegularBytes(full).catch(() => null);
+      if (bytes) records.push(`${topManifest}:${bytes.length}:${hash(bytes)}`);
+    }
+    await scanFlatDir("profiles");
+    await scanFlatDir("override");
+    return {
+      fileCount: records.length,
+      workspaceSha256: hash(records.join("\n")),
+    };
+  }
   async readProject(pid: string): Promise<{ data: Record<string, any>; text: string; sha: string; doc?: unknown }> {
     const manifest = await readNormalizedManifest(this.paths.root);
     if (!await isPlainFileOrMissing(manifest.manifestPath)) throw new Error("Manifest is not a regular file.");
@@ -71,7 +118,7 @@ export class Vault {
     if (!item || !item.file || /[\\/]|(^|[.]{2})($|[.]{2})/.test(item.file) || (!item.file.endsWith(".yaml") && !item.file.endsWith(".yml"))) throw new Error("Project is not a regular YAML profile.");
     const file = resolveItemAbsolutePath(this.paths.root, item);
     if (!await isPlainFileOrMissing(file)) throw new Error("Profile source is not a regular file in profiles directory.");
-    const bytes = await readFile(file);
+    const bytes = await readConsistentRegularBytes(file);
     const parsed = parseConfig(bytes.toString("utf8"));
     return { data: parsed.data, sha: hash(bytes), text: bytes.toString("utf8") };
   }
@@ -85,7 +132,7 @@ export class Vault {
       const emptyData = item.type === "merge" ? {} : { prepend: [], append: [], delete: [] };
       return { id: companionId, item, text: "", data: emptyData, sha: hash("") };
     }
-    const text = await readFile(file, "utf8");
+    const text = (await readConsistentRegularBytes(file)).toString("utf8");
     const data = item.dialect === "mihomo-party-override" && (item.type === "rules" || item.type === "groups" || item.type === "proxies")
       ? parseMihomoPartyOverrideAsSeq(text, item.type)
       : parseConfig(text).data;

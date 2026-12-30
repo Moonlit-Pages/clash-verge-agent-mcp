@@ -450,13 +450,22 @@ export async function handleListBackups(out: Vault, v: Record<string, any>) {
     });
   }
 
+  const workspaceIntegrity = await out.workspaceIntegrityDigest().catch(() => null);
   return {
     activeBackupId: j.active ?? null,
     hasPendingInterruptedTx: Boolean(j.pending),
+    ...(workspaceIntegrity ? { workspaceIntegrity } : {}),
     totalRecorded: Array.isArray(j.backups) ? j.backups.length : 0,
     returned: rows.length,
     backups: rows,
   };
+}
+
+function samplePercentile(values: number[], p: number): number {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1));
+  return Math.round(sorted[idx]);
 }
 
 export async function handleInspectRuntimeMetrics(out: Vault, v: Record<string, any>, signal?: AbortSignal) {
@@ -479,7 +488,9 @@ export async function handleInspectRuntimeMetrics(out: Vault, v: Record<string, 
   const byChain = new Map<string, { egress: string; connections: number; uploadBytes: number; downloadBytes: number }>();
 
   for (const c of conns) {
-    const rawProc = String(c?.metadata?.process || path.basename(String(c?.metadata?.processPath || "")) || "unknown");
+    const rawCandidate = String(c?.metadata?.process || c?.metadata?.processPath || "unknown");
+    const rawParts = rawCandidate.split(/[\\/]+/).filter(Boolean);
+    const rawProc = rawParts.length > 0 ? rawParts[rawParts.length - 1] : "unknown";
     const up = Number(c?.upload || 0);
     const down = Number(c?.download || 0);
     const pRec = byProcess.get(rawProc) ?? { process: rawProc, connections: 0, uploadBytes: 0, downloadBytes: 0 };
@@ -502,6 +513,10 @@ export async function handleInspectRuntimeMetrics(out: Vault, v: Record<string, 
       sampleCount: validTraffic.length,
       upAvgBps: avg(upSamples),
       downAvgBps: avg(downSamples),
+      upP50Bps: samplePercentile(upSamples, 0.5),
+      upP95Bps: samplePercentile(upSamples, 0.95),
+      downP50Bps: samplePercentile(downSamples, 0.5),
+      downP95Bps: samplePercentile(downSamples, 0.95),
       upPeakBps: upSamples.length ? Math.max(...upSamples) : 0,
       downPeakBps: downSamples.length ? Math.max(...downSamples) : 0,
     },
